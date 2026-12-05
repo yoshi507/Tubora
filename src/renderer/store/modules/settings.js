@@ -407,11 +407,11 @@ const sideEffectHandlers = {
   },
 
   tuboraGlassTransparency: (_, value) => {
-    document.documentElement.style.setProperty('--tubora-glass-opacity', `${value}%`)
+    document.body.style.setProperty('--tubora-glass-opacity', `${value}%`)
   },
 
   tuboraGlassBlur: (_, value) => {
-    document.documentElement.style.setProperty('--tubora-glass-blur', `${value}px`)
+    document.body.style.setProperty('--tubora-glass-blur', `${value}px`)
   },
 
   uiScale: (_, value) => {
