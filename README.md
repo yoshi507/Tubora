@@ -24,17 +24,18 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 - Electric-blue default accent, with existing colour customisation retained
 - Adjustable glass transparency and blur in Theme Settings
 - Responsive mobile layout and Capacitor Android/iOS build scaffolding
+- Encrypted peer-to-peer device pairing and one-time library merge, using a self-hosted WebSocket signalling relay
 - Fork-specific desktop build and release workflows
 
 ### Still to implement before a full release
 
-- Encrypted device pairing and automatic synchronisation
+- Automatic background sync, deletion propagation and TURN relay support for device pairing
 - A complete mobile-first interaction and playback experience, including native integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
 - Successful automated desktop and mobile build runs, plus platform QA
 
-The mobile target currently packages the web renderer in native application shells. It is not yet a feature-complete native mobile client. Device sync and improved IP-block recovery are also still development work.
+The mobile target currently packages the web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing performs an encrypted, direct peer-to-peer library merge; it currently requires a self-hosted WSS signalling relay, may fail on networks that require TURN, and must be repeated to sync later changes.
 
 ## Development
 
