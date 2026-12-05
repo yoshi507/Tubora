@@ -1,0 +1,250 @@
+<template>
+  <FtSettingsSection :title="t('Settings.Device Sync')">
+    <p class="deviceSyncDescription">
+      {{ t('Pair devices without an account. Your library is encrypted before it leaves this device.') }}
+    </p>
+    <label class="deviceSyncLabel" for="tubora-relay-url">
+      {{ t('WebSocket relay URL') }}
+    </label>
+    <input
+      id="tubora-relay-url"
+      v-model="relayUrl"
+      class="deviceSyncInput"
+      type="url"
+      placeholder="wss://your-relay.example"
+      autocomplete="url"
+      spellcheck="false"
+    >
+    <p class="deviceSyncHint">
+      {{ t('A self-hosted relay is required. See the relay setup guide for instructions.') }}
+      <a
+        href="https://github.com/yoshi507/Tubora/tree/development/sync-relay"
+        target="_blank"
+        rel="noreferrer"
+      >{{ t('Relay setup guide') }}</a>
+    </p>
+    <div class="deviceSyncActions">
+      <FtButton
+        :label="t('Create pairing code')"
+        :disabled="isBusy || isPaired"
+        @click="createPairing"
+      />
+      <FtButton
+        :label="t('Pair with code')"
+        :disabled="isBusy || isPaired"
+        @click="joinPairing"
+      />
+      <FtButton
+        v-if="isPaired"
+        :label="t('Disconnect')"
+        @click="disconnect"
+      />
+      <FtButton
+        v-if="reloadRequired"
+        :label="t('Reload Tubora to apply imported data')"
+        @click="reloadTubora"
+      />
+    </div>
+    <template v-if="pairingCode">
+      <label class="deviceSyncLabel" for="tubora-pairing-code">
+        {{ t('Your pairing code') }}
+      </label>
+      <textarea
+        id="tubora-pairing-code"
+        class="deviceSyncCode"
+        :value="pairingCode"
+        readonly
+        rows="3"
+        spellcheck="false"
+        @focus="$event.target.select()"
+      />
+      <p class="deviceSyncHint">
+        {{ t('Copy this code to the other device. It contains the encryption key. Keep it private.') }}
+      </p>
+    </template>
+    <label class="deviceSyncLabel" for="tubora-join-code">
+      {{ t('Pairing code from the other device') }}
+    </label>
+    <textarea
+      id="tubora-join-code"
+      v-model="pairingCodeInput"
+      class="deviceSyncCode"
+      rows="3"
+      spellcheck="false"
+      autocomplete="off"
+    />
+    <p
+      class="deviceSyncStatus"
+      role="status"
+      aria-live="polite"
+    >
+      {{ status }}
+    </p>
+    <p class="deviceSyncHint">
+      {{ t('Pairing transfers subscriptions, profiles, playlists, watch history, search history and transferable settings. It merges records; deletions are not synchronised.') }}
+    </p>
+  </FtSettingsSection>
+</template>
+
+<script setup>
+import { ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+
+import FtButton from './FtButton/FtButton.vue'
+import FtSettingsSection from './FtSettingsSection/FtSettingsSection.vue'
+
+import {
+  DBHistoryHandlers,
+  DBPlaylistHandlers,
+  DBProfileHandlers,
+  DBSearchHistoryHandlers,
+  DBSettingHandlers
+} from '../../datastores/handlers/index'
+import { NON_TRANSFERABLE_SETTINGS } from '../store/modules/settings'
+import { startDeviceTransfer } from '../helpers/deviceSync'
+
+import './DeviceSync.css'
+
+const { t } = useI18n()
+
+const relayUrl = ref('')
+const pairingCode = ref('')
+const pairingCodeInput = ref('')
+const status = ref('')
+const isBusy = ref(false)
+const isPaired = ref(false)
+const reloadRequired = ref(false)
+
+let activeTransfer = null
+
+async function getSnapshot() {
+  const [settings, profiles, playlists, history, searchHistory] = await Promise.all([
+    DBSettingHandlers.find(),
+    DBProfileHandlers.find(),
+    DBPlaylistHandlers.find(),
+    DBHistoryHandlers.find(),
+    DBSearchHistoryHandlers.find()
+  ])
+
+  return {
+    format: 'tubora-device-library',
+    version: 1,
+    createdAt: new Date().toISOString(),
+    settings: settings.filter(({ _id }) => {
+      return typeof _id === 'string' &&
+        !NON_TRANSFERABLE_SETTINGS.has(_id) &&
+        !['settingsPassword', 'bounds'].includes(_id)
+    }),
+    profiles,
+    playlists,
+    history,
+    searchHistory
+  }
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+async function applySnapshot(snapshot) {
+  if (!isPlainRecord(snapshot) ||
+      snapshot.format !== 'tubora-device-library' ||
+      snapshot.version !== 1) {
+    throw new Error('The paired device sent an unsupported library format.')
+  }
+
+  const collections = ['settings', 'profiles', 'playlists', 'history', 'searchHistory']
+  for (const collection of collections) {
+    if (!Array.isArray(snapshot[collection]) || snapshot[collection].length > 100_000) {
+      throw new Error('The paired device sent invalid ' + collection + ' data.')
+    }
+  }
+
+  for (const setting of snapshot.settings) {
+    if (isPlainRecord(setting) &&
+        typeof setting._id === 'string' &&
+        !NON_TRANSFERABLE_SETTINGS.has(setting._id) &&
+        !['settingsPassword', 'bounds'].includes(setting._id)) {
+      await DBSettingHandlers.upsert(setting._id, setting.value)
+    }
+  }
+
+  for (const profile of snapshot.profiles) {
+    if (isPlainRecord(profile) && typeof profile._id === 'string') {
+      await DBProfileHandlers.upsert(profile)
+    }
+  }
+
+  for (const playlist of snapshot.playlists) {
+    if (isPlainRecord(playlist) && typeof playlist._id === 'string') {
+      await DBPlaylistHandlers.upsert(playlist)
+    }
+  }
+
+  for (const video of snapshot.history) {
+    if (isPlainRecord(video) && typeof video.videoId === 'string') {
+      await DBHistoryHandlers.upsert(video)
+    }
+  }
+
+  for (const entry of snapshot.searchHistory) {
+    if (isPlainRecord(entry) && typeof entry._id === 'string') {
+      await DBSearchHistoryHandlers.upsert(entry)
+    }
+  }
+
+  reloadRequired.value = true
+}
+
+async function startTransfer(role) {
+  if (isBusy.value || isPaired.value) return
+  if (!relayUrl.value.trim()) {
+    status.value = t('Enter your WebSocket relay URL first.')
+    return
+  }
+
+  isBusy.value = true
+  status.value = t('Connecting to the pairing relay…')
+
+  try {
+    activeTransfer = await startDeviceTransfer({
+      role,
+      relayUrl: relayUrl.value.trim(),
+      pairingCode: role === 'guest' ? pairingCodeInput.value : undefined,
+      getSnapshot,
+      applySnapshot,
+      onStatus: (message) => {
+        status.value = message
+      }
+    })
+
+    pairingCode.value = activeTransfer.pairingCode || ''
+    isPaired.value = true
+  } catch (error) {
+    status.value = error instanceof Error ? error.message : String(error)
+    activeTransfer?.disconnect()
+    activeTransfer = null
+  } finally {
+    isBusy.value = false
+  }
+}
+
+function createPairing() {
+  startTransfer('host')
+}
+
+function joinPairing() {
+  startTransfer('guest')
+}
+
+function disconnect() {
+  activeTransfer?.disconnect()
+  activeTransfer = null
+  isPaired.value = false
+  pairingCode.value = ''
+}
+
+function reloadTubora() {
+  window.location.reload()
+}
+</script>
