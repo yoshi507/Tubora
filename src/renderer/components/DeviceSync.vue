@@ -128,6 +128,11 @@ function getDeviceId() {
   return deviceId
 }
 
+localSnapshotVersion = {
+  createdAt: new Date().toISOString(),
+  deviceId: getDeviceId()
+}
+
 async function getSnapshot() {
   localSnapshotVersion = {
     createdAt: new Date().toISOString(),
