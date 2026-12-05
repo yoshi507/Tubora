@@ -177,7 +177,7 @@ export async function startDeviceTransfer(options) {
 
   let relay
   let channel
-  let sentSnapshot = false
+  let sendingSnapshot = false
   let remoteDescriptionReady = false
   const pendingCandidates = []
   const transfers = new Map()
@@ -185,43 +185,52 @@ export async function startDeviceTransfer(options) {
   const status = (message) => options.onStatus?.(message)
 
   async function sendSnapshot(dataChannel) {
-    if (sentSnapshot || dataChannel.readyState !== 'open') return
-    sentSnapshot = true
-
-    const snapshot = await options.getSnapshot()
-    const bytes = encoder.encode(JSON.stringify(snapshot))
-    if (bytes.byteLength > MAX_TRANSFER_BYTES) {
-      throw new Error('This library is too large for one device transfer (25 MB limit).')
+    if (sendingSnapshot) {
+      throw new Error('A device library transfer is already in progress.')
+    }
+    if (dataChannel?.readyState !== 'open') {
+      throw new Error('The secure device connection is not ready.')
     }
 
-    const count = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE))
-    if (count > MAX_CHUNKS) throw new Error('The device transfer contains too much data.')
-
-    const transferId = encodeBase64Url(randomBytes(9))
-    status('Encrypting and sending this device library…')
-
-    for (let index = 0; index < count; index += 1) {
-      if (dataChannel.readyState !== 'open') {
-        throw new Error('The device connection closed during transfer.')
+    sendingSnapshot = true
+    try {
+      const snapshot = await options.getSnapshot()
+      const bytes = encoder.encode(JSON.stringify(snapshot))
+      if (bytes.byteLength > MAX_TRANSFER_BYTES) {
+        throw new Error('This library is too large for one device transfer (25 MB limit).')
       }
 
-      const start = index * CHUNK_SIZE
-      const part = bytes.slice(start, Math.min(start + CHUNK_SIZE, bytes.byteLength))
-      const iv = randomBytes(12)
-      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
+      const count = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE))
+      if (count > MAX_CHUNKS) throw new Error('The device transfer contains too much data.')
 
-      await waitForChannelBuffer(dataChannel)
-      dataChannel.send(JSON.stringify({
-        type: 'chunk',
-        transferId,
-        index,
-        count,
-        iv: encodeBase64Url(iv),
-        data: encodeBase64Url(new Uint8Array(encrypted))
-      }))
+      const transferId = encodeBase64Url(randomBytes(9))
+      status('Encrypting and sending this device library…')
+
+      for (let index = 0; index < count; index += 1) {
+        if (dataChannel.readyState !== 'open') {
+          throw new Error('The device connection closed during transfer.')
+        }
+
+        const chunkStart = index * CHUNK_SIZE
+        const part = bytes.slice(chunkStart, Math.min(chunkStart + CHUNK_SIZE, bytes.byteLength))
+        const iv = randomBytes(12)
+        const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
+
+        await waitForChannelBuffer(dataChannel)
+        dataChannel.send(JSON.stringify({
+          type: 'chunk',
+          transferId,
+          index,
+          count,
+          iv: encodeBase64Url(iv),
+          data: encodeBase64Url(new Uint8Array(encrypted))
+        }))
+      }
+
+      status('Encrypted library sent. Waiting for the other device to finish merging…')
+    } finally {
+      sendingSnapshot = false
     }
-
-    status('Encrypted library sent. Waiting for the other device to finish merging…')
   }
 
   async function receiveChunk(message) {
@@ -368,6 +377,9 @@ export async function startDeviceTransfer(options) {
 
   return {
     pairingCode: options.role === 'host' ? createPairingCode(roomId, secret) : null,
+    syncNow() {
+      return sendSnapshot(channel)
+    },
     disconnect() {
       channel?.close()
       peer.close()

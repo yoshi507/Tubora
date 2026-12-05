@@ -39,6 +39,12 @@
       />
       <FtButton
         v-if="isPaired"
+        :label="t('Settings.Sync Now')"
+        :disabled="isBusy"
+        @click="syncNow"
+      />
+      <FtButton
+        v-if="isPaired"
         :label="t('Settings.Disconnect Pairing')"
         @click="disconnect"
       />
@@ -300,6 +306,19 @@ function createPairing() {
 
 function joinPairing() {
   startTransfer('guest')
+}
+
+async function syncNow() {
+  if (!activeTransfer) return
+
+  isBusy.value = true
+  try {
+    await activeTransfer.syncNow()
+  } catch (error) {
+    status.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    isBusy.value = false
+  }
 }
 
 function disconnect() {
