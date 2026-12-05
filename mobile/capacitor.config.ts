@@ -4,7 +4,6 @@ const config: CapacitorConfig = {
   appId: 'io.tubora.app',
   appName: 'Tubora',
   webDir: '../dist/web',
-  bundledWebRuntime: false,
   server: {
     androidScheme: 'https',
     iosScheme: 'capacitor',
