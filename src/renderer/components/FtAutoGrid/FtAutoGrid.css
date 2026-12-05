@@ -1,11 +1,21 @@
 .grid {
   display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(auto-fill, minmax(262px, 1fr));
+  gap: clamp(12px, 1.5vw, 22px);
+  grid-template-columns: repeat(auto-fill, minmax(min(262px, 100%), 1fr));
   justify-content: space-evenly;
+  align-items: start;
+  padding: 4px;
 }
 
 .list {
   display: grid;
-  gap: 4px;
+  gap: 8px;
+}
+
+@media (max-width: 680px) {
+  .grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(176px, 100%), 1fr));
+    gap: 10px;
+    padding: 2px;
+  }
 }
