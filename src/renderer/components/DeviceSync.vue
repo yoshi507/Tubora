@@ -87,7 +87,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import FtButton from './FtButton/FtButton.vue'
@@ -116,8 +116,24 @@ const isPaired = ref(false)
 const reloadRequired = ref(false)
 
 let activeTransfer = null
+let localSnapshotVersion = null
+
+function getDeviceId() {
+  const existingId = localStorage.getItem('tubora-device-id')
+  if (existingId) return existingId
+
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  const deviceId = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  localStorage.setItem('tubora-device-id', deviceId)
+  return deviceId
+}
 
 async function getSnapshot() {
+  localSnapshotVersion = {
+    createdAt: new Date().toISOString(),
+    deviceId: getDeviceId()
+  }
+
   const [settings, profiles, playlists, history, searchHistory] = await Promise.all([
     DBSettingHandlers.find(),
     DBProfileHandlers.find(),
@@ -129,7 +145,7 @@ async function getSnapshot() {
   return {
     format: 'tubora-device-library',
     version: 1,
-    createdAt: new Date().toISOString(),
+    ...localSnapshotVersion,
     settings: settings.filter(({ _id }) => {
       return typeof _id === 'string' &&
         !NON_TRANSFERABLE_SETTINGS.has(_id) &&
@@ -153,6 +169,10 @@ async function applySnapshot(snapshot) {
     throw new Error('The paired device sent an unsupported library format.')
   }
 
+  if (typeof snapshot.deviceId !== 'string' || !Number.isFinite(Date.parse(snapshot.createdAt))) {
+    throw new Error('The paired device sent invalid sync metadata.')
+  }
+
   const collections = ['settings', 'profiles', 'playlists', 'history', 'searchHistory']
   for (const collection of collections) {
     if (!Array.isArray(snapshot[collection]) || snapshot[collection].length > 100_000) {
@@ -160,35 +180,63 @@ async function applySnapshot(snapshot) {
     }
   }
 
+  const incomingTime = Date.parse(snapshot.createdAt)
+  const localTime = Date.parse(localSnapshotVersion?.createdAt || '')
+  const incomingWins = incomingTime > localTime ||
+    (incomingTime === localTime && snapshot.deviceId > (localSnapshotVersion?.deviceId || ''))
+
+  const [localSettings, localProfiles, localPlaylists, localHistory, localSearchHistory] = await Promise.all([
+    DBSettingHandlers.find(),
+    DBProfileHandlers.find(),
+    DBPlaylistHandlers.find(),
+    DBHistoryHandlers.find(),
+    DBSearchHistoryHandlers.find()
+  ])
+
+  const existingSettings = new Set(localSettings.map(({ _id }) => _id))
+  const existingProfiles = new Set(localProfiles.map(({ _id }) => _id))
+  const existingPlaylists = new Set(localPlaylists.map(({ _id }) => _id))
+  const existingHistory = new Set(localHistory.map(({ videoId }) => videoId))
+  const existingSearchHistory = new Set(localSearchHistory.map(({ _id }) => _id))
+
   for (const setting of snapshot.settings) {
     if (isPlainRecord(setting) &&
         typeof setting._id === 'string' &&
         !NON_TRANSFERABLE_SETTINGS.has(setting._id) &&
-        !['settingsPassword', 'bounds'].includes(setting._id)) {
+        !['settingsPassword', 'bounds'].includes(setting._id) &&
+        (incomingWins || !existingSettings.has(setting._id))) {
       await DBSettingHandlers.upsert(setting._id, setting.value)
     }
   }
 
   for (const profile of snapshot.profiles) {
-    if (isPlainRecord(profile) && typeof profile._id === 'string') {
+    if (isPlainRecord(profile) &&
+        typeof profile._id === 'string' &&
+        (incomingWins || !existingProfiles.has(profile._id))) {
       await DBProfileHandlers.upsert(profile)
     }
   }
 
   for (const playlist of snapshot.playlists) {
-    if (isPlainRecord(playlist) && typeof playlist._id === 'string') {
+    if (isPlainRecord(playlist) &&
+        typeof playlist._id === 'string' &&
+        (incomingWins || !existingPlaylists.has(playlist._id))) {
       await DBPlaylistHandlers.upsert(playlist)
     }
   }
 
   for (const video of snapshot.history) {
-    if (isPlainRecord(video) && typeof video.videoId === 'string') {
+    if (isPlainRecord(video) &&
+        typeof video.videoId === 'string' &&
+        (incomingWins || !existingHistory.has(video.videoId))) {
       await DBHistoryHandlers.upsert(video)
     }
   }
 
   for (const entry of snapshot.searchHistory) {
-    if (isPlainRecord(entry) && typeof entry._id === 'string') {
+    if (isPlainRecord(entry) &&
+        typeof entry._id === 'string' &&
+        (incomingWins || !existingSearchHistory.has(entry._id))) {
       await DBSearchHistoryHandlers.upsert(entry)
     }
   }
@@ -247,4 +295,8 @@ function disconnect() {
 function reloadTubora() {
   window.location.reload()
 }
+
+onBeforeUnmount(() => {
+  activeTransfer?.disconnect()
+})
 </script>
