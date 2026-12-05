@@ -238,11 +238,41 @@ async function applySnapshot(snapshot) {
   }
 
   for (const profile of snapshot.profiles) {
-    if (isPlainRecord(profile) &&
-        typeof profile._id === 'string' &&
-        (incomingWins || !existingProfiles.has(profile._id))) {
+    if (!isPlainRecord(profile) || typeof profile._id !== 'string') continue
+
+    const localProfile = localProfiles.find(({ _id }) => _id === profile._id)
+    if (!localProfile) {
       await DBProfileHandlers.upsert(profile)
+      continue
     }
+
+    // Subscriptions are additive during sync so both devices keep channels
+    // added on either side, even when one snapshot is older.
+    const preferredProfile = incomingWins ? profile : localProfile
+    const fallbackProfile = incomingWins ? localProfile : profile
+    const mergedSubscriptions = new Map()
+
+    for (const channel of Array.isArray(fallbackProfile.subscriptions)
+      ? fallbackProfile.subscriptions
+      : []) {
+      if (isPlainRecord(channel) && typeof channel.id === 'string') {
+        mergedSubscriptions.set(channel.id, channel)
+      }
+    }
+
+    for (const channel of Array.isArray(preferredProfile.subscriptions)
+      ? preferredProfile.subscriptions
+      : []) {
+      if (isPlainRecord(channel) && typeof channel.id === 'string') {
+        mergedSubscriptions.set(channel.id, channel)
+      }
+    }
+
+    await DBProfileHandlers.upsert({
+      ...fallbackProfile,
+      ...preferredProfile,
+      subscriptions: [...mergedSubscriptions.values()]
+    })
   }
 
   for (const playlist of snapshot.playlists) {
