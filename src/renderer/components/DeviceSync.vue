@@ -105,7 +105,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import FtButton from './FtButton/FtButton.vue'
@@ -125,13 +125,17 @@ import './DeviceSync.css'
 
 const { t } = useI18n()
 
-const relayUrl = ref('')
+const relayUrl = ref(localStorage.getItem('tubora-device-sync-relay') || '')
 const pairingCode = ref('')
 const pairingCodeInput = ref('')
 const status = ref('')
 const isBusy = ref(false)
 const isPaired = ref(false)
 const reloadRequired = ref(false)
+
+watch(relayUrl, (value) => {
+  localStorage.setItem('tubora-device-sync-relay', value)
+})
 
 let activeTransfer = null
 let localSnapshotVersion = null
