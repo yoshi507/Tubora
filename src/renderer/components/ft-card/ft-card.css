@@ -6,7 +6,6 @@
   padding-block: 3px 16px;
   padding-inline: 16px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 7%);
-  -webkit-backdrop-filter: blur(var(--tubora-glass-blur)) saturate(135%);
   backdrop-filter: blur(14px) saturate(135%);
 }
 
@@ -21,7 +20,7 @@
   }
 }
 
-@media (max-width: 680px) {
+@media (width <= 680px) {
   .ft-card {
     border-radius: 13px;
     margin: 6px;
