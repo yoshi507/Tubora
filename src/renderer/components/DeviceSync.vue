@@ -1,10 +1,10 @@
 <template>
   <FtSettingsSection :title="t('Settings.Device Sync')">
     <p class="deviceSyncDescription">
-      {{ t('Pair devices without an account. Your library is encrypted before it leaves this device.') }}
+      {{ t('Settings.Device Sync Description') }}
     </p>
     <label class="deviceSyncLabel" for="tubora-relay-url">
-      {{ t('WebSocket relay URL') }}
+      {{ t('Settings.WebSocket Relay URL') }}
     </label>
     <input
       id="tubora-relay-url"
@@ -16,38 +16,38 @@
       spellcheck="false"
     >
     <p class="deviceSyncHint">
-      {{ t('A self-hosted relay is required. See the relay setup guide for instructions.') }}
+      {{ t('Settings.Device Sync Relay Hint') }}
       <a
         href="https://github.com/yoshi507/Tubora/tree/development/sync-relay"
         target="_blank"
         rel="noreferrer"
-      >{{ t('Relay setup guide') }}</a>
+      >{{ t('Settings.Relay Setup Guide') }}</a>
     </p>
     <div class="deviceSyncActions">
       <FtButton
-        :label="t('Create pairing code')"
+        :label="t('Settings.Create Pairing Code')"
         :disabled="isBusy || isPaired"
         @click="createPairing"
       />
       <FtButton
-        :label="t('Pair with code')"
+        :label="t('Settings.Pair with Code')"
         :disabled="isBusy || isPaired"
         @click="joinPairing"
       />
       <FtButton
         v-if="isPaired"
-        :label="t('Disconnect')"
+        :label="t('Settings.Disconnect Pairing')"
         @click="disconnect"
       />
       <FtButton
         v-if="reloadRequired"
-        :label="t('Reload Tubora to apply imported data')"
+        :label="t('Settings.Reload Tubora')"
         @click="reloadTubora"
       />
     </div>
     <template v-if="pairingCode">
       <label class="deviceSyncLabel" for="tubora-pairing-code">
-        {{ t('Your pairing code') }}
+        {{ t('Settings.Your Pairing Code') }}
       </label>
       <textarea
         id="tubora-pairing-code"
@@ -59,11 +59,11 @@
         @focus="$event.target.select()"
       />
       <p class="deviceSyncHint">
-        {{ t('Copy this code to the other device. It contains the encryption key. Keep it private.') }}
+        {{ t('Settings.Pairing Code Privacy Hint') }}
       </p>
     </template>
     <label class="deviceSyncLabel" for="tubora-join-code">
-      {{ t('Pairing code from the other device') }}
+      {{ t('Settings.Peer Pairing Code') }}
     </label>
     <textarea
       id="tubora-join-code"
@@ -81,7 +81,7 @@
       {{ status }}
     </p>
     <p class="deviceSyncHint">
-      {{ t('Pairing transfers subscriptions, profiles, playlists, watch history, search history and transferable settings. It merges records; deletions are not synchronised.') }}
+      {{ t('Settings.Device Sync Transfer Details') }}
     </p>
   </FtSettingsSection>
 </template>
@@ -199,12 +199,12 @@ async function applySnapshot(snapshot) {
 async function startTransfer(role) {
   if (isBusy.value || isPaired.value) return
   if (!relayUrl.value.trim()) {
-    status.value = t('Enter your WebSocket relay URL first.')
+    status.value = t('Settings.Enter Relay URL First')
     return
   }
 
   isBusy.value = true
-  status.value = t('Connecting to the pairing relay…')
+  status.value = t('Settings.Connecting to Pairing Relay')
 
   try {
     activeTransfer = await startDeviceTransfer({
