@@ -2,7 +2,7 @@ import packageDetails from '../package.json' with { type: 'json' }
 
 /** @type {import('electron-builder').Configuration} */
 export default {
-  appId: `io.tubora.app`,
+  appId: 'io.tubora.app',
   copyright: 'Copyleft © 2020-2026',
   // asar: false,
   // compression: 'store',
