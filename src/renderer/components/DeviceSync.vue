@@ -275,11 +275,42 @@ async function applySnapshot(snapshot) {
   }
 
   for (const playlist of snapshot.playlists) {
-    if (isPlainRecord(playlist) &&
-        typeof playlist._id === 'string' &&
-        (incomingWins || !existingPlaylists.has(playlist._id))) {
+    if (!isPlainRecord(playlist) || typeof playlist._id !== 'string') continue
+
+    const localPlaylist = localPlaylists.find(({ _id }) => _id === playlist._id)
+    if (!localPlaylist) {
       await DBPlaylistHandlers.upsert(playlist)
+      continue
     }
+
+    // Keep additions from both devices in shared playlists (including
+    // Favorites and Watch Later), while retaining the preferred ordering.
+    const preferredPlaylist = incomingWins ? playlist : localPlaylist
+    const fallbackPlaylist = incomingWins ? localPlaylist : playlist
+    const preferredVideos = Array.isArray(preferredPlaylist.videos)
+      ? preferredPlaylist.videos
+      : []
+    const fallbackVideos = Array.isArray(fallbackPlaylist.videos)
+      ? fallbackPlaylist.videos
+      : []
+    const mergedVideos = [...preferredVideos]
+    const videoIds = new Set(preferredVideos
+      .filter(video => isPlainRecord(video) && typeof video.videoId === 'string')
+      .map(video => video.videoId))
+
+    for (const video of fallbackVideos) {
+      if (!isPlainRecord(video) || typeof video.videoId !== 'string') continue
+      if (!videoIds.has(video.videoId)) {
+        mergedVideos.push(video)
+        videoIds.add(video.videoId)
+      }
+    }
+
+    await DBPlaylistHandlers.upsert({
+      ...fallbackPlaylist,
+      ...preferredPlaylist,
+      videos: mergedVideos
+    })
   }
 
   for (const video of snapshot.history) {
