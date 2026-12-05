@@ -40,3 +40,65 @@
   color: inherit;
   text-decoration: none;
 }
+
+
+/* Tubora channel cards */
+.ft-list-channel.grid {
+  background: color-mix(in srgb, var(--card-bg-color) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary-text-color) 8%, transparent);
+  border-radius: 16px;
+  box-shadow: 0 5px 18px rgb(0 0 0 / 5%);
+  min-inline-size: 0;
+  padding: 14px 10px;
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+
+  .channelThumbnail .channelThumbnailLink .channelImage,
+  .channelThumbnail .channelThumbnailLink .gameImage {
+    border-radius: 50%;
+    block-size: 112px;
+    inline-size: 112px;
+    object-fit: cover;
+  }
+
+  .info .title {
+    font-size: 16px;
+    font-weight: 650;
+    line-height: 1.35;
+  }
+
+  .info .infoLine {
+    color: var(--secondary-text-color);
+    font-size: 12px;
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .ft-list-channel.grid:hover {
+    border-color: color-mix(in srgb, var(--primary-color) 36%, transparent);
+    box-shadow: 0 12px 28px rgb(0 0 0 / 12%);
+    transform: translateY(-3px);
+  }
+}
+
+@media (width <= 680px) {
+  .ft-list-channel.grid {
+    border-radius: 12px;
+    padding: 10px 7px;
+
+    .channelThumbnail .channelThumbnailLink .channelImage,
+    .channelThumbnail .channelThumbnailLink .gameImage {
+      block-size: 88px;
+      inline-size: 88px;
+    }
+
+    .info .title {
+      font-size: 14px;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ft-list-channel.grid {
+    transition: none;
+  }
+}
