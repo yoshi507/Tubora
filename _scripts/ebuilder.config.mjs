@@ -93,7 +93,7 @@ export default {
       '--socket=pulseaudio',
       '--share=network',
       '--own-name=org.mpris.MediaPlayer2.chromium.*',
-      '--own-name=org.mpris.MediaPlayer2.freetube',
+      '--own-name=org.mpris.MediaPlayer2.tubora',
       '--talk-name=org.freedesktop.PowerManagement',
       '--talk-name=org.freedesktop.ScreenSaver',
       '--talk-name=org.gnome.SessionManager',
@@ -110,10 +110,10 @@ export default {
     type: 'distribution',
     extendInfo: {
       CFBundleURLTypes: [
-        'freetube'
+        'tubora'
       ],
       CFBundleURLSchemes: [
-        'freetube'
+        'tubora'
       ],
 
       // Clear the default usage descriptions in the Info.plist file set by Electron that we don't need
