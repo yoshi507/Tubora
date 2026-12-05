@@ -372,6 +372,8 @@ Settings:
     Secondary Color Theme: 'Secondary colour theme'
         #* Main Color Theme
     UI Scale: UI Scale
+    Glass Blur: Glass blur
+    Glass Transparency: Glass transparency
     Disable Smooth Scrolling: Disable smooth scrolling
     Expand Side Bar by Default: Expand side bar by default
     Hide Side Bar Labels: Hide side bar labels
