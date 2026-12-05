@@ -29,7 +29,7 @@ function createPairingCode(roomId, secret) {
   return 'tubora1.' + roomId + '.' + secret
 }
 
-function parsePairingCode(code) {
+export function parsePairingCode(code) {
   const parts = code.trim().split('.')
   if (parts.length !== 3 || parts[0] !== 'tubora1') {
     throw new Error('That is not a valid Tubora pairing code.')
@@ -43,7 +43,7 @@ function parsePairingCode(code) {
   return { roomId, secret }
 }
 
-function validateRelayUrl(value) {
+export function validateRelayUrl(value) {
   let url
   try {
     url = new URL(value)
@@ -55,7 +55,8 @@ function validateRelayUrl(value) {
     throw new Error('The relay URL must start with ws:// or wss://.')
   }
 
-  if (url.protocol === 'ws:' && !['localhost', '127.0.0.1', '::1'].includes(url.hostname)) {
+  const hostname = url.hostname.replace(/^\\[|\\]$/gu, '')
+  if (url.protocol === 'ws:' && !['localhost', '127.0.0.1', '::1'].includes(hostname)) {
     throw new Error('Use wss:// for a relay outside this device.')
   }
 
