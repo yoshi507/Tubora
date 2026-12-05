@@ -119,7 +119,11 @@ import {
   DBSettingHandlers
 } from '../../datastores/handlers/index'
 import { NON_TRANSFERABLE_SETTINGS } from '../store/modules/settings'
-import { startDeviceTransfer } from '../helpers/deviceSync'
+import {
+  mergePlaylistRecord,
+  mergeProfileRecord,
+  startDeviceTransfer
+} from '../helpers/deviceSync'
 
 import './DeviceSync.css'
 
@@ -244,33 +248,7 @@ async function applySnapshot(snapshot) {
       continue
     }
 
-    // Subscriptions are additive during sync so both devices keep channels
-    // added on either side, even when one snapshot is older.
-    const preferredProfile = incomingWins ? profile : localProfile
-    const fallbackProfile = incomingWins ? localProfile : profile
-    const mergedSubscriptions = new Map()
-
-    for (const channel of Array.isArray(fallbackProfile.subscriptions)
-      ? fallbackProfile.subscriptions
-      : []) {
-      if (isPlainRecord(channel) && typeof channel.id === 'string') {
-        mergedSubscriptions.set(channel.id, channel)
-      }
-    }
-
-    for (const channel of Array.isArray(preferredProfile.subscriptions)
-      ? preferredProfile.subscriptions
-      : []) {
-      if (isPlainRecord(channel) && typeof channel.id === 'string') {
-        mergedSubscriptions.set(channel.id, channel)
-      }
-    }
-
-    await DBProfileHandlers.upsert({
-      ...fallbackProfile,
-      ...preferredProfile,
-      subscriptions: [...mergedSubscriptions.values()]
-    })
+    await DBProfileHandlers.upsert(mergeProfileRecord(localProfile, profile, incomingWins))
   }
 
   for (const playlist of snapshot.playlists) {
@@ -282,34 +260,7 @@ async function applySnapshot(snapshot) {
       continue
     }
 
-    // Keep additions from both devices in shared playlists (including
-    // Favorites and Watch Later), while retaining the preferred ordering.
-    const preferredPlaylist = incomingWins ? playlist : localPlaylist
-    const fallbackPlaylist = incomingWins ? localPlaylist : playlist
-    const preferredVideos = Array.isArray(preferredPlaylist.videos)
-      ? preferredPlaylist.videos
-      : []
-    const fallbackVideos = Array.isArray(fallbackPlaylist.videos)
-      ? fallbackPlaylist.videos
-      : []
-    const mergedVideos = [...preferredVideos]
-    const videoIds = new Set(preferredVideos
-      .filter(video => isPlainRecord(video) && typeof video.videoId === 'string')
-      .map(video => video.videoId))
-
-    for (const video of fallbackVideos) {
-      if (!isPlainRecord(video) || typeof video.videoId !== 'string') continue
-      if (!videoIds.has(video.videoId)) {
-        mergedVideos.push(video)
-        videoIds.add(video.videoId)
-      }
-    }
-
-    await DBPlaylistHandlers.upsert({
-      ...fallbackPlaylist,
-      ...preferredPlaylist,
-      videos: mergedVideos
-    })
+    await DBPlaylistHandlers.upsert(mergePlaylistRecord(localPlaylist, playlist, incomingWins))
   }
 
   for (const video of snapshot.history) {

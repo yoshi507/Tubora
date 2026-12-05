@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { parsePairingCode, validateRelayUrl } from '../src/renderer/helpers/deviceSync.js'
+import {
+  mergePlaylistRecord,
+  mergeProfileRecord,
+  parsePairingCode,
+  validateRelayUrl
+} from '../src/renderer/helpers/deviceSync.js'
 
 test('parses a complete Tubora pairing code', () => {
   const roomId = '123456789012345678901234'
@@ -22,4 +27,53 @@ test('requires secure WebSocket for remote pairing relays', () => {
   assert.equal(validateRelayUrl('ws://[::1]:8787'), 'ws://[::1]:8787/')
   assert.throws(() => validateRelayUrl('ws://relay.example.net'), /Use wss/)
   assert.throws(() => validateRelayUrl('https://relay.example.net'), /must start with ws/)
+})
+
+
+test('merges subscriptions from both devices and prefers the newer profile fields', () => {
+  const local = {
+    _id: 'main',
+    name: 'Local name',
+    subscriptions: [
+      { id: 'channel-a', name: 'Local A' },
+      { id: 'channel-shared', name: 'Local shared' }
+    ]
+  }
+  const incoming = {
+    _id: 'main',
+    name: 'Incoming name',
+    subscriptions: [
+      { id: 'channel-shared', name: 'Incoming shared' },
+      { id: 'channel-b', name: 'Incoming B' }
+    ]
+  }
+
+  const merged = mergeProfileRecord(local, incoming, true)
+  assert.equal(merged.name, 'Incoming name')
+  assert.deepEqual(merged.subscriptions, [
+    { id: 'channel-a', name: 'Local A' },
+    { id: 'channel-shared', name: 'Incoming shared' },
+    { id: 'channel-b', name: 'Incoming B' }
+  ])
+})
+
+test('merges playlist additions without duplicating videos', () => {
+  const local = {
+    _id: 'favorites',
+    playlistName: 'Local title',
+    videos: [{ videoId: 'video-a' }, { videoId: 'video-shared', title: 'Local copy' }]
+  }
+  const incoming = {
+    _id: 'favorites',
+    playlistName: 'Incoming title',
+    videos: [{ videoId: 'video-shared', title: 'Incoming copy' }, { videoId: 'video-b' }]
+  }
+
+  const merged = mergePlaylistRecord(local, incoming, true)
+  assert.equal(merged.playlistName, 'Incoming title')
+  assert.deepEqual(merged.videos, [
+    { videoId: 'video-shared', title: 'Incoming copy' },
+    { videoId: 'video-b' },
+    { videoId: 'video-a' }
+  ])
 })

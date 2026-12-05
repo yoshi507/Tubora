@@ -4,6 +4,63 @@ const CHUNK_SIZE = 24 * 1024
 const MAX_TRANSFER_BYTES = 25 * 1024 * 1024
 const MAX_CHUNKS = Math.ceil(MAX_TRANSFER_BYTES / CHUNK_SIZE)
 
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function mergeProfileRecord(localProfile, incomingProfile, incomingWins) {
+  const preferred = incomingWins ? incomingProfile : localProfile
+  const fallback = incomingWins ? localProfile : incomingProfile
+  const subscriptions = new Map()
+
+  for (const channel of Array.isArray(fallback.subscriptions) ? fallback.subscriptions : []) {
+    if (isPlainRecord(channel) && typeof channel.id === 'string') {
+      subscriptions.set(channel.id, channel)
+    }
+  }
+
+  for (const channel of Array.isArray(preferred.subscriptions) ? preferred.subscriptions : []) {
+    if (isPlainRecord(channel) && typeof channel.id === 'string') {
+      subscriptions.set(channel.id, channel)
+    }
+  }
+
+  return {
+    ...fallback,
+    ...preferred,
+    subscriptions: [...subscriptions.values()]
+  }
+}
+
+export function mergePlaylistRecord(localPlaylist, incomingPlaylist, incomingWins) {
+  const preferred = incomingWins ? incomingPlaylist : localPlaylist
+  const fallback = incomingWins ? localPlaylist : incomingPlaylist
+  const videos = []
+  const videoIds = new Set()
+
+  for (const video of Array.isArray(preferred.videos) ? preferred.videos : []) {
+    if (!isPlainRecord(video) || typeof video.videoId !== 'string' || videoIds.has(video.videoId)) {
+      continue
+    }
+    videos.push(video)
+    videoIds.add(video.videoId)
+  }
+
+  for (const video of Array.isArray(fallback.videos) ? fallback.videos : []) {
+    if (!isPlainRecord(video) || typeof video.videoId !== 'string' || videoIds.has(video.videoId)) {
+      continue
+    }
+    videos.push(video)
+    videoIds.add(video.videoId)
+  }
+
+  return {
+    ...fallback,
+    ...preferred,
+    videos
+  }
+}
+
 function randomBytes(length) {
   return crypto.getRandomValues(new Uint8Array(length))
 }
