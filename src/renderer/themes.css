@@ -2186,3 +2186,40 @@ body[class] {
   --logo-secondary-color: #77b7ff;
   --logo-tertiary-color: #ffffff;
 }
+
+
+/*************** TUBORA MOBILE POLISH ***************/
+@media (max-width: 680px) {
+  .topNav {
+    padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
+  }
+
+  .topNav .navButton,
+  .topNav :deep(.iconButton) {
+    min-inline-size: 42px;
+    min-block-size: 42px;
+  }
+
+  .sideNav {
+    padding-block-end: env(safe-area-inset-bottom);
+  }
+
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  a,
+  [role='button'] {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:active,
+  [role='button']:active {
+    transform: scale(0.98);
+  }
+}
