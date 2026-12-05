@@ -231,3 +231,10 @@
     }
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .topNav,
+  .topNav .logoButton {
+    transition: none;
+  }
+}
