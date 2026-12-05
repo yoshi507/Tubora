@@ -40,6 +40,6 @@ Place a TLS reverse proxy in front of the container. Do not expose an unencrypte
 - The secret portion of the pairing code is never sent to this server.
 - Messages are limited to 16 KiB and connections are rate-limited.
 - The client uses WebRTC with a public STUN server. Networks that block direct peer-to-peer traffic may require a TURN service; TURN configuration is not bundled yet.
-- Pairing performs an encrypted library merge when connected. Run it again to transfer later changes. Deletions are not propagated as tombstones yet.
+- Pairing performs an encrypted library merge when connected. Conflicting records use the newer pairing snapshot timestamp, so keep device clocks accurate. Run it again to transfer later changes. Deletions are not propagated as tombstones yet.
 
 This relay is intentionally simple. Keep it updated and terminate TLS at a trusted reverse proxy.
