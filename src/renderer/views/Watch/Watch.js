@@ -1605,7 +1605,7 @@ export default defineComponent({
               return
             }
 
-            this.showProxyHelp = true
+            this.showProxyHelp = !!process.env.IS_ELECTRON
 
             if (this.videoGenreIsMusic) {
               this.errorMessage = '[BAD_HTTP_STATUS: 403] Potential causes: IP block, streaming URL deciphering failed or music video geo-block'
