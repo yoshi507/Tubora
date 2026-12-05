@@ -92,6 +92,9 @@
     <p class="deviceSyncHint">
       {{ t('Settings.Device Sync Transfer Details') }}
     </p>
+    <p class="deviceSyncHint">
+      {{ t('Settings.Device Sync Network Privacy') }}
+    </p>
   </FtSettingsSection>
 </template>
 
