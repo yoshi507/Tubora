@@ -163,6 +163,7 @@
 import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 
 import GeneralSettings from '../../components/GeneralSettings/GeneralSettings.vue'
 import ThemeSettings from '../../components/ThemeSettings.vue'
@@ -192,6 +193,7 @@ const SETTINGS_MOBILE_WIDTH_THRESHOLD = 1015
 const SETTINGS_SEARCH_DEBOUNCE_MS = 150
 
 const { locale, t } = useI18n()
+const route = useRoute()
 
 const isInDesktopView = ref(true)
 const settingsSectionTypeOpenInMobile = ref(null)
@@ -400,6 +402,12 @@ function handleMounted() {
 
   // mark first section as active before any scrolling has taken place
   activeSection.value = settingsSectionComponents.value[0].type
+
+  const requestedSection = route.query.section
+  if (typeof requestedSection === 'string' &&
+      settingsSectionComponents.value.some(section => section.type === requestedSection)) {
+    navigateToSection(requestedSection)
+  }
 }
 
 function refreshSearchEntries() {

@@ -117,6 +117,14 @@
               >
                 {{ errorMessage }}
               </p>
+              <button
+                v-if="showProxyHelp"
+                class="proxySettingsButton"
+                type="button"
+                @click="openProxySettings"
+              >
+                {{ $t('Settings.Proxy Settings.Proxy Settings') }}
+              </button>
             </div>
           </div>
         </div>

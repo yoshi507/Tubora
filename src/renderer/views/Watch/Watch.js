@@ -178,6 +178,7 @@ export default defineComponent({
       errorMessage: null,
       /** @type {string[]|null} */
       customErrorIcon: null,
+      showProxyHelp: false,
       videoGenreIsMusic: false,
       contentDisclosures: null,
       /** @type {Date|null} */
@@ -1328,6 +1329,8 @@ export default defineComponent({
     },
 
     handleVideoLoaded: function () {
+      this.showProxyHelp = false
+
       // Only used one time = remove after use
       this.oneTimeTimestamp = null
 
@@ -1574,6 +1577,8 @@ export default defineComponent({
      * @param {import('shaka-player/dist/shaka-player.ui').default.util.Error} error
      */
     handlePlayerError: function (error) {
+      this.showProxyHelp = false
+
       // the error is logged to the console inside the player so we don't have to do it here
 
       const { Code } = shaka.util.Error
@@ -1600,6 +1605,8 @@ export default defineComponent({
               return
             }
 
+            this.showProxyHelp = true
+
             if (this.videoGenreIsMusic) {
               this.errorMessage = '[BAD_HTTP_STATUS: 403] Potential causes: IP block, streaming URL deciphering failed or music video geo-block'
             } else {
@@ -1620,6 +1627,10 @@ export default defineComponent({
       }
 
       this.handleActiveFormatUnavailable()
+    },
+
+    openProxySettings: function () {
+      this.$router.push({ path: '/settings', query: { section: 'proxy' } })
     },
 
     handleActiveFormatUnavailable: function() {
