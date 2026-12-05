@@ -66,6 +66,6 @@ Tubora is based on [FreeTube](https://github.com/FreeTubeApp/FreeTube) by the Fr
 
 ## Licence
 
-Tubora is distributed under **GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)**, in accordance with the upstream project. See [LICENSE](./LICENSE) for the full licence text.
+Tubora is distributed under **GNU Affero General Public License version 3 only (AGPL-3.0-only)**, in accordance with the upstream project. See [LICENSE](./LICENSE) for the full licence text.
 
 Changes and redistributed versions must comply with the AGPL and preserve applicable copyright and licence notices.
