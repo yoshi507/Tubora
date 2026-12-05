@@ -66,6 +66,12 @@ function connectRelay(url, roomId, role, callbacks) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url)
     let settled = false
+    const timeout = setTimeout(() => {
+      if (!settled) {
+        socket.close()
+        reject(new Error('The pairing relay did not respond within 10 seconds.'))
+      }
+    }, 10_000)
 
     socket.addEventListener('open', () => {
       socket.send(JSON.stringify({ type: 'join', roomId, role }))
@@ -82,6 +88,7 @@ function connectRelay(url, roomId, role, callbacks) {
 
       if (message.type === 'joined' && !settled) {
         settled = true
+        clearTimeout(timeout)
         resolve({
           send(payload) {
             if (socket.readyState !== WebSocket.OPEN) {
@@ -108,10 +115,12 @@ function connectRelay(url, roomId, role, callbacks) {
     })
 
     socket.addEventListener('error', () => {
+      clearTimeout(timeout)
       if (!settled) reject(new Error('Could not connect to the pairing relay. Check the URL and server.'))
     })
 
     socket.addEventListener('close', (event) => {
+      clearTimeout(timeout)
       if (!settled) {
         reject(new Error(event.reason || 'The pairing relay closed the connection.'))
       } else {
@@ -265,7 +274,9 @@ export async function startDeviceTransfer(options) {
     const snapshot = JSON.parse(decoder.decode(combined))
     await options.applySnapshot(snapshot)
     transfers.delete(message.transferId)
-    channel?.send(JSON.stringify({ type: 'complete' }))
+    if (channel?.readyState === 'open') {
+      channel.send(JSON.stringify({ type: 'complete' }))
+    }
     status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
