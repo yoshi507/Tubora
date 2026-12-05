@@ -11,9 +11,8 @@
   align-content: center;
   align-items: center;
   background-color: color-mix(in srgb, var(--card-bg-color) var(--tubora-glass-opacity), transparent);
-  border-bottom: 1px solid color-mix(in srgb, var(--primary-text-color) 9%, transparent);
+  border-block-end: 1px solid color-mix(in srgb, var(--primary-text-color) 9%, transparent);
   box-shadow: 0 8px 28px rgb(0 0 0 / 9%);
-  -webkit-backdrop-filter: blur(var(--tubora-glass-blur)) saturate(155%);
   backdrop-filter: blur(22px) saturate(155%);
   display: flex;
   block-size: 60px;
