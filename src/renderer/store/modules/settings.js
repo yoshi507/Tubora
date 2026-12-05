@@ -163,9 +163,11 @@ const state = {
   backendFallback: false,
   backendPreference: !process.env.SUPPORTS_LOCAL_API ? 'invidious' : 'local',
   barColor: false,
+  tuboraGlassTransparency: 78,
+  tuboraGlassBlur: 22,
   checkForUpdates: true,
   baseTheme: 'system',
-  mainColor: 'Red',
+  mainColor: 'Blue',
   secColor: 'Blue',
   defaultAutoplayInterruptionIntervalHours: 3,
   defaultCaptionSettings: '{}',
@@ -402,6 +404,14 @@ const sideEffectHandlers = {
     sessionStorage.setItem('volume', value)
     value === 0 ? sessionStorage.setItem('muted', 'true') : sessionStorage.setItem('muted', 'false')
     sessionStorage.setItem('defaultVolume', value)
+  },
+
+  tuboraGlassTransparency: (_, value) => {
+    document.documentElement.style.setProperty('--tubora-glass-opacity', `${value}%`)
+  },
+
+  tuboraGlassBlur: (_, value) => {
+    document.documentElement.style.setProperty('--tubora-glass-blur', `${value}px`)
   },
 
   uiScale: (_, value) => {
