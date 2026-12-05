@@ -2,7 +2,7 @@ import packageDetails from '../package.json' with { type: 'json' }
 
 /** @type {import('electron-builder').Configuration} */
 export default {
-  appId: `io.freetubeapp.${packageDetails.name}`,
+  appId: `io.tubora.app`,
   copyright: 'Copyleft © 2020-2026',
   // asar: false,
   // compression: 'store',
@@ -12,9 +12,9 @@ export default {
   },
   protocols: [
     {
-      name: 'FreeTube',
+      name: 'Tubora',
       schemes: [
-        'freetube'
+        'tubora'
       ]
     }
   ],
