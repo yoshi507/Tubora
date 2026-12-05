@@ -145,7 +145,7 @@
 }
 
 .ft-list-video.grid .title {
-  font-size: clamp(14px, 1.1vw, 16px);
+  font-size: clamp(14px, 1.1vi, 16px);
   line-height: 1.35;
   font-weight: 650;
   display: -webkit-box;
@@ -170,8 +170,10 @@
   backdrop-filter: blur(8px);
   font-size: 11px;
   font-weight: 650;
-  margin: 0 7px 15px 0;
-  padding: 4px 7px;
+  margin-block: 0 15px;
+  margin-inline: 0 7px;
+  padding-block: 4px;
+  padding-inline: 7px;
 }
 
 .ft-list-video.grid .videoDuration.live {
@@ -184,7 +186,8 @@
 
 .ft-list-video.grid .videoTag {
   border-radius: 5px;
-  padding: 3px 6px;
+  padding-block: 3px;
+  padding-inline: 6px;
 }
 
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
