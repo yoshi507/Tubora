@@ -6,7 +6,7 @@
   padding-block: 3px 16px;
   padding-inline: 16px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 7%);
-  backdrop-filter: blur(14px) saturate(135%);
+  backdrop-filter: blur(var(--tubora-glass-blur)) saturate(135%);
 }
 
 @media (prefers-reduced-motion: no-preference) {
