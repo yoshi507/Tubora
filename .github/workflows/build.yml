@@ -27,14 +27,35 @@ cache-mode: none
 permissions: {}
 
 jobs:
+  validate:
+    name: Tubora build validation
+    if: github.repository == 'yoshi507/Tubora'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 #v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 #v6.1.1
+        with:
+          version: 11
+          cache: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm run pack
+      - run: pnpm run pack:web
+
   build:
     name: Build
 
     # As this action runs on every push to the default branch and uses quite a lot of resources (both minutes and caches),
-    # only run it in the FreeTubeApp/Tubora repository to avoid unnecessary GitHub Actions usage/billing in forks.
-    # Still allow manually triggering the workflow.
-    # If a fork does need this workflow to run on every push to the default branch, they can change this condition in their fork to include their repository.
-    if: github.repository == 'FreeTubeApp/FreeTube' || github.repository == 'yoshi507/Tubora' || github.event_name == 'workflow_dispatch'
+    # Full multi-platform packages are built on demand for forks.
+    if: github.repository == 'FreeTubeApp/FreeTube' || github.event_name == 'workflow_dispatch'
 
     cache-mode: write
     permissions:
