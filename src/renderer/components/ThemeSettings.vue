@@ -54,6 +54,27 @@
       <br>
     </template>
     <FtFlexBox>
+      <FtSlider
+        :label="t('Settings.Theme Settings.Glass Transparency')"
+        :default-value="tuboraGlassTransparency"
+        :min-value="45"
+        :max-value="100"
+        :step="1"
+        value-extension="%"
+        @change="updateTuboraGlassTransparency"
+      />
+      <FtSlider
+        :label="t('Settings.Theme Settings.Glass Blur')"
+        :default-value="tuboraGlassBlur"
+        :min-value="0"
+        :max-value="36"
+        :step="1"
+        value-extension="px"
+        @change="updateTuboraGlassBlur"
+      />
+    </FtFlexBox>
+    <br>
+    <FtFlexBox>
       <FtSelect
         :placeholder="$t('Settings.Theme Settings.Base Theme.Base Theme')"
         :value="baseTheme"
@@ -111,6 +132,17 @@ import { colors } from '../helpers/colors'
 import { useColorTranslations } from '../composables/colors'
 
 const { t } = useI18n()
+
+const tuboraGlassTransparency = computed(() => store.getters.getTuboraGlassTransparency)
+const tuboraGlassBlur = computed(() => store.getters.getTuboraGlassBlur)
+
+function updateTuboraGlassTransparency(value) {
+  store.dispatch('updateTuboraGlassTransparency', value)
+}
+
+function updateTuboraGlassBlur(value) {
+  store.dispatch('updateTuboraGlassBlur', value)
+}
 
 // Themes are devided into 3 groups.
 // The first group contains the default themes.
