@@ -2195,7 +2195,7 @@ body[class] {
   }
 
   .topNav .navButton,
-  .topNav :deep(.iconButton) {
+  .topNav .iconButton {
     min-inline-size: 42px;
     min-block-size: 42px;
   }
@@ -2218,8 +2218,8 @@ body[class] {
     -webkit-tap-highlight-color: transparent;
   }
 
-  button:active,
-  [role='button']:active {
+  .topNav .navButton:active,
+  .topNav [role='button']:active {
     transform: scale(0.98);
   }
 }
