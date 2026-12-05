@@ -1,7 +1,7 @@
 /**
  * @param {string | URL} url
  */
-export function isFreeTubeUrl(url) {
+export function isTuboraUrl(url) {
   let url_
 
   if (url instanceof URL) {
