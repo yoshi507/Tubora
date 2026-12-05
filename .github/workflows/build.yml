@@ -47,6 +47,10 @@ jobs:
           cache: false
       - run: pnpm install --frozen-lockfile
       - run: pnpm run lint
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools
       - run: pnpm run build
       - run: pnpm run pack:web
       - run: npm install --prefix sync-relay
