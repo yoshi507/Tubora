@@ -1,12 +1,12 @@
 .ft-card {
-  background-color: color-mix(in srgb, var(--card-bg-color) 84%, transparent);
+  background-color: color-mix(in srgb, var(--card-bg-color) var(--tubora-glass-opacity), transparent);
   border: 1px solid color-mix(in srgb, var(--primary-text-color) 7%, transparent);
   border-radius: 16px;
   margin: 8px;
   padding-block: 3px 16px;
   padding-inline: 16px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 7%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--tubora-glass-blur)) saturate(135%);
   backdrop-filter: blur(14px) saturate(135%);
 }
 
