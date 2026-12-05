@@ -1,0 +1,16 @@
+{
+  "name": "@tubora/sync-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Stateless WebSocket signalling relay for encrypted Tubora device pairing",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
