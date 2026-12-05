@@ -50,6 +50,8 @@ export default {
     }
   },
   linux: {
+    maintainer: 'Tubora Contributors <noreply@github.com>',
+    desktopName: 'Tubora',
     category: 'AudioVideo;Video;Player;Feed;Network',
     icon: '_icons/icon.svg',
     target: ['deb', 'zip', '7z', 'rpm', 'AppImage', 'pacman'], // 'flatpak'],
