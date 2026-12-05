@@ -1,0 +1,47 @@
+.deviceSyncDescription {
+  margin-block: 0 12px;
+}
+
+.deviceSyncLabel {
+  display: block;
+  font-weight: 600;
+  margin-block: 14px 6px;
+}
+
+.deviceSyncInput,
+.deviceSyncCode {
+  background: var(--search-bar-color);
+  border: 1px solid color-mix(in srgb, var(--primary-text-color) 16%, transparent);
+  border-radius: 10px;
+  box-sizing: border-box;
+  color: var(--primary-text-color);
+  inline-size: 100%;
+  padding: 10px 12px;
+}
+
+.deviceSyncCode {
+  font-family: monospace;
+  overflow-wrap: anywhere;
+  resize: vertical;
+}
+
+.deviceSyncHint {
+  color: var(--secondary-text-color);
+  font-size: 0.9em;
+  margin-block: 6px 12px;
+}
+
+.deviceSyncActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 12px;
+}
+
+.deviceSyncStatus {
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  border-radius: 10px;
+  margin-block: 12px;
+  min-block-size: 1.5em;
+  padding: 10px 12px;
+}
