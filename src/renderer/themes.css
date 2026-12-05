@@ -2177,6 +2177,7 @@ body:has(.prompt) {
 
 /*************** TUBORA BRAND OVERRIDES ***************/
 /* Keep the Tubora identity consistent across every inherited theme. */
+
 body[class] {
   --tubora-glass-opacity: 78%;
   --tubora-glass-blur: 22px;
@@ -2186,12 +2187,12 @@ body[class] {
   --logo-text-bar-color: url('../../_icons/textColorSmall.svg');
   --logo-primary-color: #3975f6;
   --logo-secondary-color: #77b7ff;
-  --logo-tertiary-color: #ffffff;
+  --logo-tertiary-color: #fff;
 }
 
 
 /*************** TUBORA MOBILE POLISH ***************/
-@media (max-width: 680px) {
+@media (width <= 680px) {
   .topNav {
     padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
   }
