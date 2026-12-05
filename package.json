@@ -3,7 +3,7 @@
   "productName": "Tubora",
   "description": "A privacy-focused YouTube client built on the FreeTube project.",
   "version": "0.26.0",
-  "license": "AGPL-3.0-or-later",
+  "license": "AGPL-3.0-only",
   "main": "./dist/main.js",
   "private": true,
   "author": {
