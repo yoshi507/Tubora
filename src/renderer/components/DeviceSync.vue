@@ -222,7 +222,6 @@ async function applySnapshot(snapshot) {
   ])
 
   const existingSettings = new Set(localSettings.map(({ _id }) => _id))
-  const existingPlaylists = new Set(localPlaylists.map(({ _id }) => _id))
   const existingHistory = new Set(localHistory.map(({ videoId }) => videoId))
   const existingSearchHistory = new Set(localSearchHistory.map(({ _id }) => _id))
 
