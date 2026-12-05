@@ -1,7 +1,30 @@
 .ft-card {
-  background-color: var(--card-bg-color);
+  background-color: color-mix(in srgb, var(--card-bg-color) 84%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary-text-color) 7%, transparent);
+  border-radius: 16px;
   margin: 8px;
   padding-block: 3px 16px;
   padding-inline: 16px;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 10%);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 7%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  backdrop-filter: blur(14px) saturate(135%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ft-card {
+    transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+  }
+
+  .ft-card:hover {
+    border-color: color-mix(in srgb, var(--primary-color) 24%, transparent);
+    box-shadow: 0 12px 30px rgb(0 0 0 / 11%);
+  }
+}
+
+@media (max-width: 680px) {
+  .ft-card {
+    border-radius: 13px;
+    margin: 6px;
+    padding-inline: 12px;
+  }
 }
