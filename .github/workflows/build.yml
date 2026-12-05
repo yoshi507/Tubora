@@ -51,6 +51,7 @@ jobs:
       - run: pnpm run pack:web
       - run: npm install --prefix sync-relay
       - run: node --check sync-relay/server.js
+      - run: npm test --prefix sync-relay
 
   build:
     name: Build
