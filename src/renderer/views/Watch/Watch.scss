@@ -85,6 +85,7 @@
       position: relative;
 
       .videoThumbnail {
+        display: block;
         inline-size: 100%;
       }
 
@@ -115,6 +116,8 @@
       }
 
       @media only screen and (width <= 680px) {
+        border-radius: 11px;
+
         .errorContainer {
           inset: 10px;
         }
