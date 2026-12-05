@@ -97,7 +97,7 @@ function connectRelay(url, roomId, role, callbacks) {
           }
         })
       } else if (message.type === 'peer-joined') {
-        callbacks.onPeerJoined?.()
+        Promise.resolve(callbacks.onPeerJoined?.()).catch(reject)
       } else if (message.type === 'peer-ready') {
         callbacks.onPeerReady?.()
       } else if (message.type === 'peer-left') {
@@ -169,6 +169,8 @@ export async function startDeviceTransfer(options) {
   let relay
   let channel
   let sentSnapshot = false
+  let remoteDescriptionReady = false
+  const pendingCandidates = []
   const transfers = new Map()
 
   const status = (message) => options.onStatus?.(message)
@@ -263,6 +265,7 @@ export async function startDeviceTransfer(options) {
     const snapshot = JSON.parse(decoder.decode(combined))
     await options.applySnapshot(snapshot)
     transfers.delete(message.transferId)
+    channel?.send(JSON.stringify({ type: 'complete' }))
     status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
@@ -307,13 +310,21 @@ export async function startDeviceTransfer(options) {
   const onSignal = async (payload) => {
     if (payload.description) {
       await peer.setRemoteDescription(new RTCSessionDescription(payload.description))
+      remoteDescriptionReady = true
       if (payload.description.type === 'offer') {
         const answer = await peer.createAnswer()
         await peer.setLocalDescription(answer)
         relay.send({ type: 'signal', payload: { description: peer.localDescription } })
       }
+      while (pendingCandidates.length > 0) {
+        await peer.addIceCandidate(new RTCIceCandidate(pendingCandidates.shift()))
+      }
     } else if (payload.candidate) {
-      await peer.addIceCandidate(new RTCIceCandidate(payload.candidate))
+      if (remoteDescriptionReady) {
+        await peer.addIceCandidate(new RTCIceCandidate(payload.candidate))
+      } else {
+        pendingCandidates.push(payload.candidate)
+      }
     }
   }
 
