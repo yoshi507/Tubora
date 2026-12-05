@@ -300,3 +300,9 @@
   }
 }
 
+
+@media (prefers-reduced-motion: reduce) {
+  .sideNav {
+    transition: none;
+  }
+}
