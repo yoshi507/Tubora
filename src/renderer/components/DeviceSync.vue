@@ -169,10 +169,11 @@ async function getSnapshot() {
     format: 'tubora-device-library',
     version: 1,
     ...localSnapshotVersion,
-    settings: settings.filter(({ _id }) => {
-      return typeof _id === 'string' &&
-        !NON_TRANSFERABLE_SETTINGS.has(_id) &&
-        !['settingsPassword', 'bounds'].includes(_id)
+    settings: settings.filter((setting) => {
+      return isPlainRecord(setting) &&
+        typeof setting._id === 'string' &&
+        !NON_TRANSFERABLE_SETTINGS.has(setting._id) &&
+        !['settingsPassword', 'bounds'].includes(setting._id)
     }),
     profiles,
     playlists,
