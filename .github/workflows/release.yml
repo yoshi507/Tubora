@@ -108,17 +108,17 @@ jobs:
         VERSION: ${{ steps.getPackageInfo.outputs.version }}
         APPIMAGE_ARCH: ${{ matrix.appimage-arch }}
       run: |
-        update_info="gh-releases-zsync|FreeTubeApp|FreeTube|latest-all|freetube-*-${APPIMAGE_ARCH}.AppImage.zsync"
+        update_info="gh-releases-zsync|yoshi507|Tubora|latest-all|tubora-*-${APPIMAGE_ARCH}.AppImage.zsync"
 
         cd build
 
-        section_offset_hex="$(objdump --section-headers ./FreeTube-${VERSION}*.AppImage | awk '$2 == ".upd_info" { printf $6 }')"
+        section_offset_hex="$(objdump --section-headers ./Tubora-${VERSION}*.AppImage | awk '$2 == ".upd_info" { printf $6 }')"
 
         script='const fd = fs.openSync(process.argv[3], "r+"); fs.writeSync(fd, process.argv[2], parseInt(process.argv[1], 16)); fs.closeSync(fd)'
 
-        node -e "$script" $section_offset_hex "$update_info" ./FreeTube-${VERSION}*.AppImage
+        node -e "$script" $section_offset_hex "$update_info" ./Tubora-${VERSION}*.AppImage
 
-        zsyncmake -u "freetube-${VERSION}-beta-${APPIMAGE_ARCH}.AppImage" ./FreeTube-${VERSION}*.AppImage
+        zsyncmake -u "tubora-${VERSION}-beta-${APPIMAGE_ARCH}.AppImage" ./Tubora-${VERSION}*.AppImage
 
     - name: Upload Linux .zip x64 Release
       uses: actions/upload-release-asset@e8f9f06c4b078e705bd2ea027f0926603fc9b4d5 #v1.0.2
@@ -126,9 +126,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-linux-x64-portable.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-linux-x64-portable.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.zip
         asset_content_type: application/zip
 
     - name: Upload Linux .7z x64 Release
@@ -137,9 +137,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-linux-x64-portable.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-linux-x64-portable.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.7z
         asset_content_type: application/x-7z-compressed
 
     - name: Upload Linux .zip ARM64 Release
@@ -148,9 +148,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-linux-arm64-portable.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-linux-arm64-portable.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64.zip
         asset_content_type: application/zip
 
     - name: Upload Linux .7z ARM64 Release
@@ -159,9 +159,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-linux-arm64-portable.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-linux-arm64-portable.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64.7z
         asset_content_type: application/x-7z-compressed
 
     - name: Upload Linux .deb x64 Release
@@ -170,9 +170,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube_${{ steps.getPackageInfo.outputs.version }}_beta_amd64.deb
-        asset_path: build/freetube_${{ steps.getPackageInfo.outputs.version }}_amd64.deb
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora_${{ steps.getPackageInfo.outputs.version }}_beta_amd64.deb
+        asset_path: build/tubora_${{ steps.getPackageInfo.outputs.version }}_amd64.deb
         asset_content_type: application/vnd.debian.binary-package
 
     - name: Upload Linux .deb ARM64 Release
@@ -181,9 +181,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube_${{ steps.getPackageInfo.outputs.version }}_beta_arm64.deb
-        asset_path: build/freetube_${{ steps.getPackageInfo.outputs.version }}_arm64.deb
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora_${{ steps.getPackageInfo.outputs.version }}_beta_arm64.deb
+        asset_path: build/tubora_${{ steps.getPackageInfo.outputs.version }}_arm64.deb
         asset_content_type: application/vnd.debian.binary-package
 
     - name: Upload AppImage x64 Release
@@ -192,9 +192,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.AppImage
-        asset_path: build/FreeTube-${{ steps.getPackageInfo.outputs.version }}.AppImage
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.AppImage
+        asset_path: build/Tubora-${{ steps.getPackageInfo.outputs.version }}.AppImage
         asset_content_type: application/vnd.appimage
 
     - name: Upload AppImage .zsync x64 Release
@@ -203,9 +203,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.AppImage.zsync
-        asset_path: build/FreeTube-${{ steps.getPackageInfo.outputs.version }}.AppImage.zsync
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.AppImage.zsync
+        asset_path: build/Tubora-${{ steps.getPackageInfo.outputs.version }}.AppImage.zsync
         asset_content_type: application/x-zsync
 
     - name: Upload AppImage ARM64 Release
@@ -214,9 +214,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-arm64.AppImage
-        asset_path: build/FreeTube-${{ steps.getPackageInfo.outputs.version }}-arm64.AppImage
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-arm64.AppImage
+        asset_path: build/Tubora-${{ steps.getPackageInfo.outputs.version }}-arm64.AppImage
         asset_content_type: application/vnd.appimage
 
     - name: Upload AppImage .zsync ARM64 Release
@@ -225,9 +225,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-arm64.AppImage.zsync
-        asset_path: build/FreeTube-${{ steps.getPackageInfo.outputs.version }}-arm64.AppImage.zsync
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-arm64.AppImage.zsync
+        asset_path: build/Tubora-${{ steps.getPackageInfo.outputs.version }}-arm64.AppImage.zsync
         asset_content_type: application/x-zsync
 
     - name: Upload Linux .rpm x64 Release
@@ -236,9 +236,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta.amd64.rpm
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.x86_64.rpm
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta.amd64.rpm
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.x86_64.rpm
         asset_content_type: application/x-rpm
 
     - name: Upload Linux .rpm ARM64 Release
@@ -247,9 +247,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta.arm64.rpm
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.aarch64.rpm
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta.arm64.rpm
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.aarch64.rpm
         asset_content_type: application/x-rpm
 
     - name: Upload Pacman .pacman x64 Release
@@ -258,9 +258,9 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.pacman
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.pacman
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-amd64.pacman
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.pacman
         asset_content_type: application/x-zstd-compressed-tar
 
     - name: Upload Windows x64 .exe Release
@@ -269,9 +269,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-setup-x64.exe
-        asset_path: build/freetube Setup ${{ steps.getPackageInfo.outputs.version }}.exe
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-setup-x64.exe
+        asset_path: build/tubora Setup ${{ steps.getPackageInfo.outputs.version }}.exe
         asset_content_type: application/x-ms-dos-executable
 
     - name: Upload Windows x64 portable Release
@@ -280,9 +280,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.exe
-        asset_path: build/FreeTube ${{ steps.getPackageInfo.outputs.version }}.exe
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.exe
+        asset_path: build/Tubora ${{ steps.getPackageInfo.outputs.version }}.exe
         asset_content_type: application/x-ms-dos-executable
 
     - name: Upload Windows x64 .zip Release
@@ -291,9 +291,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-win.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-win.zip
         asset_content_type: application/zip
 
     - name: Upload Windows x64 .7z Release
@@ -302,9 +302,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-win.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-x64-portable.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-win.7z
         asset_content_type: application/x-7z-compressed
 
     - name: Upload Windows arm64 .exe Release
@@ -313,9 +313,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-setup-arm64.exe
-        asset_path: build/freetube Setup ${{ steps.getPackageInfo.outputs.version }}.exe
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-setup-arm64.exe
+        asset_path: build/tubora Setup ${{ steps.getPackageInfo.outputs.version }}.exe
         asset_content_type: application/x-ms-dos-executable
 
     - name: Upload Windows arm64 portable Release
@@ -324,9 +324,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.exe
-        asset_path: build/FreeTube ${{ steps.getPackageInfo.outputs.version }}.exe
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.exe
+        asset_path: build/Tubora ${{ steps.getPackageInfo.outputs.version }}.exe
         asset_content_type: application/x-ms-dos-executable
 
     - name: Upload Windows arm64 .zip Release
@@ -335,9 +335,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64-win.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64-win.zip
         asset_content_type: application/zip
 
     - name: Upload Windows arm64 .7z Release
@@ -346,9 +346,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64-win.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-win-arm64-portable.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64-win.7z
         asset_content_type: application/x-7z-compressed
 
     - name: Upload Mac x64 .dmg Release
@@ -357,9 +357,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.dmg
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}.dmg
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.dmg
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}.dmg
         asset_content_type: application/x-apple-diskimage
 
     - name: Upload Mac x64 .zip Release
@@ -368,9 +368,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-mac.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-mac.zip
         asset_content_type: application/zip
 
     - name: Upload Mac x64 .7z Release
@@ -379,9 +379,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-mac.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-x64.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-mac.7z
         asset_content_type: application/x-7z-compressed
 
     - name: Upload Mac arm64 .dmg Release
@@ -390,9 +390,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.dmg
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64.dmg
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.dmg
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64.dmg
         asset_content_type: application/x-apple-diskimage
 
     - name: Upload Mac arm64 .zip Release
@@ -401,9 +401,9 @@ jobs:
       env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.zip
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64-mac.zip
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.zip
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64-mac.zip
         asset_content_type: application/x-apple-diskimage
 
     - name: Upload Mac arm64 .7z Release
@@ -412,7 +412,7 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
-        upload_url: https://uploads.github.com/repos/FreeTubeApp/FreeTube/releases/${{ inputs.releaseId }}/assets{?name,label}
-        asset_name: freetube-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.7z
-        asset_path: build/freetube-${{ steps.getPackageInfo.outputs.version }}-arm64-mac.7z
+        upload_url: https://uploads.github.com/repos/yoshi507/Tubora/releases/${{ inputs.releaseId }}/assets{?name,label}
+        asset_name: tubora-${{ steps.getPackageInfo.outputs.version }}-beta-mac-arm64.7z
+        asset_path: build/tubora-${{ steps.getPackageInfo.outputs.version }}-arm64-mac.7z
         asset_content_type: application/x-7z-compressed
