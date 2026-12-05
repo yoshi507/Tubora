@@ -282,6 +282,7 @@ Settings:
   Device Sync: Device Sync
   Device Sync Description: Pair devices without an account. Your library is encrypted before it leaves this device.
   WebSocket Relay URL: WebSocket relay URL
+  Relay URL Placeholder: wss://relay.example.net
   Device Sync Relay Hint: A self-hosted relay is required. See the relay setup guide for instructions.
   Relay Setup Guide: Relay setup guide
   Create Pairing Code: Create pairing code
