@@ -30,7 +30,7 @@ import contextMenu from 'electron-context-menu'
 import packageDetails from '../../package.json'
 import { handleOpenInExternalPlayer } from './externalPlayer'
 import { generatePoToken } from './poTokenGenerator'
-import { isFreeTubeUrl } from './utils'
+import { isTuboraUrl } from './utils'
 
 const brotliDecompressAsync = promisify(brotliDecompress)
 
@@ -381,7 +381,7 @@ function runApp() {
          * @param {import('electron').IpcMainEvent} event
          */
         const readyHandler = (event) => {
-          if (isFreeTubeUrl(event.senderFrame.url)) {
+          if (isTuboraUrl(event.senderFrame.url)) {
             newWindow.webContents.ipc.off(IpcChannels.APP_READY, readyHandler)
 
             event.reply(IpcChannels.OPEN_URL, newStartupUrl)
@@ -463,7 +463,7 @@ function runApp() {
     // - "fileSystem" Needed for the Web File System API (e.g. importing and exporting data)
 
     session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
-      if (!isFreeTubeUrl(requestingOrigin)) {
+      if (!isTuboraUrl(requestingOrigin)) {
         return false
       }
 
@@ -475,7 +475,7 @@ function runApp() {
     })
 
     session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      if (!isFreeTubeUrl(webContents.getURL())) {
+      if (!isTuboraUrl(webContents.getURL())) {
         // eslint-disable-next-line n/no-callback-literal
         callback(false)
         return
@@ -489,7 +489,7 @@ function runApp() {
     })
 
     session.defaultSession.on('file-system-access-restricted', (event, details, callback) => {
-      if (!isFreeTubeUrl(details.origin)) {
+      if (!isTuboraUrl(details.origin)) {
         // eslint-disable-next-line n/no-callback-literal
         callback('deny')
         return
@@ -1063,8 +1063,8 @@ function runApp() {
       const url = URL.parse(details.url)
 
       // Only handle valid URLs that came from a Tubora page
-      if (url !== null && isFreeTubeUrl(newWindow.webContents.getURL())) {
-        if (isFreeTubeUrl(url)) {
+      if (url !== null && isTuboraUrl(newWindow.webContents.getURL())) {
+        if (isTuboraUrl(url)) {
           createWindow({
             replaceMainWindow: false,
             showWindowNow: true,
@@ -1175,7 +1175,7 @@ function runApp() {
        * @param {import('electron').IpcMainEvent} event
        */
       const searchInputReadyHandler = (event) => {
-        if (isFreeTubeUrl(event.senderFrame.url)) {
+        if (isTuboraUrl(event.senderFrame.url)) {
           newWindow.webContents.ipc.off(IpcChannels.SEARCH_INPUT_HANDLING_READY, searchInputReadyHandler)
 
           event.reply(IpcChannels.UPDATE_SEARCH_INPUT_TEXT, searchQueryText)
@@ -1259,7 +1259,7 @@ function runApp() {
   }
 
   ipcMain.on(IpcChannels.APP_READY, (event) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       if (startupUrl) {
         mainWindow.webContents.send(IpcChannels.OPEN_URL, startupUrl)
       }
@@ -1308,20 +1308,20 @@ function runApp() {
     const allWindows = BrowserWindow.getAllWindows()
 
     allWindows.forEach((window) => {
-      if (isFreeTubeUrl(window.webContents.getURL())) {
+      if (isTuboraUrl(window.webContents.getURL())) {
         window.webContents.send(IpcChannels.NATIVE_THEME_UPDATE, nativeTheme.shouldUseDarkColors)
       }
     })
   })
 
   ipcMain.handle(IpcChannels.GENERATE_PO_TOKEN, (event, videoId, context, initialAttestationData, ytConfig) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       return generatePoToken(videoId, context, initialAttestationData, ytConfig, proxyUrl)
     }
   })
 
   ipcMain.on(IpcChannels.ENABLE_PROXY, (event, url) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1333,7 +1333,7 @@ function runApp() {
   })
 
   ipcMain.on(IpcChannels.DISABLE_PROXY, (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1349,7 +1349,7 @@ function runApp() {
   const HALF_OF_NAV_HISTORY_DISPLAY_LIMIT = (NAV_HISTORY_DISPLAY_LIMIT / 2) | 0
 
   ipcMain.handle(IpcChannels.GET_NAVIGATION_HISTORY, ({ senderFrame, sender }) => {
-    if (!isFreeTubeUrl(senderFrame.url)) {
+    if (!isTuboraUrl(senderFrame.url)) {
       return
     }
 
@@ -1384,14 +1384,14 @@ function runApp() {
   // #endregion navigation history
 
   ipcMain.handle(IpcChannels.GET_SYSTEM_LOCALE, (event) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       // we should switch to getPreferredSystemLanguages at some point and iterate through until we find a supported locale
       return app.getSystemLocale()
     }
   })
 
   ipcMain.handle(IpcChannels.IS_WAYLAND_PLATFORM, (event) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       return app.commandLine.getSwitchValue('ozone-platform') === 'wayland'
     }
   })
@@ -1436,7 +1436,7 @@ function runApp() {
     }
 
     BrowserWindow.getAllWindows().forEach((window) => {
-      if (isFreeTubeUrl(window.webContents.getURL())) {
+      if (isTuboraUrl(window.webContents.getURL())) {
         window.webContents.send(IpcChannels.SYNC_SETTINGS, syncPayload)
       }
     })
@@ -1445,7 +1445,7 @@ function runApp() {
   }
 
   ipcMain.on(IpcChannels.CHOOSE_DEFAULT_FOLDER, async (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1456,7 +1456,7 @@ function runApp() {
 
   ipcMain.handle(IpcChannels.WRITE_TO_DEFAULT_FOLDER, async (event, filename, arrayBuffer) => {
     if (
-      !isFreeTubeUrl(event.senderFrame.url) ||
+      !isTuboraUrl(event.senderFrame.url) ||
       typeof filename !== 'string' ||
       !(arrayBuffer instanceof ArrayBuffer)) {
       return
@@ -1525,7 +1525,7 @@ function runApp() {
   }
 
   ipcMain.on(IpcChannels.STOP_POWER_SAVE_BLOCKER, (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1537,7 +1537,7 @@ function runApp() {
   })
 
   ipcMain.on(IpcChannels.START_POWER_SAVE_BLOCKER, (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1551,7 +1551,7 @@ function runApp() {
   })
 
   ipcMain.on(IpcChannels.CREATE_NEW_WINDOW, (event, path, query, searchQueryText) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1584,13 +1584,13 @@ function runApp() {
   ipcMain.on(IpcChannels.OPEN_IN_EXTERNAL_PLAYER, handleOpenInExternalPlayer)
 
   ipcMain.handle(IpcChannels.GET_REPLACE_HTTP_CACHE, (event) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       return replaceHttpCache
     }
   })
 
   ipcMain.once(IpcChannels.TOGGLE_REPLACE_HTTP_CACHE, async (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1606,13 +1606,13 @@ function runApp() {
   })
 
   ipcMain.handle(IpcChannels.GET_DISABLE_HARDWARE_ACCELERATION, (event) => {
-    if (isFreeTubeUrl(event.senderFrame.url)) {
+    if (isTuboraUrl(event.senderFrame.url)) {
       return disableHardwareAcceleration
     }
   })
 
   ipcMain.once(IpcChannels.TOGGLE_DISABLE_HARDWARE_ACCELERATION, async (event) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1637,7 +1637,7 @@ function runApp() {
   }
 
   ipcMain.handle(IpcChannels.PLAYER_CACHE_GET, async (event, key) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1659,7 +1659,7 @@ function runApp() {
   })
 
   ipcMain.handle(IpcChannels.PLAYER_CACHE_SET, async (event, key, value) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1674,7 +1674,7 @@ function runApp() {
   const invidiousAuthorizations = new Map()
 
   ipcMain.on(IpcChannels.SET_INVIDIOUS_AUTHORIZATION, (event, authorization, url) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1699,7 +1699,7 @@ function runApp() {
 
   // Settings
   ipcMain.handle(IpcChannels.DB_SETTINGS, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1764,7 +1764,7 @@ function runApp() {
   // *********** //
   // History
   ipcMain.handle(IpcChannels.DB_HISTORY, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1858,7 +1858,7 @@ function runApp() {
   // *********** //
   // Profiles
   ipcMain.handle(IpcChannels.DB_PROFILES, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -1930,7 +1930,7 @@ function runApp() {
   // The remaining should have it implemented only when playlists
   // get fully implemented into the app
   ipcMain.handle(IpcChannels.DB_PLAYLISTS, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -2035,7 +2035,7 @@ function runApp() {
   // ************** //
   // Search History
   ipcMain.handle(IpcChannels.DB_SEARCH_HISTORY, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -2093,7 +2093,7 @@ function runApp() {
   // *********** //
   // Profiles
   ipcMain.handle(IpcChannels.DB_SUBSCRIPTION_CACHE, async (event, { action, data }) => {
-    if (!isFreeTubeUrl(event.senderFrame.url)) {
+    if (!isTuboraUrl(event.senderFrame.url)) {
       return
     }
 
@@ -2179,7 +2179,7 @@ function runApp() {
 
   function syncOtherWindows(channel, event, payload) {
     for (const window of BrowserWindow.getAllWindows()) {
-      if (window.webContents.id !== event.sender.id && isFreeTubeUrl(window.webContents.getURL())) {
+      if (window.webContents.id !== event.sender.id && isTuboraUrl(window.webContents.getURL())) {
         window.webContents.send(channel, payload)
       }
     }
@@ -2292,7 +2292,7 @@ function runApp() {
      * @param {import('electron').IpcMainEvent} event
      */
     const readyHandler = (event) => {
-      if (isFreeTubeUrl(event.senderFrame.url)) {
+      if (isTuboraUrl(event.senderFrame.url)) {
         newWindow.webContents.ipc.off(IpcChannels.APP_READY, readyHandler)
 
         event.reply(IpcChannels.OPEN_URL, newStartupUrl)
@@ -2358,7 +2358,7 @@ function runApp() {
    */
 
   function navigateTo(path, browserWindow) {
-    if (browserWindow == null || !isFreeTubeUrl(browserWindow.webContents.getURL())) {
+    if (browserWindow == null || !isTuboraUrl(browserWindow.webContents.getURL())) {
       return
     }
 
@@ -2366,7 +2366,7 @@ function runApp() {
   }
 
   async function handleZoom(browserWindow, action) {
-    if (browserWindow == null || !isFreeTubeUrl(browserWindow.webContents.getURL())) {
+    if (browserWindow == null || !isTuboraUrl(browserWindow.webContents.getURL())) {
       return
     }
 
@@ -2400,7 +2400,7 @@ function runApp() {
     }
 
     BrowserWindow.getAllWindows().forEach((window) => {
-      if (isFreeTubeUrl(window.webContents.getURL())) {
+      if (isTuboraUrl(window.webContents.getURL())) {
         window.webContents.send(IpcChannels.SYNC_SETTINGS, syncPayload)
       }
     })
