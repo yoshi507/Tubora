@@ -245,8 +245,18 @@ export async function startDeviceTransfer(options) {
       throw new Error('The other device sent an invalid transfer chunk.')
     }
 
+    if (typeof message.iv !== 'string' ||
+        message.iv.length !== 16 ||
+        typeof message.data !== 'string' ||
+        message.data.length > Math.ceil(((CHUNK_SIZE + 16) * 4) / 3)) {
+      throw new Error('The other device sent an oversized or malformed transfer chunk.')
+    }
+
     let transfer = transfers.get(message.transferId)
     if (!transfer) {
+      if (transfers.size > 0) {
+        throw new Error('A second library transfer arrived before the first one finished.')
+      }
       transfer = { count: message.count, chunks: new Map() }
       transfers.set(message.transferId, transfer)
     }
@@ -255,6 +265,13 @@ export async function startDeviceTransfer(options) {
 
     const iv = decodeBase64Url(message.iv)
     const encrypted = decodeBase64Url(message.data)
+    if (iv.byteLength !== 12 ||
+        encrypted.byteLength < 16 ||
+        encrypted.byteLength > CHUNK_SIZE + 16 ||
+        (message.index < message.count - 1 && encrypted.byteLength !== CHUNK_SIZE + 16)) {
+      throw new Error('The other device sent a transfer chunk with an invalid size.')
+    }
+
     const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, encrypted)
     transfer.chunks.set(message.index, new Uint8Array(decrypted))
 
@@ -297,6 +314,11 @@ export async function startDeviceTransfer(options) {
       sendSnapshot(channel).catch(error => status(error.message))
     }
     channel.onmessage = (event) => {
+      if (typeof event.data !== 'string' || event.data.length > 48 * 1024) {
+        status('Received an oversized or invalid device transfer message.')
+        return
+      }
+
       try {
         const message = JSON.parse(event.data)
         if (message.type === 'chunk') {
