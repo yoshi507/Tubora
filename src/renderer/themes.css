@@ -2173,3 +2173,16 @@ a:visited {
 body:has(.prompt) {
   overflow: hidden;
 }
+
+
+/*************** TUBORA BRAND OVERRIDES ***************/
+/* Keep the Tubora identity consistent across every inherited theme. */
+body {
+  --logo-icon: url('../../_icons/iconColorSmall.svg');
+  --logo-text: url('../../_icons/textColorSmall.svg');
+  --logo-icon-bar-color: url('../../_icons/iconColorSmall.svg');
+  --logo-text-bar-color: url('../../_icons/textColorSmall.svg');
+  --logo-primary-color: #3975f6;
+  --logo-secondary-color: #77b7ff;
+  --logo-tertiary-color: #ffffff;
+}
