@@ -8,7 +8,8 @@
   "private": true,
   "author": {
     "name": "Tubora Contributors",
-    "url": "https://github.com/yoshi507/Tubora"
+    "url": "https://github.com/yoshi507/Tubora",
+    "email": "noreply@github.com"
   },
   "repository": {
     "type": "git",
