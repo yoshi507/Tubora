@@ -55,7 +55,7 @@ export function validateRelayUrl(value) {
     throw new Error('The relay URL must start with ws:// or wss://.')
   }
 
-  const hostname = url.hostname.replace(/^\\[|\\]$/gu, '')
+  const hostname = url.hostname.replace(/^\[|\]$/gu, '')
   if (url.protocol === 'ws:' && !['localhost', '127.0.0.1', '::1'].includes(hostname)) {
     throw new Error('Use wss:// for a relay outside this device.')
   }
