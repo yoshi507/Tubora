@@ -279,6 +279,21 @@ Settings:
   Return to Settings Menu: Return to Settings Menu
   The app needs to restart for changes to take effect. Restart and apply change?: The
     app needs to restart for changes to take effect. Restart and apply change?
+  Device Sync: Device Sync
+  Device Sync Description: Pair devices without an account. Your library is encrypted before it leaves this device.
+  WebSocket Relay URL: WebSocket relay URL
+  Device Sync Relay Hint: A self-hosted relay is required. See the relay setup guide for instructions.
+  Relay Setup Guide: Relay setup guide
+  Create Pairing Code: Create pairing code
+  Pair with Code: Pair with code
+  Disconnect Pairing: Disconnect
+  Reload Tubora: Reload Tubora to apply imported data
+  Your Pairing Code: Your pairing code
+  Pairing Code Privacy Hint: Copy this code to the other device. It contains the encryption key. Keep it private.
+  Peer Pairing Code: Pairing code from the other device
+  Device Sync Transfer Details: Pairing transfers subscriptions, profiles, playlists, watch history, search history and transferable settings. It merges records; deletions are not synchronised.
+  Enter Relay URL First: Enter your WebSocket relay URL first.
+  Connecting to Pairing Relay: Connecting to the pairing relay…
   General Settings:
     General Settings: General
     Check for Updates: Check for Updates
