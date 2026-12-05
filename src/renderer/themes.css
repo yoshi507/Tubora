@@ -2176,6 +2176,7 @@ body:has(.prompt) {
 
 
 /*************** TUBORA BRAND OVERRIDES ***************/
+
 /* Keep the Tubora identity consistent across every inherited theme. */
 
 body[class] {
