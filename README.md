@@ -6,9 +6,9 @@ Tubora is an independent community fork of [FreeTube](https://github.com/FreeTub
 
 ## Project status
 
-Tubora is at the beginning of its fork and rebranding work. The inherited FreeTube features are the starting point; the items below are development goals, not claims that they are already implemented.
+Tubora is an active fork and rebrand. It retains the upstream FreeTube playback and library foundation while introducing its own visual identity and cross-platform build targets.
 
-### Existing foundation
+### Inherited features
 
 - Privacy-focused YouTube playback
 - Local subscriptions, profiles, playlists and watch history
@@ -17,17 +17,24 @@ Tubora is at the beginning of its fork and rebranding work. The inherited FreeTu
 - Configurable external proxy support
 - Themes, keyboard shortcuts, picture-in-picture and more
 
-### Tubora development goals
+### Tubora work in progress
 
-- A complete liquid-glass-inspired interface redesign
-- Electric-blue default accent with user-customisable colours
-- Dark, light and system appearance options
-- Adjustable transparency and blur, with reduced-motion support
-- Encrypted device pairing and synchronisation for library data and settings
-- More resilient proxy and connection-error handling
-- Dedicated Android and iOS experiences
+- Tubora branding, application identity and deep-link scheme
+- Liquid-glass styling across the top navigation, side navigation and cards
+- Electric-blue default accent, with existing colour customisation retained
+- Adjustable glass transparency and blur in Theme Settings
+- Responsive mobile layout and Capacitor Android/iOS build scaffolding
+- Fork-specific desktop build and release workflows
 
-Device sync, the redesigned interface and mobile apps are not yet implemented. They will be developed incrementally and tested independently.
+### Still to implement before a full release
+
+- Encrypted device pairing and automatic synchronisation
+- A complete mobile-first interaction and playback experience, including native integrations
+- More resilient proxy and YouTube IP-block recovery, with clear failure reporting
+- Replacement Windows and macOS binary application icons
+- Successful automated desktop and mobile build runs, plus platform QA
+
+The mobile target currently packages the web renderer in native application shells. It is not yet a feature-complete native mobile client. Device sync and improved IP-block recovery are also still development work.
 
 ## Development
 
