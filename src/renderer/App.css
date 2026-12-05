@@ -8,6 +8,7 @@
   flex-wrap: wrap;
   font-family: Roboto, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
   block-size: 100%;
+  min-block-size: 100dvh;
 }
 
 .routerView {
@@ -63,7 +64,7 @@
 
 @media only screen and (width <= 680px) {
   .routerView {
-    margin-block: 68px;
+    margin-block: calc(68px + env(safe-area-inset-top)) calc(68px + env(safe-area-inset-bottom));
     margin-inline: 8px;
   }
 
@@ -73,7 +74,7 @@
   }
 
   .flexBox {
-    margin-block: 60px -75px;
+    margin-block: calc(60px + env(safe-area-inset-top)) calc(-75px + env(safe-area-inset-bottom));
   }
 
   .changeLogText {

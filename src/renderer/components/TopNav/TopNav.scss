@@ -35,6 +35,9 @@
 
   @media only screen and (width <= 680px) {
     position: fixed;
+    block-size: calc(60px + env(safe-area-inset-top));
+    padding-block-start: env(safe-area-inset-top);
+    box-sizing: border-box;
 
     &:has(+ .sideNav + .routerView .floatingRefreshSection) {
       box-shadow: none;
@@ -219,7 +222,7 @@
       background-color: var(--side-nav-color);
       inset-inline: 0;
       position: fixed;
-      inset-block-start: 60px;
+      inset-block-start: calc(60px + env(safe-area-inset-top));
 
       @include top-nav-is-colored {
         background-color: var(--primary-color-hover);
