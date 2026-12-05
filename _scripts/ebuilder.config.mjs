@@ -110,10 +110,10 @@ export default {
     type: 'distribution',
     extendInfo: {
       CFBundleURLTypes: [
-        'tubora'
-      ],
-      CFBundleURLSchemes: [
-        'tubora'
+        {
+          CFBundleURLName: 'Tubora',
+          CFBundleURLSchemes: ['tubora']
+        }
       ],
 
       // Clear the default usage descriptions in the Info.plist file set by Electron that we don't need
