@@ -3,7 +3,10 @@
     <p class="deviceSyncDescription">
       {{ t('Settings.Device Sync Description') }}
     </p>
-    <label class="deviceSyncLabel" for="tubora-relay-url">
+    <label
+      class="deviceSyncLabel"
+      for="tubora-relay-url"
+    >
       {{ t('Settings.WebSocket Relay URL') }}
     </label>
     <input
@@ -11,7 +14,7 @@
       v-model="relayUrl"
       class="deviceSyncInput"
       type="url"
-      placeholder="wss://your-relay.example"
+      :placeholder="t('Settings.Relay URL Placeholder')"
       autocomplete="url"
       spellcheck="false"
     >
@@ -46,7 +49,10 @@
       />
     </div>
     <template v-if="pairingCode">
-      <label class="deviceSyncLabel" for="tubora-pairing-code">
+      <label
+        class="deviceSyncLabel"
+        for="tubora-pairing-code"
+      >
         {{ t('Settings.Your Pairing Code') }}
       </label>
       <textarea
@@ -62,7 +68,10 @@
         {{ t('Settings.Pairing Code Privacy Hint') }}
       </p>
     </template>
-    <label class="deviceSyncLabel" for="tubora-join-code">
+    <label
+      class="deviceSyncLabel"
+      for="tubora-join-code"
+    >
       {{ t('Settings.Peer Pairing Code') }}
     </label>
     <textarea
