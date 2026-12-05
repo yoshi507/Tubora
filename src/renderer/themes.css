@@ -2178,6 +2178,8 @@ body:has(.prompt) {
 /*************** TUBORA BRAND OVERRIDES ***************/
 /* Keep the Tubora identity consistent across every inherited theme. */
 body[class] {
+  --tubora-glass-opacity: 78%;
+  --tubora-glass-blur: 22px;
   --logo-icon: url('../../_icons/iconColorSmall.svg');
   --logo-text: url('../../_icons/textColorSmall.svg');
   --logo-icon-bar-color: url('../../_icons/iconColorSmall.svg');
