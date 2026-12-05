@@ -8,8 +8,8 @@
   inset-block-start: 60px;
   z-index: 3;
   box-shadow: 1px 0 24px rgb(0 0 0 / 7%);
-  background-color: color-mix(in srgb, var(--side-nav-color) 82%, transparent);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  background-color: color-mix(in srgb, var(--side-nav-color) var(--tubora-glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--tubora-glass-blur)) saturate(145%);
   backdrop-filter: blur(20px) saturate(145%);
   border-inline-end: 1px solid color-mix(in srgb, var(--primary-text-color) 7%, transparent);
   transition-property: inline-size;
