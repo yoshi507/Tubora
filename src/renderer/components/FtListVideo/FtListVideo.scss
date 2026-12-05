@@ -106,3 +106,127 @@
   inline-size: 12px;
   block-size: 12px;
 }
+
+
+/* Tubora video cards */
+.ft-list-video.grid {
+  background: color-mix(in srgb, var(--card-bg-color) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary-text-color) 8%, transparent);
+  border-radius: 16px;
+  overflow: hidden;
+  padding: 9px;
+  min-inline-size: 0;
+  box-shadow: 0 5px 18px rgb(0 0 0 / 5%);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.ft-list-video.grid .videoThumbnail {
+  position: relative;
+  border-radius: 11px;
+  overflow: hidden;
+  padding-block-end: 9px;
+}
+
+.ft-list-video.grid .thumbnailLink {
+  border-radius: 11px;
+  overflow: hidden;
+  background: var(--secondary-card-bg-color);
+}
+
+.ft-list-video.grid .thumbnailImage {
+  display: block;
+  inline-size: 100%;
+  border-radius: 11px;
+  transition: transform 220ms ease;
+}
+
+.ft-list-video.grid .info {
+  padding-inline: 2px;
+}
+
+.ft-list-video.grid .title {
+  font-size: clamp(14px, 1.1vw, 16px);
+  line-height: 1.35;
+  font-weight: 650;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  min-block-size: 2.7em;
+}
+
+.ft-list-video.grid .infoLine {
+  color: var(--secondary-text-color);
+  font-size: 12px;
+  line-height: 1.45;
+  margin-block-start: 6px;
+}
+
+.ft-list-video.grid .videoDuration {
+  border: 1px solid rgb(255 255 255 / 14%);
+  border-radius: 7px;
+  background: rgb(10 13 20 / 82%);
+  color: #fff;
+  backdrop-filter: blur(8px);
+  font-size: 11px;
+  font-weight: 650;
+  margin: 0 7px 15px 0;
+  padding: 4px 7px;
+}
+
+.ft-list-video.grid .videoDuration.live {
+  background: #d92d45;
+}
+
+.ft-list-video.grid .playlistIcons {
+  margin: 7px;
+}
+
+.ft-list-video.grid .videoTag {
+  border-radius: 5px;
+  padding: 3px 6px;
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .ft-list-video.grid:hover {
+    border-color: color-mix(in srgb, var(--primary-color) 36%, transparent);
+    box-shadow: 0 12px 28px rgb(0 0 0 / 12%);
+    transform: translateY(-3px);
+  }
+
+  .ft-list-video.grid:hover .thumbnailImage {
+    transform: scale(1.035);
+  }
+}
+
+@media (width <= 680px) {
+  .ft-list-video.grid {
+    border-radius: 12px;
+    padding: 6px;
+  }
+
+  .ft-list-video.grid .videoThumbnail {
+    border-radius: 9px;
+    padding-block-end: 7px;
+  }
+
+  .ft-list-video.grid .thumbnailLink,
+  .ft-list-video.grid .thumbnailImage {
+    border-radius: 9px;
+  }
+
+  .ft-list-video.grid .title {
+    font-size: 13px;
+  }
+
+  .ft-list-video.grid .infoLine {
+    font-size: 11px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ft-list-video.grid,
+  .ft-list-video.grid .thumbnailImage {
+    transition: none;
+  }
+}
