@@ -47,11 +47,22 @@ jobs:
           cache: false
       - run: pnpm install --frozen-lockfile
       - run: pnpm run lint
-      - run: pnpm run pack
+      - run: pnpm run build
       - run: pnpm run pack:web
       - run: npm install --prefix sync-relay
       - run: node --check sync-relay/server.js
       - run: npm test --prefix sync-relay
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubora-linux-x64-packages
+          path: |
+            build/*.deb
+            build/*.AppImage
+            build/*.rpm
+            build/*.pacman
+            build/*.zip
+            build/*.7z
+          if-no-files-found: error
 
   build:
     name: Build
