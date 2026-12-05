@@ -324,15 +324,15 @@ function runApp() {
 
   // See: https://stackoverflow.com/questions/45570589/electron-protocol-handler-not-working-on-windows
   // remove so we can register each time as we run the app.
-  app.removeAsDefaultProtocolClient('freetube')
+  app.removeAsDefaultProtocolClient('tubora')
 
   // If we are running a non-packaged version of the app && on windows
   if (process.env.NODE_ENV === 'development' && process.platform === 'win32') {
     // Set the path of electron.exe and your app.
     // These two additional parameters are only available on windows.
-    app.setAsDefaultProtocolClient('freetube', process.execPath, [path.resolve(process.argv[1])])
+    app.setAsDefaultProtocolClient('tubora', process.execPath, [path.resolve(process.argv[1])])
   } else {
-    app.setAsDefaultProtocolClient('freetube')
+    app.setAsDefaultProtocolClient('tubora')
   }
 
   if (process.env.NODE_ENV !== 'development') {
@@ -454,8 +454,8 @@ function runApp() {
     }
 
     // Electron defaults to approving all permission checks and permission requests.
-    // FreeTube only needs a few permissions, so we reject requests for other permissions
-    // and reject all requests on non-FreeTube URLs.
+    // Tubora only needs a few permissions, so we reject requests for other permissions
+    // and reject all requests on non-Tubora URLs.
     //
     // FreeTube needs the following permissions:
     // - "fullscreen": So that the video player can enter full screen
@@ -1062,7 +1062,7 @@ function runApp() {
     newWindow.webContents.setWindowOpenHandler((details) => {
       const url = URL.parse(details.url)
 
-      // Only handle valid URLs that came from a FreeTube page
+      // Only handle valid URLs that came from a Tubora page
       if (url !== null && isFreeTubeUrl(newWindow.webContents.getURL())) {
         if (isFreeTubeUrl(url)) {
           createWindow({
@@ -1108,7 +1108,7 @@ function runApp() {
           tray = new Tray(icon)
 
           tray.setIgnoreDoubleClickEvents(true)
-          tray.setToolTip('FreeTube')
+          tray.setToolTip('Tubora')
 
           trayWindows = [window]
           createTrayContextMenu()
@@ -2263,7 +2263,7 @@ function runApp() {
   })
 
   /*
-   * Callback when processing a freetube:// link (macOS)
+   * Callback when processing a tubora:// link (macOS)
    */
   app.on('open-url', async (event, url) => {
     event.preventDefault()
@@ -2310,7 +2310,7 @@ function runApp() {
 
   /*
    * Check if an argument was passed and send it over to the GUI (Linux / Windows).
-   * Remove freetube:// protocol if present
+   * Remove tubora:// protocol if present
    */
   const url = getLinkUrl(process.argv)
   if (url) {
@@ -2318,11 +2318,11 @@ function runApp() {
   }
 
   function baseUrl(arg) {
-    let newArg = arg.replace('freetube://', '')
+    let newArg = arg.replace('tubora://', '')
     // add support for authority free url
-      .replace('freetube:', '')
+      .replace('tubora:', '')
 
-    // fix for Qt URL, like `freetube://https//www.youtube.com/watch?v=...`
+    // fix for Qt URL, like `tubora://https//www.youtube.com/watch?v=...`
     // For details see https://github.com/FreeTubeApp/FreeTube/pull/3119
     if (newArg.startsWith('https') && newArg.charAt(5) !== ':') {
       newArg = 'https:' + newArg.substring(5)
