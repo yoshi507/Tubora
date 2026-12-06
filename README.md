@@ -24,18 +24,18 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 - Electric-blue default accent, with existing colour customisation retained
 - Adjustable glass transparency and blur in Theme Settings
 - Responsive mobile layout and Capacitor Android/iOS build scaffolding
-- Encrypted peer-to-peer device pairing, initial library merge and repeat manual sync while paired, using a self-hosted WebSocket signalling relay
+- Encrypted peer-to-peer device pairing, library merge, foreground auto-sync every five minutes while paired, and sync on app resume, using a self-hosted WebSocket signalling relay
 - Fork-specific desktop build and release workflows
 
 ### Still to implement before a full release
 
-- Automatic background sync, deletion propagation and TURN relay support for device pairing
-- A complete mobile-first interaction and playback experience, including native integrations
+- Background sync, deletion propagation, QR scanning and TURN relay support for device pairing
+- A fully native mobile playback engine and background audio integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
 - Successful full desktop packaging and platform QA; Android debug and iOS simulator builds already pass in CI, but store signing and native integrations remain
 
-The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers an encrypted library snapshot directly between peers and supports repeat manual sync while the pairing connection remains active. It requires a self-hosted WSS signalling relay, may fail on networks that require TURN, does not synchronise deletions, and does not run as an automatic background service.
+The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically while the app is open and paired. It requires a self-hosted WSS signalling relay, may fail on networks that require TURN, does not synchronise deletions, and does not run as a background service.
 
 ## Development
 
