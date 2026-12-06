@@ -399,7 +399,7 @@ export async function startDeviceTransfer(options) {
   function configureDataChannel(dataChannel) {
     channel = dataChannel
     channel.onopen = () => {
-      status('Devices connected directly and securely. Syncing libraries…')
+      status('Direct device connection established securely. Syncing libraries…')
       queueSnapshot(channel).catch(error => status(error.message))
     }
     channel.onmessage = (event) => {
@@ -442,8 +442,8 @@ export async function startDeviceTransfer(options) {
       status('Preparing direct connection QR code…')
       await waitForIceGathering(peer)
     } else {
-      await peer.setRemoteDescription(new RTCSessionDescription(parsedOffer.description))
       peer.ondatachannel = event => configureDataChannel(event.channel)
+      await peer.setRemoteDescription(new RTCSessionDescription(parsedOffer.description))
       const answer = await peer.createAnswer()
       await peer.setLocalDescription(answer)
       status('Preparing response QR code…')
