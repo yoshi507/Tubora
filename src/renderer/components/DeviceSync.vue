@@ -228,7 +228,8 @@ const syncRuntime = window.__tuboraDeviceSync || (window.__tuboraDeviceSync = {
   syncInProgress: false,
   isPairing: false,
   isPaired: false,
-  pairingRole: ''
+  pairingRole: '',
+  pairingCode: ''
 })
 let activeTransfer = syncRuntime.activeTransfer
 let localSnapshotVersion = null
@@ -246,6 +247,11 @@ syncRuntime.statusHandler = message => {
     pairingCode.value = ''
     syncRuntime.pairingCode = ''
     startAutoSync()
+  } else if (message.includes('A direct connection could not be established') ||
+      message.includes('The device data channel closed')) {
+    syncRuntime.isPaired = false
+    isPaired.value = false
+    stopAutoSync()
   }
 }
 
