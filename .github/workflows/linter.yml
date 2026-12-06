@@ -57,6 +57,8 @@ jobs:
 
     - run: pnpm install --frozen-lockfile
       shell: bash
+    - run: pnpm run test:device-sync
+      shell: bash
     - run: pnpm run lint
       shell: bash
     # let's verify that webpack is able to package the project
