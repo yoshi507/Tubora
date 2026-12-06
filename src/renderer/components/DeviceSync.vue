@@ -231,32 +231,39 @@ watch(pairingCode, (value) => {
     encodeURIComponent(qr.createSvgTag(5, 4, 'Tubora pairing code'))
 })
 
-let activeTransfer = null
+const syncRuntime = window.__tuboraDeviceSync || (window.__tuboraDeviceSync = {
+  activeTransfer: null,
+  interval: null,
+  statusHandler: null,
+  syncInProgress: false
+})
+let activeTransfer = syncRuntime.activeTransfer
 let localSnapshotVersion = null
-let autoSyncInterval = null
 
 function stopAutoSync() {
-  if (autoSyncInterval !== null) {
-    clearInterval(autoSyncInterval)
-    autoSyncInterval = null
+  if (syncRuntime.interval !== null) {
+    clearInterval(syncRuntime.interval)
+    syncRuntime.interval = null
   }
   document.removeEventListener('visibilitychange', syncWhenVisible)
   window.removeEventListener('online', syncWhenOnline)
 }
 
 function syncWhenVisible() {
-  if (!document.hidden) syncNow()
+  if (!document.hidden) syncRuntime.activeTransfer?.syncNow().catch(error => syncRuntime.statusHandler?.(error.message))
 }
 
 function syncWhenOnline() {
-  syncNow()
+  syncRuntime.activeTransfer?.syncNow().catch(error => syncRuntime.statusHandler?.(error.message))
 }
 
 function startAutoSync() {
-  stopAutoSync()
-  autoSyncInterval = setInterval(() => {
-    if (!document.hidden) syncNow()
+  if (syncRuntime.interval !== null) clearInterval(syncRuntime.interval)
+  syncRuntime.interval = setInterval(() => {
+    if (!document.hidden) syncWhenVisible()
   }, 5 * 60 * 1000)
+  document.removeEventListener('visibilitychange', syncWhenVisible)
+  window.removeEventListener('online', syncWhenOnline)
   document.addEventListener('visibilitychange', syncWhenVisible)
   window.addEventListener('online', syncWhenOnline)
 }
@@ -290,10 +297,13 @@ async function getSnapshot() {
     DBSearchHistoryHandlers.find()
   ])
 
+  const tombstones = updateDeletionTombstones({ profiles, playlists, history, searchHistory })
+
   return {
     format: 'tubora-device-library',
     version: 1,
     ...localSnapshotVersion,
+    tombstones,
     settings: settings.filter((setting) => {
       return isPlainRecord(setting) &&
         typeof setting._id === 'string' &&
@@ -305,6 +315,112 @@ async function getSnapshot() {
     history,
     searchHistory
   }
+}
+
+function readSyncStorage(key, fallback) {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || 'null')
+    return value ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function updateDeletionTombstones(collections) {
+  const baselineKey = 'tubora-device-sync-baseline-v1'
+  const tombstoneKey = 'tubora-device-sync-tombstones-v1'
+  const previous = readSyncStorage(baselineKey, null)
+  const tombstones = readSyncStorage(tombstoneKey, [])
+  const next = {
+    profiles: collections.profiles.map(item => item._id).filter(Boolean),
+    playlists: collections.playlists.map(item => item._id).filter(Boolean),
+    history: collections.history.map(item => item.videoId).filter(Boolean),
+    searchHistory: collections.searchHistory.map(item => item._id).filter(Boolean),
+    playlistVideos: collections.playlists.flatMap(playlist =>
+      (playlist.videos || []).map(video => ({
+        parentId: playlist._id,
+        itemId: video.playlistItemId || video.videoId,
+        videoId: video.videoId,
+        playlistItemId: video.playlistItemId
+      }))
+    )
+  }
+  const known = new Set(tombstones.map(item => item.key))
+  const add = (collection, id, extra = {}) => {
+    const key = collection + ':' + (extra.parentId ? extra.parentId + ':' : '') + id
+    if (!known.has(key)) {
+      tombstones.push({ key, collection, id, deletedAt: Date.now(), ...extra })
+      known.add(key)
+    }
+  }
+
+  if (previous) {
+    for (const collection of ['profiles', 'playlists', 'history', 'searchHistory']) {
+      const current = new Set(next[collection])
+      for (const id of previous[collection] || []) {
+        if (!current.has(id)) add(collection, id)
+      }
+    }
+    const currentVideos = new Set(next.playlistVideos.map(item => item.parentId + ':' + item.itemId))
+    for (const item of previous.playlistVideos || []) {
+      if (!currentVideos.has(item.parentId + ':' + item.itemId)) {
+        add('playlistVideos', item.itemId, {
+          parentId: item.parentId,
+          videoId: item.videoId,
+          playlistItemId: item.playlistItemId
+        })
+      }
+    }
+  }
+
+  // Keep the journal bounded while retaining enough history for offline devices.
+  const bounded = tombstones.slice(-50_000)
+  localStorage.setItem(tombstoneKey, JSON.stringify(bounded))
+  localStorage.setItem(baselineKey, JSON.stringify(next))
+  return bounded
+}
+
+async function applyDeletionTombstones(incomingTombstones) {
+  if (!Array.isArray(incomingTombstones)) return
+  const key = 'tubora-device-sync-tombstones-v1'
+  const local = readSyncStorage(key, [])
+  const merged = new Map(local.map(item => [item.key, item]))
+  for (const item of incomingTombstones) {
+    if (isPlainRecord(item) && typeof item.key === 'string' &&
+        typeof item.collection === 'string' && Number.isFinite(item.deletedAt)) {
+      const existing = merged.get(item.key)
+      if (!existing || item.deletedAt > existing.deletedAt) merged.set(item.key, item)
+    }
+  }
+  const tombstones = [...merged.values()].slice(-50_000)
+  localStorage.setItem(key, JSON.stringify(tombstones))
+
+  for (const item of incomingTombstones) {
+    if (!isPlainRecord(item)) continue
+    if (item.collection === 'profiles' && typeof item.id === 'string') {
+      await DBProfileHandlers.delete(item.id)
+    } else if (item.collection === 'playlists' && typeof item.id === 'string') {
+      await DBPlaylistHandlers.delete(item.id)
+    } else if (item.collection === 'history' && typeof item.id === 'string') {
+      await DBHistoryHandlers.delete(item.id)
+    } else if (item.collection === 'searchHistory' && typeof item.id === 'string') {
+      await DBSearchHistoryHandlers.delete(item.id)
+    } else if (item.collection === 'playlistVideos' &&
+        typeof item.parentId === 'string' &&
+        (typeof item.videoId === 'string' || typeof item.playlistItemId === 'string')) {
+      await DBPlaylistHandlers.deleteVideoIdByPlaylistId(
+        item.parentId,
+        item.deletedAt,
+        item.videoId,
+        item.playlistItemId
+      )
+    }
+  }
+}
+
+function isTombstoned(collection, id, tombstones, parentId) {
+  return tombstones.some(item => item.collection === collection &&
+    item.id === id && (!parentId || item.parentId === parentId))
 }
 
 function isPlainRecord(value) {
@@ -329,6 +445,8 @@ async function applySnapshot(snapshot) {
     }
   }
 
+  await applyDeletionTombstones(snapshot.tombstones || [])
+  const tombstones = readSyncStorage('tubora-device-sync-tombstones-v1', [])
   const incomingTime = Date.parse(snapshot.createdAt)
   const localTime = Date.parse(localSnapshotVersion?.createdAt || '')
   const incomingWins = incomingTime > localTime ||
@@ -357,7 +475,7 @@ async function applySnapshot(snapshot) {
   }
 
   for (const profile of snapshot.profiles) {
-    if (!isPlainRecord(profile) || typeof profile._id !== 'string') continue
+    if (!isPlainRecord(profile) || typeof profile._id !== 'string' || isTombstoned('profiles', profile._id, tombstones)) continue
 
     const localProfile = localProfiles.find(({ _id }) => _id === profile._id)
     if (!localProfile) {
@@ -369,7 +487,8 @@ async function applySnapshot(snapshot) {
   }
 
   for (const playlist of snapshot.playlists) {
-    if (!isPlainRecord(playlist) || typeof playlist._id !== 'string') continue
+    if (!isPlainRecord(playlist) || typeof playlist._id !== 'string' || isTombstoned('playlists', playlist._id, tombstones)) continue
+    playlist.videos = (playlist.videos || []).filter(video => !isTombstoned('playlistVideos', video.playlistItemId || video.videoId, tombstones, playlist._id))
 
     const localPlaylist = localPlaylists.find(({ _id }) => _id === playlist._id)
     if (!localPlaylist) {
@@ -381,7 +500,7 @@ async function applySnapshot(snapshot) {
   }
 
   for (const video of snapshot.history) {
-    if (isPlainRecord(video) &&
+    if (isPlainRecord(video) && !isTombstoned('history', video.videoId, tombstones) &&
         typeof video.videoId === 'string' &&
         (incomingWins || !existingHistory.has(video.videoId))) {
       await DBHistoryHandlers.upsert(video)
@@ -389,7 +508,7 @@ async function applySnapshot(snapshot) {
   }
 
   for (const entry of snapshot.searchHistory) {
-    if (isPlainRecord(entry) &&
+    if (isPlainRecord(entry) && !isTombstoned('searchHistory', entry._id, tombstones) &&
         typeof entry._id === 'string' &&
         (incomingWins || !existingSearchHistory.has(entry._id))) {
       await DBSearchHistoryHandlers.upsert(entry)
@@ -410,6 +529,7 @@ async function startTransfer(role) {
   status.value = t('Settings.Connecting to Pairing Relay')
 
   try {
+    syncRuntime.statusHandler = message => { status.value = message }
     activeTransfer = await startDeviceTransfer({
       role,
       relayUrl: relayUrl.value.trim(),
@@ -420,10 +540,11 @@ async function startTransfer(role) {
       getSnapshot,
       applySnapshot,
       onStatus: (message) => {
-        status.value = message
+        syncRuntime.statusHandler?.(message)
       }
     })
 
+    syncRuntime.activeTransfer = activeTransfer
     pairingCode.value = activeTransfer.pairingCode || ''
     isPaired.value = true
     startAutoSync()
@@ -542,6 +663,7 @@ function disconnect() {
   stopAutoSync()
   activeTransfer?.disconnect()
   activeTransfer = null
+  syncRuntime.activeTransfer = null
   isPaired.value = false
   pairingCode.value = ''
 }
@@ -551,8 +673,14 @@ function reloadTubora() {
 }
 
 onBeforeUnmount(() => {
+  // The WebRTC peer and timer intentionally outlive this settings panel.
+  // They are closed only by the explicit Disconnect action or window shutdown.
   stopQrScan()
-  stopAutoSync()
-  activeTransfer?.disconnect()
 })
+
+window.addEventListener('beforeunload', () => {
+  stopAutoSync()
+  syncRuntime.activeTransfer?.disconnect()
+  syncRuntime.activeTransfer = null
+}, { once: true })
 </script>
