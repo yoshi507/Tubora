@@ -74,7 +74,7 @@ jobs:
 
     # As this action runs on every push to the default branch and uses quite a lot of resources (both minutes and caches),
     # Full multi-platform packages are built on demand for forks.
-    if: github.repository == 'FreeTubeApp/FreeTube' || github.event_name == 'workflow_dispatch' || (github.repository == 'yoshi507/Tubora' && startsWith(github.ref, 'refs/tags/v'))
+    if: github.repository == 'FreeTubeApp/FreeTube' || github.event_name == 'workflow_dispatch' || (github.repository == 'yoshi507/Tubora' && (github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/tags/v')))
 
     cache-mode: write
     permissions:
