@@ -286,6 +286,7 @@ export async function startDeviceTransfer(options) {
   let channel
   let sendingSnapshot = false
   let sendQueue = Promise.resolve()
+  let currentTransfer = null
   let snapshotQueuedOrSending = false
   const transfers = new Map()
   const pendingAcks = new Map()
@@ -418,11 +419,13 @@ export async function startDeviceTransfer(options) {
   }
 
   function queueSnapshot(dataChannel) {
-    if (snapshotQueuedOrSending) return sendQueue
+    if (snapshotQueuedOrSending) return currentTransfer
     snapshotQueuedOrSending = true
     const queuedTransfer = sendQueue.then(() => sendSnapshot(dataChannel))
+    currentTransfer = queuedTransfer
     sendQueue = queuedTransfer.catch(() => {}).finally(() => {
       snapshotQueuedOrSending = false
+      currentTransfer = null
     })
     return queuedTransfer
   }
