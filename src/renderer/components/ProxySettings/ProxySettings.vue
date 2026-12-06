@@ -248,11 +248,11 @@ function handleUpdateProxy(enabled) {
  * @param {string} value
  */
 function handleUpdateProxyProtocol(value) {
+  store.dispatch('updateProxyProtocol', value)
+
   if (useProxy.value) {
     enableProxy()
   }
-
-  store.dispatch('updateProxyProtocol', value)
 }
 
 /**
