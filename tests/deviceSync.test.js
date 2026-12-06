@@ -42,6 +42,10 @@ test('compresses larger ICE descriptions so they fit more easily in QR codes', a
   }
   const code = await createPairingCode('offer', secret, longDescription)
   assert.match(code, /^tubora2\.offer\.[A-Za-z0-9_-]{43}\.z/u)
+  const qr = qrcode(0, 'M')
+  qr.addData(code)
+  qr.make()
+  assert.match(qr.createSvgTag(5, 4, 'Tubora direct pairing'), /<svg/u)
   const parsed = await parsePairingCode(code, 'offer')
   assert.deepEqual(parsed.description, longDescription)
 })
