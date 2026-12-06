@@ -3,28 +3,8 @@
     <p class="deviceSyncDescription">
       {{ t('Settings.Device Sync Description') }}
     </p>
-    <label
-      class="deviceSyncLabel"
-      for="tubora-relay-url"
-    >
-      {{ t('Settings.WebSocket Relay URL') }}
-    </label>
-    <input
-      id="tubora-relay-url"
-      v-model="relayUrl"
-      class="deviceSyncInput"
-      type="url"
-      :placeholder="t('Settings.Relay URL Placeholder')"
-      autocomplete="url"
-      spellcheck="false"
-    >
     <p class="deviceSyncHint">
-      {{ t('Settings.Device Sync Relay Hint') }}
-      <a
-        href="https://github.com/yoshi507/Tubora/tree/development/sync-relay"
-        target="_blank"
-        rel="noreferrer"
-      >{{ t('Settings.Relay Setup Guide') }}</a>
+      {{ t('Settings.Device Sync Direct Hint') }}
     </p>
     <label class="deviceSyncLabel" for="tubora-turn-url">
       {{ t('Settings.TURN Server URL') }}
@@ -64,14 +44,20 @@
     </p>
     <div class="deviceSyncActions">
       <FtButton
-        :label="t('Settings.Create Pairing Code')"
-        :disabled="isBusy || isPaired"
+        :label="t('Settings.Create Pairing Offer')"
+        :disabled="isBusy || isPairing || isPaired"
         @click="createPairing"
       />
       <FtButton
         :label="t('Settings.Pair with Code')"
-        :disabled="isBusy || isPaired"
+        :disabled="isBusy || isPairing || isPaired"
         @click="joinPairing"
+      />
+      <FtButton
+        v-if="isPairing && pairingRole === 'host'"
+        :label="t('Settings.Accept Pairing Response')"
+        :disabled="isBusy"
+        @click="acceptPairing"
       />
       <FtButton
         v-if="isPaired"
@@ -114,6 +100,7 @@
         />
       </div>
       <img
+        v-if="pairingQrData"
         class="deviceSyncQr"
         :src="pairingQrData"
         :alt="t('Settings.Pairing QR Code Alt')"
@@ -199,7 +186,7 @@ import './DeviceSync.css'
 
 const { t } = useI18n()
 
-const relayUrl = ref(localStorage.getItem('tubora-device-sync-relay') || '')
+const pairingRole = ref('')
 const turnUrl = ref('')
 const turnUsername = ref('')
 const turnCredential = ref('')
@@ -213,11 +200,8 @@ const pairingCodeInput = ref('')
 const status = ref('')
 const isBusy = ref(false)
 const isPaired = ref(false)
+const isPairing = ref(false)
 const reloadRequired = ref(false)
-
-watch(relayUrl, (value) => {
-  localStorage.setItem('tubora-device-sync-relay', value)
-})
 
 watch(pairingCode, (value) => {
   if (!value) {
@@ -225,23 +209,43 @@ watch(pairingCode, (value) => {
     return
   }
 
-  const qr = qrcode(0, 'M')
-  qr.addData(value)
-  qr.make()
-  pairingQrData.value = 'data:image/svg+xml;charset=utf-8,' +
-    encodeURIComponent(qr.createSvgTag(5, 4, 'Tubora pairing code'))
+  try {
+    const qr = qrcode(0, 'M')
+    qr.addData(value)
+    qr.make()
+    pairingQrData.value = 'data:image/svg+xml;charset=utf-8,' +
+      encodeURIComponent(qr.createSvgTag(5, 4, 'Tubora pairing code'))
+  } catch {
+    pairingQrData.value = ''
+    status.value = t('Settings.Pairing QR Too Large')
+  }
 })
 
 const syncRuntime = window.__tuboraDeviceSync || (window.__tuboraDeviceSync = {
   activeTransfer: null,
   interval: null,
   statusHandler: null,
-  syncInProgress: false
+  syncInProgress: false,
+  isPairing: false,
+  isPaired: false,
+  pairingRole: ''
 })
 let activeTransfer = syncRuntime.activeTransfer
 let localSnapshotVersion = null
-isPaired.value = Boolean(activeTransfer)
-syncRuntime.statusHandler = message => { status.value = message }
+isPaired.value = Boolean(syncRuntime.isPaired)
+isPairing.value = Boolean(syncRuntime.isPairing)
+pairingRole.value = syncRuntime.pairingRole || ''
+syncRuntime.statusHandler = message => {
+  status.value = message
+  if (message.includes('Direct device connection established securely.')) {
+    syncRuntime.isPaired = true
+    syncRuntime.isPairing = false
+    isPaired.value = true
+    isPairing.value = false
+    pairingCode.value = ''
+    startAutoSync()
+  }
+}
 
 function stopAutoSync() {
   if (syncRuntime.interval !== null) {
@@ -536,39 +540,54 @@ async function applySnapshot(snapshot) {
 }
 
 async function startTransfer(role) {
-  if (isBusy.value || isPaired.value) return
-  if (!relayUrl.value.trim()) {
-    status.value = t('Settings.Enter Relay URL First')
-    return
-  }
-
+  if (isBusy.value || isPaired.value || isPairing.value) return
   isBusy.value = true
-  status.value = t('Settings.Connecting to Pairing Relay')
+  status.value = role === 'host'
+    ? t('Settings.Creating Direct Offer')
+    : t('Settings.Creating Direct Answer')
 
   try {
-    syncRuntime.statusHandler = message => { status.value = message }
+    syncRuntime.statusHandler = message => {
+      status.value = message
+      if (message.includes('Direct device connection established securely.')) {
+        syncRuntime.isPaired = true
+        syncRuntime.isPairing = false
+        isPaired.value = true
+        isPairing.value = false
+        pairingCode.value = ''
+        startAutoSync()
+      }
+    }
     activeTransfer = await startDeviceTransfer({
       role,
-      relayUrl: relayUrl.value.trim(),
       turnUrl: turnUrl.value.trim(),
       turnUsername: turnUsername.value.trim(),
       turnCredential: turnCredential.value,
       pairingCode: role === 'guest' ? pairingCodeInput.value : undefined,
       getSnapshot,
       applySnapshot,
-      onStatus: (message) => {
-        syncRuntime.statusHandler?.(message)
-      }
+      onStatus: message => syncRuntime.statusHandler?.(message)
     })
 
     syncRuntime.activeTransfer = activeTransfer
+    syncRuntime.isPairing = true
+    syncRuntime.isPaired = false
+    syncRuntime.pairingRole = role
+    isPairing.value = true
+    pairingRole.value = role
     pairingCode.value = activeTransfer.pairingCode || ''
-    isPaired.value = true
-    startAutoSync()
+    pairingCodeInput.value = ''
+    status.value = role === 'host'
+      ? t('Settings.Share Offer QR')
+      : t('Settings.Share Answer QR')
   } catch (error) {
     status.value = error instanceof Error ? error.message : String(error)
     activeTransfer?.disconnect()
     activeTransfer = null
+    syncRuntime.activeTransfer = null
+    syncRuntime.isPairing = false
+    syncRuntime.pairingRole = ''
+    isPairing.value = false
   } finally {
     isBusy.value = false
   }
@@ -610,12 +629,17 @@ async function scanPairingQr() {
       try {
         const codes = await detector.detect(qrVideo.value)
         const pairing = codes.find(code => {
-          return typeof code.rawValue === 'string' && code.rawValue.startsWith('tubora1.')
+          return typeof code.rawValue === 'string' && code.rawValue.startsWith('tubora2.')
         })
         if (pairing) {
-          pairingCodeInput.value = pairing.rawValue
-          status.value = t('Settings.Pairing QR Scanned')
           stopQrScan()
+          if (isPairing.value && pairingRole.value === 'host') {
+            pairingCodeInput.value = pairing.rawValue
+            await acceptPairing()
+          } else {
+            pairingCodeInput.value = pairing.rawValue
+            status.value = t('Settings.Pairing QR Scanned')
+          }
           return
         }
       } catch (error) {
@@ -676,13 +700,34 @@ async function syncNow() {
   }
 }
 
+async function acceptPairing() {
+  if (!activeTransfer || pairingRole.value !== 'host' || isBusy.value) return
+  isBusy.value = true
+  try {
+    await activeTransfer.acceptPairingCode(pairingCodeInput.value)
+    pairingCodeInput.value = ''
+    pairingCode.value = ''
+    status.value = t('Settings.DirectConnectionStarting')
+  } catch (error) {
+    status.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    isBusy.value = false
+  }
+}
+
 function disconnect() {
   stopAutoSync()
   activeTransfer?.disconnect()
   activeTransfer = null
   syncRuntime.activeTransfer = null
+  syncRuntime.isPaired = false
+  syncRuntime.isPairing = false
+  syncRuntime.pairingRole = ''
   isPaired.value = false
+  isPairing.value = false
+  pairingRole.value = ''
   pairingCode.value = ''
+  pairingCodeInput.value = ''
 }
 
 function reloadTubora() {
