@@ -13,7 +13,7 @@ npm install
 npm start
 ```
 
-The server listens on port 8787 by default. Set `PORT` to change it.
+The server listens on port 8787 by default. Set `PORT` to change it. `GET /healthz` returns a small JSON health response for monitoring and container health checks.
 
 ## Deploy with Docker Compose and automatic HTTPS
 
@@ -29,6 +29,8 @@ docker compose up -d --build
 ```
 
 Caddy obtains and renews the TLS certificate automatically. Use `wss://your-domain` as the relay URL in Tubora. The relay itself is not published directly to the internet; only Caddy's HTTPS ports are exposed.
+
+Check relay health from the host with `curl -fsS https://your-domain/healthz`. Docker also monitors the relay container and waits for it to become healthy before starting Caddy.
 
 To inspect or stop the services:
 
