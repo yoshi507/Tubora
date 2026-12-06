@@ -45,12 +45,12 @@
     <div class="deviceSyncActions">
       <FtButton
         :label="t('Settings.Create Pairing Offer')"
-         :disabled="isBusy || hasPairing"
+        :disabled="isBusy || hasPairing"
         @click="createPairing"
       />
       <FtButton
         :label="t('Settings.Pair with Code')"
-        :disabled="isBusy || isPairing || isPaired"
+        :disabled="isBusy || hasPairing"
         @click="joinPairing"
       />
       <FtButton
