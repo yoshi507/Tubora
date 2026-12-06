@@ -82,111 +82,119 @@ function decodeBase64Url(value) {
   return Uint8Array.from(binary, character => character.charCodeAt(0))
 }
 
-function createPairingCode(roomId, secret) {
-  return 'tubora1.' + roomId + '.' + secret
+function randomBytes(length) {
+  return crypto.getRandomValues(new Uint8Array(length))
 }
 
-export function parsePairingCode(code) {
-  const parts = code.trim().split('.')
-  if (parts.length !== 3 || parts[0] !== 'tubora1') {
-    throw new Error('That is not a valid Tubora pairing code.')
+function encodeBase64Url(bytes) {
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+
+  return btoa(binary)
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/u, '')
+}
+
+function decodeBase64Url(value) {
+  const base64 = value.replaceAll('-', '+').replaceAll('_', '/')
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+  const binary = atob(padded)
+  return Uint8Array.from(binary, character => character.charCodeAt(0))
+}
+
+async function transformBytes(bytes, Transform) {
+  const stream = new Transform('deflate')
+  const writer = stream.writable.getWriter()
+  await writer.write(bytes)
+  await writer.close()
+  return new Uint8Array(await new Response(stream.readable).arrayBuffer())
+}
+
+async function createPairingCode(kind, secret, description) {
+  const raw = encoder.encode(JSON.stringify({
+    type: kind,
+    sdp: description.sdp
+  }))
+  let payload = raw
+  let prefix = 'j'
+
+  if (typeof CompressionStream === 'function') {
+    try {
+      const compressed = await transformBytes(raw, CompressionStream)
+      if (compressed.length < raw.length) {
+        payload = compressed
+        prefix = 'z'
+      }
+    } catch {
+      // Uncompressed pairing codes remain supported on older WebViews.
+    }
   }
 
-  const [, roomId, secret] = parts
-  if (!/^[A-Za-z0-9_-]{20,32}$/u.test(roomId) ||
-      !/^[A-Za-z0-9_-]{43}$/u.test(secret) ||
-      decodeBase64Url(secret).length !== 32) {
+  return 'tubora2.' + kind + '.' + secret + '.' + prefix + encodeBase64Url(payload)
+}
+
+async function parsePairingCode(code, expectedKind) {
+  const parts = code.trim().split('.')
+  if (parts.length !== 4 || parts[0] !== 'tubora2' ||
+      !['offer', 'answer'].includes(parts[1]) ||
+      (expectedKind && parts[1] !== expectedKind)) {
+    throw new Error('That is not a valid Tubora device pairing QR or code.')
+  }
+
+  const [, kind, secret, encoded] = parts
+  if (!/^[A-Za-z0-9_-]{43}$/u.test(secret) ||
+      decodeBase64Url(secret).length !== 32 ||
+      !/^[jz][A-Za-z0-9_-]+$/u.test(encoded)) {
     throw new Error('The pairing code is incomplete or invalid.')
   }
 
-  return { roomId, secret }
-}
+  let bytes = decodeBase64Url(encoded.slice(1))
+  if (encoded[0] === 'z') {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('This Tubora version cannot read compressed pairing codes. Update Tubora on both devices.')
+    }
+    bytes = await transformBytes(bytes, DecompressionStream)
+  }
 
-export function validateRelayUrl(value) {
-  let url
+  if (bytes.length > 64 * 1024) {
+    throw new Error('The pairing description is too large.')
+  }
+
+  let description
   try {
-    url = new URL(value)
+    description = JSON.parse(decoder.decode(bytes))
   } catch {
-    throw new Error('Enter a valid WebSocket relay URL.')
+    throw new Error('The pairing code contains invalid connection details.')
   }
 
-  if (!['ws:', 'wss:'].includes(url.protocol)) {
-    throw new Error('The relay URL must start with ws:// or wss://.')
+  if (description.type !== kind || typeof description.sdp !== 'string' ||
+      !description.sdp.startsWith('v=0')) {
+    throw new Error('The pairing code contains an invalid WebRTC description.')
   }
 
-  const hostname = url.hostname.replaceAll(/^\[|\]$/gu, '')
-  if (url.protocol === 'ws:' && !['localhost', '127.0.0.1', '::1'].includes(hostname)) {
-    throw new Error('Use wss:// for a relay outside this device.')
-  }
-
-  return url.toString()
+  return { kind, secret, description: { type: kind, sdp: description.sdp } }
 }
 
-function connectRelay(url, roomId, role, callbacks) {
-  return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url)
-    let settled = false
+async function waitForIceGathering(peer) {
+  if (peer.iceGatheringState === 'complete') return
+  await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
-      if (!settled) {
-        socket.close()
-        reject(new Error('The pairing relay did not respond within 10 seconds.'))
-      }
-    }, 10_000)
-
-    socket.addEventListener('open', () => {
-      socket.send(JSON.stringify({ type: 'join', roomId, role }))
-    })
-
-    socket.addEventListener('message', (event) => {
-      let message
-      try {
-        message = JSON.parse(event.data)
-      } catch {
-        reject(new Error('The relay sent an invalid response.'))
-        return
-      }
-
-      if (message.type === 'joined' && !settled) {
-        settled = true
-        clearTimeout(timeout)
-        resolve({
-          send(payload) {
-            if (socket.readyState !== WebSocket.OPEN) {
-              throw new Error('The relay connection is closed.')
-            }
-            socket.send(JSON.stringify(payload))
-          },
-          close() {
-            if (socket.readyState === WebSocket.OPEN) {
-              socket.send(JSON.stringify({ type: 'leave' }))
-            }
-            socket.close()
-          }
-        })
-      } else if (message.type === 'peer-joined') {
-        Promise.resolve(callbacks.onPeerJoined?.()).catch(reject)
-      } else if (message.type === 'peer-ready') {
-        callbacks.onPeerReady?.()
-      } else if (message.type === 'peer-left') {
-        callbacks.onPeerLeft?.()
-      } else if (message.type === 'signal') {
-        Promise.resolve(callbacks.onSignal?.(message.payload)).catch(reject)
-      }
-    })
-
-    socket.addEventListener('error', () => {
+      cleanup()
+      reject(new Error('Network discovery took too long. Check your connection and try pairing again.'))
+    }, 25_000)
+    const cleanup = () => {
       clearTimeout(timeout)
-      if (!settled) reject(new Error('Could not connect to the pairing relay. Check the URL and server.'))
-    })
-
-    socket.addEventListener('close', (event) => {
-      clearTimeout(timeout)
-      if (!settled) {
-        reject(new Error(event.reason || 'The pairing relay closed the connection.'))
-      } else {
-        callbacks.onPeerLeft?.()
+      peer.removeEventListener('icegatheringstatechange', onStateChange)
+    }
+    const onStateChange = () => {
+      if (peer.iceGatheringState === 'complete') {
+        cleanup()
+        resolve()
       }
-    })
+    }
+    peer.addEventListener('icegatheringstatechange', onStateChange)
+    onStateChange()
   })
 }
 
@@ -227,9 +235,11 @@ function waitForChannelBuffer(channel) {
 }
 
 /**
+ * Establishes a peer-to-peer encrypted library transfer using an offline QR/code
+ * offer and answer exchange. No signalling server is contacted.
+ *
  * @param {{
  *   role: 'host' | 'guest',
- *   relayUrl: string,
  *   pairingCode?: string,
  *   turnUrl?: string,
  *   turnUsername?: string,
@@ -240,13 +250,17 @@ function waitForChannelBuffer(channel) {
  * }} options
  */
 export async function startDeviceTransfer(options) {
-  const relayUrl = validateRelayUrl(options.relayUrl)
-  const roomId = options.role === 'host'
-    ? encodeBase64Url(randomBytes(18))
-    : parsePairingCode(options.pairingCode || '').roomId
-  const secret = options.role === 'host'
+  const role = options.role
+  if (!['host', 'guest'].includes(role)) {
+    throw new Error('Choose whether this device is creating or joining a pairing.')
+  }
+
+  const parsedOffer = role === 'guest'
+    ? await parsePairingCode(options.pairingCode || '', 'offer')
+    : null
+  const secret = role === 'host'
     ? encodeBase64Url(randomBytes(32))
-    : parsePairingCode(options.pairingCode || '').secret
+    : parsedOffer.secret
   const key = await crypto.subtle.importKey(
     'raw',
     decodeBase64Url(secret),
@@ -268,24 +282,15 @@ export async function startDeviceTransfer(options) {
   }
 
   const peer = new RTCPeerConnection({ iceServers })
-
-  let relay
   let channel
   let sendingSnapshot = false
   let sendQueue = Promise.resolve()
-  let remoteDescriptionReady = false
-  const pendingCandidates = []
   const transfers = new Map()
-
   const status = (message) => options.onStatus?.(message)
 
   async function sendSnapshot(dataChannel) {
-    if (sendingSnapshot) {
-      throw new Error('A device library transfer is already in progress.')
-    }
-    if (dataChannel?.readyState !== 'open') {
-      throw new Error('The secure device connection is not ready.')
-    }
+    if (sendingSnapshot) throw new Error('A device library transfer is already in progress.')
+    if (dataChannel?.readyState !== 'open') throw new Error('The secure device connection is not ready.')
 
     sendingSnapshot = true
     try {
@@ -297,20 +302,14 @@ export async function startDeviceTransfer(options) {
 
       const count = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE))
       if (count > MAX_CHUNKS) throw new Error('The device transfer contains too much data.')
-
       const transferId = encodeBase64Url(randomBytes(9))
       status('Encrypting and sending this device library…')
 
       for (let index = 0; index < count; index += 1) {
-        if (dataChannel.readyState !== 'open') {
-          throw new Error('The device connection closed during transfer.')
-        }
-
-        const chunkStart = index * CHUNK_SIZE
-        const part = bytes.slice(chunkStart, Math.min(chunkStart + CHUNK_SIZE, bytes.byteLength))
+        if (dataChannel.readyState !== 'open') throw new Error('The device connection closed during transfer.')
+        const part = bytes.slice(index * CHUNK_SIZE, Math.min((index + 1) * CHUNK_SIZE, bytes.byteLength))
         const iv = randomBytes(12)
         const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
-
         await waitForChannelBuffer(dataChannel)
         dataChannel.send(JSON.stringify({
           type: 'chunk',
@@ -321,7 +320,6 @@ export async function startDeviceTransfer(options) {
           data: encodeBase64Url(new Uint8Array(encrypted))
         }))
       }
-
       status('Encrypted library sent. Waiting for the other device to finish merging…')
     } finally {
       sendingSnapshot = false
@@ -332,15 +330,11 @@ export async function startDeviceTransfer(options) {
     if (typeof message.transferId !== 'string' ||
         !Number.isInteger(message.index) ||
         !Number.isInteger(message.count) ||
-        message.count < 1 ||
-        message.count > MAX_CHUNKS ||
-        message.index < 0 ||
-        message.index >= message.count) {
+        message.count < 1 || message.count > MAX_CHUNKS ||
+        message.index < 0 || message.index >= message.count) {
       throw new Error('The other device sent an invalid transfer chunk.')
     }
-
-    if (typeof message.iv !== 'string' ||
-        message.iv.length !== 16 ||
+    if (typeof message.iv !== 'string' || message.iv.length !== 16 ||
         typeof message.data !== 'string' ||
         message.data.length > Math.ceil(((CHUNK_SIZE + 16) * 4) / 3)) {
       throw new Error('The other device sent an oversized or malformed transfer chunk.')
@@ -348,19 +342,15 @@ export async function startDeviceTransfer(options) {
 
     let transfer = transfers.get(message.transferId)
     if (!transfer) {
-      if (transfers.size > 0) {
-        throw new Error('A second library transfer arrived before the first one finished.')
-      }
+      if (transfers.size > 0) throw new Error('A second library transfer arrived before the first one finished.')
       transfer = { count: message.count, chunks: new Map() }
       transfers.set(message.transferId, transfer)
     }
-
     if (transfer.count !== message.count || transfer.chunks.has(message.index)) return
 
     const iv = decodeBase64Url(message.iv)
     const encrypted = decodeBase64Url(message.data)
-    if (iv.byteLength !== 12 ||
-        encrypted.byteLength < 16 ||
+    if (iv.byteLength !== 12 || encrypted.byteLength < 16 ||
         encrypted.byteLength > CHUNK_SIZE + 16 ||
         (message.index < message.count - 1 && encrypted.byteLength !== CHUNK_SIZE + 16)) {
       throw new Error('The other device sent a transfer chunk with an invalid size.')
@@ -368,9 +358,7 @@ export async function startDeviceTransfer(options) {
 
     const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, encrypted)
     transfer.chunks.set(message.index, new Uint8Array(decrypted))
-
     status('Receiving encrypted library (' + transfer.chunks.size + '/' + transfer.count + ')…')
-
     if (transfer.chunks.size !== transfer.count) return
 
     let totalBytes = 0
@@ -379,9 +367,7 @@ export async function startDeviceTransfer(options) {
       const chunk = transfer.chunks.get(index)
       if (!chunk) return
       totalBytes += chunk.byteLength
-      if (totalBytes > MAX_TRANSFER_BYTES) {
-        throw new Error('The incoming library exceeds the 25 MB transfer limit.')
-      }
+      if (totalBytes > MAX_TRANSFER_BYTES) throw new Error('The incoming library exceeds the 25 MB transfer limit.')
       ordered.push(chunk)
     }
 
@@ -391,13 +377,10 @@ export async function startDeviceTransfer(options) {
       combined.set(chunk, offset)
       offset += chunk.byteLength
     }
-
     const snapshot = JSON.parse(decoder.decode(combined))
     await options.applySnapshot(snapshot)
     transfers.delete(message.transferId)
-    if (channel?.readyState === 'open') {
-      channel.send(JSON.stringify({ type: 'complete' }))
-    }
+    if (channel?.readyState === 'open') channel.send(JSON.stringify({ type: 'complete' }))
     status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
@@ -410,7 +393,7 @@ export async function startDeviceTransfer(options) {
   function configureDataChannel(dataChannel) {
     channel = dataChannel
     channel.onopen = () => {
-      status('Devices connected securely. Starting encrypted library transfer…')
+      status('Devices connected directly and securely. Syncing libraries…')
       queueSnapshot(channel).catch(error => status(error.message))
     }
     channel.onmessage = (event) => {
@@ -418,7 +401,6 @@ export async function startDeviceTransfer(options) {
         status('Received an oversized or invalid device transfer message.')
         return
       }
-
       try {
         const message = JSON.parse(event.data)
         if (message.type === 'chunk') {
@@ -436,75 +418,56 @@ export async function startDeviceTransfer(options) {
     channel.onclose = () => status('The device data channel closed.')
   }
 
-  peer.onicecandidate = (event) => {
-    if (event.candidate && relay) {
-      relay.send({ type: 'signal', payload: { candidate: event.candidate } })
-    }
-  }
-
   peer.onconnectionstatechange = () => {
     if (peer.connectionState === 'connected') {
-      status('Secure device connection established.')
+      status('Direct device connection established securely.')
     } else if (peer.connectionState === 'failed') {
-      status('Direct connection failed. This network may require a TURN relay.')
+      status('A direct connection could not be established. This network may require optional TURN configuration.')
     } else if (peer.connectionState === 'disconnected') {
       status('Device connection interrupted.')
     }
   }
 
-  const onSignal = async (payload) => {
-    if (payload.description) {
-      await peer.setRemoteDescription(new RTCSessionDescription(payload.description))
-      remoteDescriptionReady = true
-      if (payload.description.type === 'offer') {
-        const answer = await peer.createAnswer()
-        await peer.setLocalDescription(answer)
-        relay.send({ type: 'signal', payload: { description: peer.localDescription } })
-      }
-      while (pendingCandidates.length > 0) {
-        await peer.addIceCandidate(new RTCIceCandidate(pendingCandidates.shift()))
-      }
-    } else if (payload.candidate) {
-      if (remoteDescriptionReady) {
-        await peer.addIceCandidate(new RTCIceCandidate(payload.candidate))
-      } else {
-        pendingCandidates.push(payload.candidate)
-      }
-    }
-  }
-
   try {
-    relay = await connectRelay(relayUrl, roomId, options.role, {
-      onPeerJoined: async () => {
-        if (options.role !== 'host') return
-        channel = peer.createDataChannel('tubora-library-sync', { ordered: true })
-        configureDataChannel(channel)
-        const offer = await peer.createOffer()
-        await peer.setLocalDescription(offer)
-        relay.send({ type: 'signal', payload: { description: peer.localDescription } })
-        status('Pairing code accepted. Establishing secure connection…')
-      },
-      onSignal,
-      onPeerLeft: () => status('The other device disconnected.')
-    })
-
-    if (options.role === 'guest') {
-      peer.ondatachannel = (event) => configureDataChannel(event.channel)
-      status('Waiting for the host device to establish the secure connection…')
+    if (role === 'host') {
+      configureDataChannel(peer.createDataChannel('tubora-library-sync', { ordered: true }))
+      const offer = await peer.createOffer()
+      await peer.setLocalDescription(offer)
+      status('Preparing direct connection QR code…')
+      await waitForIceGathering(peer)
     } else {
-      status('Waiting for the other device to enter the pairing code…')
+      await peer.setRemoteDescription(new RTCSessionDescription(parsedOffer.description))
+      peer.ondatachannel = event => configureDataChannel(event.channel)
+      const answer = await peer.createAnswer()
+      await peer.setLocalDescription(answer)
+      status('Preparing response QR code…')
+      await waitForIceGathering(peer)
     }
   } catch (error) {
     peer.close()
-    relay?.close()
     throw error
   }
 
+  const description = peer.localDescription
+  const pairingCode = await createPairingCode(role === 'host' ? 'offer' : 'answer', secret, description)
+
   return {
-    pairingCode: options.role === 'host' ? createPairingCode(roomId, secret) : null,
+    pairingCode,
+    acceptPairingCode: async (code) => {
+      if (role !== 'host') throw new Error('Only the device that created the offer can accept the response code.')
+      if (peer.signalingState !== 'have-local-offer') {
+        throw new Error('This pairing offer is no longer waiting for a response.')
+      }
+      const parsedAnswer = await parsePairingCode(code, 'answer')
+      if (parsedAnswer.secret !== secret) {
+        throw new Error('That response belongs to a different Tubora pairing. Scan the response from the device you started with.')
+      }
+      await peer.setRemoteDescription(new RTCSessionDescription(parsedAnswer.description))
+      status('Response accepted. Connecting the two devices directly…')
+    },
     syncNow() {
       if (channel?.readyState !== 'open') {
-        return Promise.reject(new Error('The secure device connection is not ready.'))
+        return Promise.reject(new Error('The secure device connection is not ready yet.'))
       }
       channel.send(JSON.stringify({ type: 'sync-request' }))
       status('Manual sync started. Sending your library and requesting the other device’s latest changes…')
@@ -513,7 +476,6 @@ export async function startDeviceTransfer(options) {
     disconnect() {
       channel?.close()
       peer.close()
-      relay?.close()
       status('Device pairing disconnected.')
     }
   }
