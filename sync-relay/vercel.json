@@ -1,0 +1,13 @@
+{
+  "functions": {
+    "api/ws.js": {
+      "maxDuration": 300
+    },
+    "api/healthz.js": {
+      "maxDuration": 10
+    }
+  },
+  "regions": [
+    "fra1"
+  ]
+}
