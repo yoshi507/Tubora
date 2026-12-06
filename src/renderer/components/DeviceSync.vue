@@ -70,6 +70,12 @@
         spellcheck="false"
         @focus="$event.target.select()"
       />
+      <div class="deviceSyncActions">
+        <FtButton
+          :label="t('Settings.Share Pairing Code')"
+          @click="sharePairingCode"
+        />
+      </div>
       <p class="deviceSyncHint">
         {{ t('Settings.Pairing Code Privacy Hint') }}
       </p>
@@ -340,6 +346,28 @@ async function startTransfer(role) {
     activeTransfer = null
   } finally {
     isBusy.value = false
+  }
+}
+
+async function sharePairingCode() {
+  if (!pairingCode.value) return
+
+  try {
+    if (navigator.share) {
+      await navigator.share({
+        title: 'Tubora device pairing',
+        text: pairingCode.value
+      })
+    } else if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(pairingCode.value)
+      status.value = t('Settings.Pairing Code Copied')
+    } else {
+      status.value = t('Settings.Pairing Code Share Unavailable')
+    }
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      status.value = error instanceof Error ? error.message : String(error)
+    }
   }
 }
 
