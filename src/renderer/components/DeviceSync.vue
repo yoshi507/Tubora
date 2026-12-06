@@ -34,7 +34,7 @@
       v-model="turnUrl"
       class="deviceSyncInput"
       type="text"
-      placeholder="turns:turn.example.net:5349"
+      :placeholder="t('Settings.TURN Server Placeholder')"
       autocomplete="off"
       spellcheck="false"
     >
@@ -121,7 +121,10 @@
         {{ t('Settings.Pairing Code Privacy Hint') }}
       </p>
     </template>
-    <div v-if="canScanQr" class="deviceSyncActions">
+    <div
+      v-if="canScanQr"
+      class="deviceSyncActions"
+    >
       <FtButton
         :label="isScanningQr ? t('Settings.Stop QR Scan') : t('Settings.Scan Pairing QR')"
         @click="scanPairingQr"
@@ -169,7 +172,7 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import qrcode from '../helpers/qrcode-generator.mjs'
@@ -201,7 +204,7 @@ const turnUsername = ref('')
 const turnCredential = ref('')
 const pairingCode = ref('')
 const pairingQrData = ref('')
-const qrVideo = ref(null)
+const qrVideo = useTemplateRef('qrVideo')
 const isScanningQr = ref(false)
 const canScanQr = typeof window !== 'undefined' &&
   'BarcodeDetector' in window && Boolean(navigator.mediaDevices?.getUserMedia)
