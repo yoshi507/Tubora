@@ -77,10 +77,11 @@ test('relay pairs devices and forwards signalling only', async t => {
 
   const hostPeerJoined = nextMessage(host)
   const guestMessages = nextMessage(guest)
+  const guestReady = nextMessage(guest)
   guest.send(JSON.stringify({ type: 'join', roomId: 'A'.repeat(24), role: 'guest' }))
   assert.deepEqual(await guestMessages, { type: 'joined' })
   assert.deepEqual(await hostPeerJoined, { type: 'peer-joined' })
-  assert.deepEqual(await nextMessage(guest), { type: 'peer-ready' })
+  assert.deepEqual(await guestReady, { type: 'peer-ready' })
 
   const forwardedSignal = nextMessage(guest)
   host.send(JSON.stringify({
