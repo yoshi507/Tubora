@@ -9,13 +9,20 @@ services:
     expose:
       - "8787"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     security_opt:
       - no-new-privileges:true
 
   caddy:
     image: caddy:2-alpine
     depends_on:
-      - relay
+      relay:
+        condition: service_healthy
     environment:
       SYNC_DOMAIN: ${SYNC_DOMAIN:?Set SYNC_DOMAIN in .env}
     ports:
