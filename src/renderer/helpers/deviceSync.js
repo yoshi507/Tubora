@@ -252,9 +252,19 @@ export async function startDeviceTransfer(options) {
     ['encrypt', 'decrypt']
   )
 
-  const peer = new RTCPeerConnection({
-    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-  })
+  const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }]
+  if (options.turnUrl) {
+    if (!/^turns?:[^\\s]+$/u.test(options.turnUrl) || !options.turnUsername || !options.turnCredential) {
+      throw new Error('Enter a valid TURN URL, username and credential, or leave all TURN fields empty.')
+    }
+    iceServers.push({
+      urls: options.turnUrl,
+      username: options.turnUsername,
+      credential: options.turnCredential
+    })
+  }
+
+  const peer = new RTCPeerConnection({ iceServers })
 
   let relay
   let channel
