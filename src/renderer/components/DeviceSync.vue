@@ -460,7 +460,7 @@ async function scanPairingQr() {
     })
     qrVideo.value.srcObject = qrStream
     await qrVideo.value.play()
-    const detector = new BarcodeDetector({ formats: ['qr_code'] })
+    const detector = new window.BarcodeDetector({ formats: ['qr_code'] })
     isScanningQr.value = true
     status.value = t('Settings.Scanning Pairing QR')
 
