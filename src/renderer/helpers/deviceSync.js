@@ -288,6 +288,7 @@ export async function startDeviceTransfer(options) {
   let sendQueue = Promise.resolve()
   let snapshotQueuedOrSending = false
   const transfers = new Map()
+  const pendingAcks = new Map()
   const status = (message) => options.onStatus?.(message)
 
   async function sendSnapshot(dataChannel) {
@@ -305,24 +306,54 @@ export async function startDeviceTransfer(options) {
       const count = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_SIZE))
       if (count > MAX_CHUNKS) throw new Error('The device transfer contains too much data.')
       const transferId = encodeBase64Url(randomBytes(9))
+      let resolveCompletion
+      let rejectCompletion
+      const completion = new Promise((resolve, reject) => {
+        resolveCompletion = resolve
+        rejectCompletion = reject
+      })
+      const completionTimer = setTimeout(() => {
+        pendingAcks.delete(transferId)
+        rejectCompletion(new Error('The other device did not confirm the library merge in time.'))
+      }, 120_000)
+      pendingAcks.set(transferId, {
+        resolve: () => {
+          clearTimeout(completionTimer)
+          resolveCompletion()
+        },
+        reject: error => {
+          clearTimeout(completionTimer)
+          rejectCompletion(error)
+        }
+      })
       status('Encrypting and sending this device library…')
 
-      for (let index = 0; index < count; index += 1) {
+      try {
+        for (let index = 0; index < count; index += 1) {
         if (dataChannel.readyState !== 'open') throw new Error('The device connection closed during transfer.')
         const part = bytes.slice(index * CHUNK_SIZE, Math.min((index + 1) * CHUNK_SIZE, bytes.byteLength))
         const iv = randomBytes(12)
         const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
         await waitForChannelBuffer(dataChannel)
-        dataChannel.send(JSON.stringify({
-          type: 'chunk',
-          transferId,
-          index,
-          count,
-          iv: encodeBase64Url(iv),
-          data: encodeBase64Url(new Uint8Array(encrypted))
-        }))
+          dataChannel.send(JSON.stringify({
+            type: 'chunk',
+            transferId,
+            index,
+            count,
+            iv: encodeBase64Url(iv),
+            data: encodeBase64Url(new Uint8Array(encrypted))
+          }))
+        }
+        status('Encrypted library sent. Waiting for the other device to finish merging…')
+        await completion
+      } catch (error) {
+        const pending = pendingAcks.get(transferId)
+        if (pending) {
+          clearTimeout(completionTimer)
+          pendingAcks.delete(transferId)
+        }
+        throw error
       }
-      status('Encrypted library sent. Waiting for the other device to finish merging…')
     } finally {
       sendingSnapshot = false
     }
@@ -413,7 +444,12 @@ export async function startDeviceTransfer(options) {
           receiveChunk(message).catch(error => status(error.message))
         } else if (message.type === 'sync-request') {
           queueSnapshot(channel).catch(error => status(error.message))
-        } else if (message.type === 'complete') {
+        } else if (message.type === 'complete' && typeof message.transferId === 'string') {
+          const pending = pendingAcks.get(message.transferId)
+          if (pending) {
+            pendingAcks.delete(message.transferId)
+            pending.resolve()
+          }
           status('The other device finished importing its library.')
         }
       } catch {
@@ -421,7 +457,13 @@ export async function startDeviceTransfer(options) {
       }
     }
     channel.onerror = () => status('The encrypted device channel reported an error.')
-    channel.onclose = () => status('The device data channel closed.')
+    channel.onclose = () => {
+      for (const [transferId, pending] of pendingAcks) {
+        pending.reject(new Error('The device connection closed before the library merge was confirmed.'))
+        pendingAcks.delete(transferId)
+      }
+      status('The device data channel closed.')
+    }
   }
 
   peer.onconnectionstatechange = () => {
