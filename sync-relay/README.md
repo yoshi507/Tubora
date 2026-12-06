@@ -15,6 +15,20 @@ npm start
 
 The server listens on port 8787 by default. Set `PORT` to change it. `GET /healthz` returns a small JSON health response for monitoring and container health checks.
 
+## Deploy on Vercel
+
+Tubora's hosted signalling relay also has a Vercel Functions implementation in `api/ws.js`. The project is linked to this repository at the `sync-relay` root and uses the `fra1` region.
+
+1. Provision an Upstash Redis database for the Vercel team and connect it to the `tubora-sync-relay` project.
+2. Ensure the project has `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` in its Production and Preview environments. Keep both values encrypted; never commit them.
+3. Deploy the `development` branch to the linked Vercel project.
+4. Check `https://tubora-sync-relay-lol-creative.vercel.app/api/healthz`. It must return HTTP 200 and `{"status":"ok","service":"tubora-sync-relay"}`.
+5. Set the Device Sync WebSocket URL to `wss://tubora-sync-relay-lol-creative.vercel.app/api/ws`.
+
+The Vercel endpoint uses WebSockets with Fluid Compute and Redis-backed room state so that separate function instances can exchange signalling messages. Vercel Hobby function connections have a finite maximum duration; clients must reconnect and rejoin when a connection closes. The relay health endpoint checks Redis reachability as well as environment configuration.
+
+**Current deployment status:** the Vercel project and functions are deployed, but the relay is not ready until an Upstash Redis database is connected and the two environment variables are present. The health endpoint deliberately returns HTTP 503 until then.
+
 ## Deploy with Docker Compose and automatic HTTPS
 
 1. Point a DNS name (for example, `sync.example.net`) at the server's public IP address.
