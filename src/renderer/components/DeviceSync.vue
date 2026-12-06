@@ -213,6 +213,8 @@ const status = ref('')
 const isBusy = ref(false)
 const isPaired = ref(false)
 const reloadRequired = ref(false)
+isPaired.value = Boolean(activeTransfer)
+syncRuntime.statusHandler = message => { status.value = message }
 
 watch(relayUrl, (value) => {
   localStorage.setItem('tubora-device-sync-relay', value)
