@@ -31,7 +31,7 @@ cd android
 ./gradlew assembleDebug
 ```
 
-The iOS simulator app can be built with Xcode or xcodebuild without signing.
+The iOS simulator app can be built with Xcode or xcodebuild without signing. GitHub Actions also builds an unsigned arm64 iOS device app and packages it as an `.ipa` artifact. The IPA is a build artifact, not a signed install-ready release: it must be signed with an appropriate Apple distribution or development identity before installation on physical devices. No Apple sign-in is part of Tubora.
 
 ## Current scope
 
