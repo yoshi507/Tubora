@@ -156,7 +156,7 @@ export async function createPairingCode(kind, secret, description) {
   return 'tubora2.' + kind + '.' + secret + '.' + prefix + encodeBase64Url(payload)
 }
 
-export async function parsePairingCode(code, expectedKind) {
+export export async function parsePairingCode(code, expectedKind) {
   const parts = code.trim().split('.')
   if (parts.length !== 4 || parts[0] !== 'tubora2' ||
       !['offer', 'answer'].includes(parts[1]) ||
