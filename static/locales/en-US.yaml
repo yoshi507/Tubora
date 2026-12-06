@@ -287,6 +287,9 @@ Settings:
   Relay Setup Guide: Relay setup guide
   Create Pairing Code: Create pairing code
   Pair with Code: Pair with code
+  Share Pairing Code: Share pairing code
+  Pairing Code Copied: Pairing code copied to clipboard.
+  Pairing Code Share Unavailable: Sharing is unavailable on this device.
   Sync Now: Sync library now
   Disconnect Pairing: Disconnect
   Reload Tubora: Reload Tubora to apply imported data
