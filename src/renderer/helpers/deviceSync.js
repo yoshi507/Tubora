@@ -93,7 +93,9 @@ export function parsePairingCode(code) {
   }
 
   const [, roomId, secret] = parts
-  if (!/^[A-Za-z0-9_-]{20,32}$/u.test(roomId) || decodeBase64Url(secret).length !== 32) {
+  if (!/^[A-Za-z0-9_-]{20,32}$/u.test(roomId) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(secret) ||
+      decodeBase64Url(secret).length !== 32) {
     throw new Error('The pairing code is incomplete or invalid.')
   }
 
@@ -189,17 +191,38 @@ function connectRelay(url, roomId, role, callbacks) {
 }
 
 function waitForChannelBuffer(channel) {
+  if (channel.readyState !== 'open') {
+    return Promise.reject(new Error('The secure device connection is closed.'))
+  }
   if (channel.bufferedAmount < 512 * 1024) return Promise.resolve()
 
   channel.bufferedAmountLowThreshold = 256 * 1024
-  return new Promise((resolve) => {
-    const onLow = () => {
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      cleanup()
+      reject(new Error('The device connection stalled while sending library data.'))
+    }, 15_000)
+    const cleanup = () => {
+      clearTimeout(timeout)
       channel.removeEventListener('bufferedamountlow', onLow)
+      channel.removeEventListener('close', onClose)
+    }
+    const onLow = () => {
+      cleanup()
       resolve()
+    }
+    const onClose = () => {
+      cleanup()
+      reject(new Error('The device connection closed while sending library data.'))
     }
 
     channel.addEventListener('bufferedamountlow', onLow)
-    if (channel.bufferedAmount < 512 * 1024) onLow()
+    channel.addEventListener('close', onClose)
+    if (channel.readyState !== 'open') {
+      onClose()
+    } else if (channel.bufferedAmount < 512 * 1024) {
+      onLow()
+    }
   })
 }
 
