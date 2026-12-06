@@ -117,14 +117,22 @@
               >
                 {{ errorMessage }}
               </p>
-              <button
-                v-if="showProxyHelp"
-                class="proxySettingsButton"
-                type="button"
-                @click="openProxySettings"
-              >
-                {{ $t('Settings.Proxy Settings.Proxy Settings') }}
-              </button>
+              <template v-if="showProxyHelp">
+                <button
+                  class="proxySettingsButton"
+                  type="button"
+                  @click="openProxySettings"
+                >
+                  {{ $t('Settings.Proxy Settings.Proxy Settings') }}
+                </button>
+                <button
+                  class="proxySettingsButton"
+                  type="button"
+                  @click="onManualReloadRequested"
+                >
+                  {{ $t('Video.Retry Playback') }}
+                </button>
+              </template>
             </div>
           </div>
         </div>
