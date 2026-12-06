@@ -172,6 +172,7 @@ import ExternalPlayerSettings from '../../components/ExternalPlayerSettings.vue'
 import SubscriptionSettings from '../../components/SubscriptionSettings/SubscriptionSettings.vue'
 import PrivacySettings from '../../components/PrivacySettings.vue'
 import DataSettings from '../../components/DataSettings/DataSettings.vue'
+import DeviceSync from '../../components/DeviceSync.vue'
 import DistractionSettings from '../../components/DistractionSettings/DistractionSettings.vue'
 import ProxySettings from '../../components/ProxySettings/ProxySettings.vue'
 import SponsorBlockSettings from '../../components/SponsorBlockSettings.vue'
@@ -269,6 +270,12 @@ const settingsComponentsData = computed(() => {
       title: t('Settings.Data Settings.Data Settings'),
       icon: ['fas', 'database'],
       component: DataSettings
+    },
+    {
+      type: 'device-sync',
+      title: t('Settings.Device Sync'),
+      icon: ['fas', 'right-left'],
+      component: DeviceSync
     },
     ...(process.env.IS_ELECTRON
       ? [
