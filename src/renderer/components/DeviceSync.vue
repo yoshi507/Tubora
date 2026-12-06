@@ -335,6 +335,9 @@ function updateDeletionTombstones(collections) {
   const tombstones = readSyncStorage(tombstoneKey, [])
   const next = {
     profiles: collections.profiles.map(item => item._id).filter(Boolean),
+    profileSubscriptions: collections.profiles.flatMap(profile =>
+      (profile.subscriptions || []).map(channel => ({ parentId: profile._id, id: channel.id }))
+    ),
     playlists: collections.playlists.map(item => item._id).filter(Boolean),
     history: collections.history.map(item => item.videoId).filter(Boolean),
     searchHistory: collections.searchHistory.map(item => item._id).filter(Boolean),
@@ -361,6 +364,12 @@ function updateDeletionTombstones(collections) {
       const current = new Set(next[collection])
       for (const id of previous[collection] || []) {
         if (!current.has(id)) add(collection, id)
+      }
+    }
+    const currentSubscriptions = new Set(next.profileSubscriptions.map(item => item.parentId + ':' + item.id))
+    for (const item of previous.profileSubscriptions || []) {
+      if (!currentSubscriptions.has(item.parentId + ':' + item.id)) {
+        add('profileSubscriptions', item.id, { parentId: item.parentId })
       }
     }
     const currentVideos = new Set(next.playlistVideos.map(item => item.parentId + ':' + item.itemId))
@@ -401,6 +410,9 @@ async function applyDeletionTombstones(incomingTombstones) {
     if (!isPlainRecord(item)) continue
     if (item.collection === 'profiles' && typeof item.id === 'string') {
       await DBProfileHandlers.delete(item.id)
+    } else if (item.collection === 'profileSubscriptions' &&
+        typeof item.id === 'string' && typeof item.parentId === 'string') {
+      await DBProfileHandlers.removeChannelFromProfiles(item.id, [item.parentId])
     } else if (item.collection === 'playlists' && typeof item.id === 'string') {
       await DBPlaylistHandlers.delete(item.id)
     } else if (item.collection === 'history' && typeof item.id === 'string') {
@@ -478,6 +490,8 @@ async function applySnapshot(snapshot) {
 
   for (const profile of snapshot.profiles) {
     if (!isPlainRecord(profile) || typeof profile._id !== 'string' || isTombstoned('profiles', profile._id, tombstones)) continue
+    profile.subscriptions = (profile.subscriptions || []).filter(channel =>
+      !isTombstoned('profileSubscriptions', channel.id, tombstones, profile._id))
 
     const localProfile = localProfiles.find(({ _id }) => _id === profile._id)
     if (!localProfile) {
