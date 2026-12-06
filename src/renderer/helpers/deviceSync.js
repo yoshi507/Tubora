@@ -411,25 +411,13 @@ export async function startDeviceTransfer(options) {
       combined.set(chunk, offset)
       offset += chunk.byteLength
     }
-    try {
-      const snapshot = JSON.parse(decoder.decode(combined))
-      await options.applySnapshot(snapshot)
-      transfers.delete(message.transferId)
-      if (channel?.readyState === 'open') {
-        channel.send(JSON.stringify({ type: 'complete', transferId: message.transferId }))
-      }
-      status('Library merged successfully. Reload Tubora to see all imported changes.')
-    } catch (error) {
-      transfers.delete(message.transferId)
-      if (channel?.readyState === 'open') {
-        channel.send(JSON.stringify({
-          type: 'transfer-error',
-          transferId: message.transferId,
-          error: error instanceof Error ? error.message.slice(0, 500) : 'The library could not be merged.'
-        }))
-      }
-      throw error
+    const snapshot = JSON.parse(decoder.decode(combined))
+    await options.applySnapshot(snapshot)
+    transfers.delete(message.transferId)
+    if (channel?.readyState === 'open') {
+      channel.send(JSON.stringify({ type: 'complete', transferId: message.transferId }))
     }
+    status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
   function queueSnapshot(dataChannel) {
