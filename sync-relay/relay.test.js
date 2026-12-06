@@ -53,6 +53,9 @@ test('relay pairs devices and forwards signalling only', async t => {
   t.after(() => child.kill('SIGTERM'))
 
   const url = `ws://127.0.0.1:${port}`
+  const health = await fetch(`http://127.0.0.1:${port}/healthz`)
+  assert.equal(health.status, 200)
+  assert.deepEqual(await health.json(), { status: 'ok', service: 'tubora-sync-relay' })
   let host
   let guest
   for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -76,12 +79,10 @@ test('relay pairs devices and forwards signalling only', async t => {
   assert.deepEqual(await hostMessages, { type: 'joined' })
 
   const hostPeerJoined = nextMessage(host)
-  const guestMessages = nextMessage(guest)
-  const guestReady = nextMessage(guest)
   guest.send(JSON.stringify({ type: 'join', roomId: 'A'.repeat(24), role: 'guest' }))
-  assert.deepEqual(await guestMessages, { type: 'joined' })
+  assert.deepEqual(await nextMessage(guest), { type: 'joined' })
   assert.deepEqual(await hostPeerJoined, { type: 'peer-joined' })
-  assert.deepEqual(await guestReady, { type: 'peer-ready' })
+  assert.deepEqual(await nextMessage(guest), { type: 'peer-ready' })
 
   const forwardedSignal = nextMessage(guest)
   host.send(JSON.stringify({
