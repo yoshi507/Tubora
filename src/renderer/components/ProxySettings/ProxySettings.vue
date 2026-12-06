@@ -230,6 +230,11 @@ const areCredentialsSupported = computed(() => {
  * @param {boolean} enabled
  */
 function handleUpdateProxy(enabled) {
+  if (enabled && !proxyConfigurationValid.value) {
+    showToast(t('Settings.Proxy Settings["Error getting network information. Is your proxy configured properly?"]'))
+    return
+  }
+
   if (enabled) {
     enableProxy()
   } else {
@@ -305,7 +310,7 @@ function handleUpdateProxyPassword(value) {
 }
 
 function enableProxy() {
-  if (process.env.IS_ELECTRON) {
+  if (process.env.IS_ELECTRON && proxyConfigurationValid.value) {
     window.ftElectron.enableProxy(proxyUrl.value)
   }
 }
