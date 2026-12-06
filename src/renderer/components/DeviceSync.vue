@@ -75,8 +75,9 @@
       />
       <FtButton
         v-if="isPaired"
-        :label="t('Settings.Sync Now')"
+        :label="t('Settings.Sync with Other Devices')"
         :disabled="isBusy"
+        :icon="['fas', 'arrows-rotate']"
         @click="syncNow"
       />
       <FtButton
