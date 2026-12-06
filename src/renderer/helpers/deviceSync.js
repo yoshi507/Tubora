@@ -411,11 +411,25 @@ export async function startDeviceTransfer(options) {
       combined.set(chunk, offset)
       offset += chunk.byteLength
     }
-    const snapshot = JSON.parse(decoder.decode(combined))
-    await options.applySnapshot(snapshot)
-    transfers.delete(message.transferId)
-    if (channel?.readyState === 'open') channel.send(JSON.stringify({ type: 'complete', transferId: message.transferId }))
-    status('Library merged successfully. Reload Tubora to see all imported changes.')
+    try {
+      const snapshot = JSON.parse(decoder.decode(combined))
+      await options.applySnapshot(snapshot)
+      transfers.delete(message.transferId)
+      if (channel?.readyState === 'open') {
+        channel.send(JSON.stringify({ type: 'complete', transferId: message.transferId }))
+      }
+      status('Library merged successfully. Reload Tubora to see all imported changes.')
+    } catch (error) {
+      transfers.delete(message.transferId)
+      if (channel?.readyState === 'open') {
+        channel.send(JSON.stringify({
+          type: 'transfer-error',
+          transferId: message.transferId,
+          error: error instanceof Error ? error.message.slice(0, 500) : 'The library could not be merged.'
+        }))
+      }
+      throw error
+    }
   }
 
   function queueSnapshot(dataChannel) {
@@ -444,7 +458,16 @@ export async function startDeviceTransfer(options) {
       try {
         const message = JSON.parse(event.data)
         if (message.type === 'chunk') {
-          receiveChunk(message).catch(error => status(error.message))
+          receiveChunk(message).catch(error => {
+            if (typeof message.transferId === 'string' && channel?.readyState === 'open') {
+              channel.send(JSON.stringify({
+                type: 'transfer-error',
+                transferId: message.transferId,
+                error: error instanceof Error ? error.message.slice(0, 500) : 'The incoming library transfer failed.'
+              }))
+            }
+            status(error.message)
+          })
         } else if (message.type === 'sync-request') {
           queueSnapshot(channel).catch(error => status(error.message))
         } else if (message.type === 'complete' && typeof message.transferId === 'string') {
@@ -454,6 +477,15 @@ export async function startDeviceTransfer(options) {
             pending.resolve()
           }
           status('The other device finished importing its library.')
+        } else if (message.type === 'transfer-error' && typeof message.transferId === 'string') {
+          const pending = pendingAcks.get(message.transferId)
+          if (pending) {
+            pendingAcks.delete(message.transferId)
+            pending.reject(new Error(typeof message.error === 'string'
+              ? message.error
+              : 'The other device could not merge the library.'))
+          }
+          status(typeof message.error === 'string' ? message.error : 'The other device could not merge the library.')
         }
       } catch {
         status('Received an invalid device transfer message.')
