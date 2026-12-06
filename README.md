@@ -29,13 +29,13 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 
 ### Still to implement before a full release
 
-- Background sync, deletion propagation, QR scanning and TURN relay support for device pairing
+- Background sync, deletion propagation, QR scanning and bundled TURN infrastructure for device pairing
 - A fully native mobile playback engine and background audio integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
 - Successful full desktop packaging and platform QA; Android debug and iOS simulator builds already pass in CI, but store signing and native integrations remain
 
-The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app returns online or becomes visible, while the Device Sync settings panel remains open. It requires a self-hosted WSS signalling relay, may fail on networks that require TURN, does not synchronise deletions, and does not run as a background service.
+The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app returns online or becomes visible, while the Device Sync settings panel remains open. It requires a self-hosted WSS signalling relay, supports user-configured TURN servers for restrictive networks, but requires the user to provide a TURN service, does not synchronise deletions, and does not run as a background service.
 
 ## Development
 
