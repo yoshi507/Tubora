@@ -24,18 +24,18 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 - Electric-blue default accent, with existing colour customisation retained
 - Adjustable glass transparency and blur in Theme Settings
 - Responsive mobile layout and Capacitor Android/iOS build scaffolding
-- Encrypted peer-to-peer device pairing, library merge, foreground auto-sync every five minutes while paired, and sync on app resume, using a self-hosted WebSocket signalling relay
+- Encrypted peer-to-peer device pairing, library merge, deletion tombstones, and automatic sync every five minutes while the app is running, using a self-hosted WebSocket signalling relay
 - Fork-specific desktop build and release workflows
 
 ### Still to implement before a full release
 
-- Background sync, deletion propagation and bundled TURN infrastructure for device pairing
+- OS-level background sync while the app is closed or suspended, and bundled TURN infrastructure for device pairing
 - A fully native mobile playback engine and background audio integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
 - Successful full desktop packaging and platform QA; Android debug and iOS simulator builds already pass in CI, but store signing and native integrations remain
 
-The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app becomes visible or the network returns while the peer connection remains alive, as long as the Device Sync settings panel stays open. It requires a self-hosted WSS signalling relay, supports user-configured TURN servers for restrictive networks, but requires the user to provide a TURN service, does not synchronise deletions, and does not run as a background service.
+The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app becomes visible or the network returns while the app process remains alive; the Settings panel may be closed after pairing. Deletion tombstones cover profiles, subscriptions, playlists, playlist items, watch history and search history. Sync still pauses when the operating system suspends or terminates the app. It requires a self-hosted WSS signalling relay and user-provided TURN service for restrictive networks.
 
 ## Development
 
