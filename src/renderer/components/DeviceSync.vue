@@ -102,6 +102,9 @@
       {{ status }}
     </p>
     <p class="deviceSyncHint">
+      {{ t('Settings.Device Sync Auto Sync Hint') }}
+    </p>
+    <p class="deviceSyncHint">
       {{ t('Settings.Device Sync Transfer Details') }}
     </p>
     <p class="deviceSyncHint">
