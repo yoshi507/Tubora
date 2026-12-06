@@ -492,7 +492,7 @@ export async function startDeviceTransfer(options) {
 
   peer.onconnectionstatechange = () => {
     if (peer.connectionState === 'connected') {
-      status('Direct device connection established securely.')
+      status('Peer network path established. Opening the secure device channel…')
     } else if (peer.connectionState === 'failed') {
       status('A direct connection could not be established. This network may require optional TURN configuration.')
     } else if (peer.connectionState === 'disconnected') {
