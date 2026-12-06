@@ -284,6 +284,10 @@ Settings:
   WebSocket Relay URL: WebSocket relay URL
   Relay URL Placeholder: wss://relay.example.net
   Device Sync Relay Hint: A self-hosted relay is required. See the relay setup guide for instructions.
+  TURN Server URL: Optional TURN server URL
+  TURN Username: TURN username
+  TURN Credential: TURN credential
+  TURN Server Hint: Configure TURN if direct peer connections fail on your network. TURN credentials are kept in memory for this app session and are not sent to the signalling relay.
   Relay Setup Guide: Relay setup guide
   Create Pairing Code: Create pairing code
   Pair with Code: Pair with code
