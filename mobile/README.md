@@ -29,7 +29,10 @@ The Android debug package can be built with:
 ```sh
 cd android
 ./gradlew assembleDebug
+./gradlew assembleRelease
 ```
+
+The release build is currently unsigned (`app-release-unsigned.apk`) and must be signed with your Android release key before public distribution. GitHub Actions publishes both debug and unsigned release APK artifacts for validation.
 
 The iOS simulator app can be built with Xcode or xcodebuild without signing. GitHub Actions also builds an unsigned arm64 iOS device app and packages it as an `.ipa` artifact. The IPA is a build artifact, not a signed install-ready release: it must be signed with an appropriate Apple distribution or development identity before installation on physical devices. No Apple sign-in is part of Tubora.
 
@@ -39,4 +42,4 @@ The mobile target builds Tubora's web renderer into separate Capacitor Android a
 
 Device Sync is available in Settings on mobile and desktop. Pairing uses a one-time code, WebRTC data channels, and AES-GCM encryption. Pairing codes are rendered locally as QR codes and can be handed off with the platform share sheet. In-app camera scanning is enabled on WebViews that expose the BarcodeDetector API; manual code entry remains available as a fallback. After pairing, the peer connection and five-minute sync timer remain active when the Settings panel is closed, provided the app process remains alive. The Sync with other devices button in Settings requests a fresh library snapshot from both peers; automatic sync also runs when the app returns online or becomes visible. The relay only forwards signalling data; it does not receive library snapshots. Deletion tombstones propagate removals of profiles, subscriptions, playlists, playlist items, watch history and search history.
 
-Known release limitations: the current mobile player is still based on the shared web renderer rather than a platform-specific native player; OS-level sync while the app is suspended or terminated, background audio and bundled TURN infrastructure are not implemented. Users can enter their own TURN server credentials in Device Sync settings. Android debug and iOS simulator builds are produced by GitHub Actions, but store signing and real-device QA are still required before release.
+Known release limitations: the current mobile player is still based on the shared web renderer rather than a platform-specific native player; OS-level sync while the app is suspended or terminated, background audio and bundled TURN infrastructure are not implemented. Users can enter their own TURN server credentials in Device Sync settings. Android debug and unsigned release APKs, an iOS simulator app and an unsigned iOS device IPA are produced by GitHub Actions. Android release signing, iOS signing, store preparation and real-device QA are still required before public release.
