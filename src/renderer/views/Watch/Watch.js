@@ -438,6 +438,7 @@ export default defineComponent({
       this.adEndTimeUnixMs = 0
       this.errorMessage = null
       this.customErrorIcon = null
+      this.showProxyHelp = false
       this.videoGenreIsMusic = false
       this.streamingDataExpiryDate = null
       this.updateTitle()
@@ -966,6 +967,7 @@ export default defineComponent({
           if (!this.thumbnail) {
             this.thumbnail = this.getUnavailableVideoThumbnail()
           }
+          this.showProxyHelp = !!process.env.IS_ELECTRON && (err.message === this.t('Video.IP block') || /sign in to confirm.*not a bot|please sign in/i.test(err.message || ''))
           this.errorMessage = err.message || err.toString()
         }
       }
