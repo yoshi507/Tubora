@@ -235,6 +235,7 @@ let localSnapshotVersion = null
 isPaired.value = Boolean(syncRuntime.isPaired)
 isPairing.value = Boolean(syncRuntime.isPairing)
 pairingRole.value = syncRuntime.pairingRole || ''
+pairingCode.value = syncRuntime.pairingCode || ''
 syncRuntime.statusHandler = message => {
   status.value = message
   if (message.includes('Direct device connection established securely.')) {
@@ -243,6 +244,7 @@ syncRuntime.statusHandler = message => {
     isPaired.value = true
     isPairing.value = false
     pairingCode.value = ''
+    syncRuntime.pairingCode = ''
     startAutoSync()
   }
 }
@@ -576,6 +578,7 @@ async function startTransfer(role) {
     isPairing.value = true
     pairingRole.value = role
     pairingCode.value = activeTransfer.pairingCode || ''
+    syncRuntime.pairingCode = pairingCode.value
     pairingCodeInput.value = ''
     status.value = role === 'host'
       ? t('Settings.Share Offer QR')
@@ -587,6 +590,7 @@ async function startTransfer(role) {
     syncRuntime.activeTransfer = null
     syncRuntime.isPairing = false
     syncRuntime.pairingRole = ''
+    syncRuntime.pairingCode = ''
     isPairing.value = false
   } finally {
     isBusy.value = false
@@ -707,6 +711,7 @@ async function acceptPairing() {
     await activeTransfer.acceptPairingCode(pairingCodeInput.value)
     pairingCodeInput.value = ''
     pairingCode.value = ''
+    syncRuntime.pairingCode = ''
     status.value = t('Settings.DirectConnectionStarting')
   } catch (error) {
     status.value = error instanceof Error ? error.message : String(error)
@@ -723,6 +728,7 @@ function disconnect() {
   syncRuntime.isPaired = false
   syncRuntime.isPairing = false
   syncRuntime.pairingRole = ''
+  syncRuntime.pairingCode = ''
   isPaired.value = false
   isPairing.value = false
   pairingRole.value = ''
