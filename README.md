@@ -29,7 +29,7 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 
 ### Still to implement before a full release
 
-- Background sync, deletion propagation, QR scanning and bundled TURN infrastructure for device pairing
+- Background sync, deletion propagation and bundled TURN infrastructure for device pairing
 - A fully native mobile playback engine and background audio integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
