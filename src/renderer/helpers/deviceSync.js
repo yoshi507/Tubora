@@ -231,6 +231,9 @@ function waitForChannelBuffer(channel) {
  *   role: 'host' | 'guest',
  *   relayUrl: string,
  *   pairingCode?: string,
+ *   turnUrl?: string,
+ *   turnUsername?: string,
+ *   turnCredential?: string,
  *   getSnapshot: () => Promise<object>,
  *   applySnapshot: (snapshot: object) => Promise<void>,
  *   onStatus?: (message: string) => void
@@ -254,7 +257,7 @@ export async function startDeviceTransfer(options) {
 
   const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }]
   if (options.turnUrl) {
-    if (!/^turns?:[^\\s]+$/u.test(options.turnUrl) || !options.turnUsername || !options.turnCredential) {
+    if (!/^turns?:[^\s]+$/u.test(options.turnUrl) || !options.turnUsername || !options.turnCredential) {
       throw new Error('Enter a valid TURN URL, username and credential, or leave all TURN fields empty.')
     }
     iceServers.push({
