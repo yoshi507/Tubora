@@ -65,6 +65,45 @@ jobs:
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+  ios-device-unsigned:
+    name: iOS device IPA (unsigned)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install and build web renderer
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run pack:web
+      - name: Generate and sync iOS project
+        working-directory: mobile
+        run: |
+          npm install
+          npx cap add ios
+          npx cap sync ios
+      - name: Build unsigned iOS device app
+        working-directory: mobile/ios/App
+        run: |
+          xcodebuild -workspace App.xcworkspace -scheme App -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - name: Package unsigned IPA
+        working-directory: mobile/ios/App
+        run: |
+          mkdir -p build/ipa/Payload
+          ditto build/Build/Products/Release-iphoneos/App.app build/ipa/Payload/Tubora.app
+          cd build/ipa
+          zip -qry ../Tubora-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubora-ios-unsigned-ipa
+          path: mobile/ios/App/build/Tubora-unsigned.ipa
+          if-no-files-found: error
+
   ios-simulator:
     name: iOS simulator build
     runs-on: macos-latest
