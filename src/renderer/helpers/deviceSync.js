@@ -272,6 +272,7 @@ export async function startDeviceTransfer(options) {
   let relay
   let channel
   let sendingSnapshot = false
+  let sendQueue = Promise.resolve()
   let remoteDescriptionReady = false
   const pendingCandidates = []
   const transfers = new Map()
@@ -400,11 +401,17 @@ export async function startDeviceTransfer(options) {
     status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
+  function queueSnapshot(dataChannel) {
+    const queuedTransfer = sendQueue.then(() => sendSnapshot(dataChannel))
+    sendQueue = queuedTransfer.catch(() => {})
+    return queuedTransfer
+  }
+
   function configureDataChannel(dataChannel) {
     channel = dataChannel
     channel.onopen = () => {
       status('Devices connected securely. Starting encrypted library transfer…')
-      sendSnapshot(channel).catch(error => status(error.message))
+      queueSnapshot(channel).catch(error => status(error.message))
     }
     channel.onmessage = (event) => {
       if (typeof event.data !== 'string' || event.data.length > 48 * 1024) {
@@ -416,6 +423,8 @@ export async function startDeviceTransfer(options) {
         const message = JSON.parse(event.data)
         if (message.type === 'chunk') {
           receiveChunk(message).catch(error => status(error.message))
+        } else if (message.type === 'sync-request') {
+          queueSnapshot(channel).catch(error => status(error.message))
         } else if (message.type === 'complete') {
           status('The other device finished importing its library.')
         }
@@ -494,7 +503,12 @@ export async function startDeviceTransfer(options) {
   return {
     pairingCode: options.role === 'host' ? createPairingCode(roomId, secret) : null,
     syncNow() {
-      return sendSnapshot(channel)
+      if (channel?.readyState !== 'open') {
+        return Promise.reject(new Error('The secure device connection is not ready.'))
+      }
+      channel.send(JSON.stringify({ type: 'sync-request' }))
+      status('Manual sync started. Sending your library and requesting the other device’s latest changes…')
+      return queueSnapshot(channel)
     },
     disconnect() {
       channel?.close()
