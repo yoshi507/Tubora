@@ -35,13 +35,13 @@ test('encodes and parses a direct WebRTC answer code', async () => {
 test('compresses larger ICE descriptions so they fit more easily in QR codes', async () => {
   const longDescription = {
     type: 'offer',
-    sdp: 'v=0\\r\\n' + Array.from({ length: 60 }, (_, index) => {
+    sdp: 'v=0\r\n' + Array.from({ length: 60 }, (_, index) => {
       return 'a=candidate:1 1 UDP 2122260223 192.168.1.' +
         (index % 200 + 1) + ' ' + (5000 + index) + ' typ host'
-    }).join('\\r\\n')
+    }).join('\r\n')
   }
   const code = await createPairingCode('offer', secret, longDescription)
-  assert.match(code, /^tubora2\\.offer\\.[A-Za-z0-9_-]{43}\\.z/u)
+  assert.match(code, /^tubora2\.offer\.[A-Za-z0-9_-]{43}\.z/u)
   const parsed = await parsePairingCode(code, 'offer')
   assert.deepEqual(parsed.description, longDescription)
 })
