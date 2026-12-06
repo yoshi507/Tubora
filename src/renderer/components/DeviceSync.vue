@@ -112,10 +112,29 @@
           @click="sharePairingCode"
         />
       </div>
+      <img
+        class="deviceSyncQr"
+        :src="pairingQrData"
+        :alt="t('Settings.Pairing QR Code Alt')"
+      >
       <p class="deviceSyncHint">
         {{ t('Settings.Pairing Code Privacy Hint') }}
       </p>
     </template>
+    <div v-if="canScanQr" class="deviceSyncActions">
+      <FtButton
+        :label="isScanningQr ? t('Settings.Stop QR Scan') : t('Settings.Scan Pairing QR')"
+        @click="scanPairingQr"
+      />
+    </div>
+    <video
+      v-if="canScanQr"
+      ref="qrVideo"
+      class="deviceSyncScanner"
+      :class="{ deviceSyncScannerActive: isScanningQr }"
+      playsinline
+      muted
+    />
     <label
       class="deviceSyncLabel"
       for="tubora-join-code"
@@ -153,6 +172,8 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import qrcode from '../helpers/qrcode-generator.mjs'
+
 import FtButton from './FtButton/FtButton.vue'
 import FtSettingsSection from './FtSettingsSection/FtSettingsSection.vue'
 
@@ -179,6 +200,11 @@ const turnUrl = ref('')
 const turnUsername = ref('')
 const turnCredential = ref('')
 const pairingCode = ref('')
+const pairingQrData = ref('')
+const qrVideo = ref(null)
+const isScanningQr = ref(false)
+const canScanQr = typeof window !== 'undefined' &&
+  'BarcodeDetector' in window && Boolean(navigator.mediaDevices?.getUserMedia)
 const pairingCodeInput = ref('')
 const status = ref('')
 const isBusy = ref(false)
@@ -187,6 +213,19 @@ const reloadRequired = ref(false)
 
 watch(relayUrl, (value) => {
   localStorage.setItem('tubora-device-sync-relay', value)
+})
+
+watch(pairingCode, (value) => {
+  if (!value) {
+    pairingQrData.value = ''
+    return
+  }
+
+  const qr = qrcode(0, 'M')
+  qr.addData(value)
+  qr.make()
+  pairingQrData.value = 'data:image/svg+xml;charset=utf-8,' +
+    encodeURIComponent(qr.createSvgTag(5, 4, 'Tubora pairing code'))
 })
 
 let activeTransfer = null
@@ -394,6 +433,65 @@ async function startTransfer(role) {
   }
 }
 
+let qrStream = null
+let qrFrame = null
+
+function stopQrScan() {
+  isScanningQr.value = false
+  qrStream?.getTracks().forEach(track => track.stop())
+  qrStream = null
+  if (qrFrame !== null) {
+    cancelAnimationFrame(qrFrame)
+    qrFrame = null
+  }
+  if (qrVideo.value) qrVideo.value.srcObject = null
+}
+
+async function scanPairingQr() {
+  if (isScanningQr.value) {
+    stopQrScan()
+    return
+  }
+
+  try {
+    qrStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false
+    })
+    qrVideo.value.srcObject = qrStream
+    await qrVideo.value.play()
+    const detector = new BarcodeDetector({ formats: ['qr_code'] })
+    isScanningQr.value = true
+    status.value = t('Settings.Scanning Pairing QR')
+
+    const scanFrame = async () => {
+      if (!isScanningQr.value) return
+      try {
+        const codes = await detector.detect(qrVideo.value)
+        const pairing = codes.find(code => {
+          return typeof code.rawValue === 'string' && code.rawValue.startsWith('tubora1.')
+        })
+        if (pairing) {
+          pairingCodeInput.value = pairing.rawValue
+          status.value = t('Settings.Pairing QR Scanned')
+          stopQrScan()
+          return
+        }
+      } catch (error) {
+        status.value = error instanceof Error ? error.message : String(error)
+        stopQrScan()
+        return
+      }
+      qrFrame = requestAnimationFrame(scanFrame)
+    }
+
+    scanFrame()
+  } catch (error) {
+    status.value = error instanceof Error ? error.message : String(error)
+    stopQrScan()
+  }
+}
+
 async function sharePairingCode() {
   if (!pairingCode.value) return
 
@@ -450,6 +548,7 @@ function reloadTubora() {
 }
 
 onBeforeUnmount(() => {
+  stopQrScan()
   stopAutoSync()
   activeTransfer?.disconnect()
 })
