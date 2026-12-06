@@ -35,4 +35,8 @@ The iOS simulator app can be built with Xcode or xcodebuild without signing.
 
 ## Current scope
 
-The mobile target reuses Tubora's web renderer and responsive layouts inside native application containers. The viewport is configured for edge-to-edge rendering, with iOS safe-area insets applied to the top navigation, bottom navigation and content margins so controls remain clear of notches, home indicators and rounded screen edges. It is a separate mobile package target, not a claim that all native integrations or the planned device-linking service are complete. Platform-specific playback, background audio, share-sheet integration, QR pairing and encrypted cross-device sync require their own implementation and validation before a public mobile release.
+The mobile target builds Tubora's web renderer into separate Capacitor Android and iOS application packages. It uses the existing mobile navigation, safe-area-aware top and bottom bars, responsive settings screens, and the native splash/status-bar configuration.
+
+Device Sync is available in Settings on mobile and desktop. Pairing uses a one-time code, WebRTC data channels, and AES-GCM encryption. The pairing code can be handed off with the platform share sheet. While the pairing screen remains mounted and the connection is alive, Tubora syncs in the foreground every five minutes and when the app returns online or becomes visible. The relay only forwards signalling data; it does not receive library snapshots.
+
+Known release limitations: the current mobile player is still based on the shared web renderer rather than a platform-specific native player; background sync/audio, QR-code scanning, TURN fallback, and deletion tombstones are not implemented. Android debug and iOS simulator builds are produced by GitHub Actions, but store signing and real-device QA are still required before release.
