@@ -24,18 +24,18 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 - Electric-blue default accent, with existing colour customisation retained
 - Adjustable glass transparency and blur in Theme Settings
 - Responsive mobile layout and Capacitor Android/iOS build scaffolding
-- Encrypted peer-to-peer device pairing, library merge, deletion tombstones, and automatic sync every five minutes while the app is running, using a self-hosted WebSocket signalling relay
+- Encrypted peer-to-peer device pairing through an offline offer/answer QR exchange, library merge, deletion tombstones, and automatic sync every five minutes while the app is running
 - Fork-specific desktop build and release workflows
 
 ### Still to implement before a full release
 
-- OS-level background sync while the app is closed or suspended, and bundled TURN infrastructure for device pairing
+- OS-level background sync while the app is closed or suspended, and optional TURN fallback for restrictive networks
 - A fully native mobile playback engine and background audio integrations
 - More resilient proxy and YouTube IP-block recovery, with clear failure reporting
 - Replacement Windows and macOS binary application icons
 - Successful full desktop packaging and platform QA; Android debug and iOS simulator builds already pass in CI, but store signing and native integrations remain
 
-The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers, supports a manual two-way sync action in Settings, and syncs automatically every five minutes or when the app becomes visible or the network returns while the app process remains alive; the Settings panel may be closed after pairing. Deletion tombstones cover profiles, subscriptions, playlists, playlist items, watch history and search history. Sync still pauses when the operating system suspends or terminates the app. It requires a self-hosted WSS signalling relay and user-provided TURN service for restrictive networks.
+The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing uses an offline two-step WebRTC offer/answer exchange: scan the first device's QR code on the second, then scan the response QR on the first. No Tubora account, signalling relay, cloud database or library storage is involved. Once paired, encrypted library snapshots travel over the direct WebRTC data channel; Settings offers manual two-way sync and automatic sync every five minutes or when the app becomes visible or the network returns while the app process remains alive. The Settings panel may be closed after pairing. Deletion tombstones cover profiles, subscriptions, playlists, playlist items, watch history and search history. Google's public STUN service is used only for network discovery; users may optionally configure a TURN provider for networks that block direct connections. Sync pauses when the operating system suspends or terminates the app.
 
 ## Development
 
