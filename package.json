@@ -44,7 +44,8 @@
     "pack:preload": "webpack --mode=production --config-node-env=production --config _scripts/webpack.preload.config.js",
     "pack:web": "webpack --mode=production --config-node-env=production --config _scripts/webpack.web.config.js",
     "pack:botGuardScript": "webpack --config _scripts/webpack.botGuardScript.config.js",
-    "checkforbadtemplates": "node _scripts/findMissingTemplates.mjs"
+    "checkforbadtemplates": "node _scripts/findMissingTemplates.mjs",
+    "test:device-sync": "node --test tests/deviceSync.test.js"
   },
   "dependencies": {
     "@fortawesome/fontawesome-svg-core": "^7.3.1",
