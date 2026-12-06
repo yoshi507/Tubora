@@ -59,10 +59,18 @@ jobs:
       - name: Build Android debug APK
         working-directory: mobile/android
         run: ./gradlew assembleDebug
+      - name: Build Android release APK (unsigned)
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: tubora-android-debug
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubora-android-release-unsigned
+          path: mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error
 
   ios-device-unsigned:
