@@ -213,8 +213,6 @@ const status = ref('')
 const isBusy = ref(false)
 const isPaired = ref(false)
 const reloadRequired = ref(false)
-isPaired.value = Boolean(activeTransfer)
-syncRuntime.statusHandler = message => { status.value = message }
 
 watch(relayUrl, (value) => {
   localStorage.setItem('tubora-device-sync-relay', value)
@@ -241,6 +239,8 @@ const syncRuntime = window.__tuboraDeviceSync || (window.__tuboraDeviceSync = {
 })
 let activeTransfer = syncRuntime.activeTransfer
 let localSnapshotVersion = null
+isPaired.value = Boolean(activeTransfer)
+syncRuntime.statusHandler = message => { status.value = message }
 
 function stopAutoSync() {
   if (syncRuntime.interval !== null) {
