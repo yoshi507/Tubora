@@ -82,27 +82,6 @@ function decodeBase64Url(value) {
   return Uint8Array.from(binary, character => character.charCodeAt(0))
 }
 
-function randomBytes(length) {
-  return crypto.getRandomValues(new Uint8Array(length))
-}
-
-function encodeBase64Url(bytes) {
-  let binary = ''
-  for (const byte of bytes) binary += String.fromCharCode(byte)
-
-  return btoa(binary)
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replace(/=+$/u, '')
-}
-
-function decodeBase64Url(value) {
-  const base64 = value.replaceAll('-', '+').replaceAll('_', '/')
-  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
-  const binary = atob(padded)
-  return Uint8Array.from(binary, character => character.charCodeAt(0))
-}
-
 async function transformBytes(bytes, Transform, maxOutput = Number.POSITIVE_INFINITY) {
   const stream = new Transform('deflate')
   const writer = stream.writable.getWriter()
@@ -156,7 +135,7 @@ export async function createPairingCode(kind, secret, description) {
   return 'tubora2.' + kind + '.' + secret + '.' + prefix + encodeBase64Url(payload)
 }
 
-export export async function parsePairingCode(code, expectedKind) {
+export async function parsePairingCode(code, expectedKind) {
   const parts = code.trim().split('.')
   if (parts.length !== 4 || parts[0] !== 'tubora2' ||
       !['offer', 'answer'].includes(parts[1]) ||
