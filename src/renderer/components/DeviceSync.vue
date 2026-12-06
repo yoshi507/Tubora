@@ -45,7 +45,7 @@
     <div class="deviceSyncActions">
       <FtButton
         :label="t('Settings.Create Pairing Offer')"
-        :disabled="isBusy || isPairing || isPaired"
+         :disabled="isBusy || hasPairing"
         @click="createPairing"
       />
       <FtButton
@@ -67,7 +67,7 @@
         @click="syncNow"
       />
       <FtButton
-        v-if="isPaired"
+        v-if="hasPairing"
         :label="t('Settings.Disconnect Pairing')"
         @click="disconnect"
       />
@@ -110,7 +110,7 @@
       </p>
     </template>
     <div
-      v-if="canScanQr"
+      v-if="canScanQr && !isPaired"
       class="deviceSyncActions"
     >
       <FtButton
@@ -119,7 +119,7 @@
       />
     </div>
     <video
-      v-if="canScanQr"
+      v-if="canScanQr && !isPaired"
       ref="qrVideo"
       class="deviceSyncScanner"
       :class="{ deviceSyncScannerActive: isScanningQr }"
@@ -201,6 +201,7 @@ const status = ref('')
 const isBusy = ref(false)
 const isPaired = ref(false)
 const isPairing = ref(false)
+const hasPairing = ref(false)
 const reloadRequired = ref(false)
 
 watch(pairingCode, (value) => {
@@ -235,6 +236,7 @@ let activeTransfer = syncRuntime.activeTransfer
 let localSnapshotVersion = null
 isPaired.value = Boolean(syncRuntime.isPaired)
 isPairing.value = Boolean(syncRuntime.isPairing)
+hasPairing.value = Boolean(activeTransfer)
 pairingRole.value = syncRuntime.pairingRole || ''
 pairingCode.value = syncRuntime.pairingCode || ''
 syncRuntime.statusHandler = message => {
@@ -578,6 +580,7 @@ async function startTransfer(role) {
     })
 
     syncRuntime.activeTransfer = activeTransfer
+    hasPairing.value = true
     syncRuntime.isPairing = true
     syncRuntime.isPaired = false
     syncRuntime.pairingRole = role
@@ -593,6 +596,7 @@ async function startTransfer(role) {
     status.value = error instanceof Error ? error.message : String(error)
     activeTransfer?.disconnect()
     activeTransfer = null
+    hasPairing.value = false
     syncRuntime.activeTransfer = null
     syncRuntime.isPairing = false
     syncRuntime.pairingRole = ''
@@ -731,6 +735,7 @@ function disconnect() {
   activeTransfer?.disconnect()
   activeTransfer = null
   syncRuntime.activeTransfer = null
+  hasPairing.value = false
   syncRuntime.isPaired = false
   syncRuntime.isPairing = false
   syncRuntime.pairingRole = ''
