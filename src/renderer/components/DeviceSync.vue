@@ -26,6 +26,42 @@
         rel="noreferrer"
       >{{ t('Settings.Relay Setup Guide') }}</a>
     </p>
+    <label class="deviceSyncLabel" for="tubora-turn-url">
+      {{ t('Settings.TURN Server URL') }}
+    </label>
+    <input
+      id="tubora-turn-url"
+      v-model="turnUrl"
+      class="deviceSyncInput"
+      type="text"
+      placeholder="turns:turn.example.net:5349"
+      autocomplete="off"
+      spellcheck="false"
+    >
+    <label class="deviceSyncLabel" for="tubora-turn-username">
+      {{ t('Settings.TURN Username') }}
+    </label>
+    <input
+      id="tubora-turn-username"
+      v-model="turnUsername"
+      class="deviceSyncInput"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+    >
+    <label class="deviceSyncLabel" for="tubora-turn-credential">
+      {{ t('Settings.TURN Credential') }}
+    </label>
+    <input
+      id="tubora-turn-credential"
+      v-model="turnCredential"
+      class="deviceSyncInput"
+      type="password"
+      autocomplete="new-password"
+    >
+    <p class="deviceSyncHint">
+      {{ t('Settings.TURN Server Hint') }}
+    </p>
     <div class="deviceSyncActions">
       <FtButton
         :label="t('Settings.Create Pairing Code')"
@@ -139,6 +175,9 @@ import './DeviceSync.css'
 const { t } = useI18n()
 
 const relayUrl = ref(localStorage.getItem('tubora-device-sync-relay') || '')
+const turnUrl = ref('')
+const turnUsername = ref('')
+const turnCredential = ref('')
 const pairingCode = ref('')
 const pairingCodeInput = ref('')
 const status = ref('')
@@ -332,6 +371,9 @@ async function startTransfer(role) {
     activeTransfer = await startDeviceTransfer({
       role,
       relayUrl: relayUrl.value.trim(),
+      turnUrl: turnUrl.value.trim(),
+      turnUsername: turnUsername.value.trim(),
+      turnCredential: turnCredential.value,
       pairingCode: role === 'guest' ? pairingCodeInput.value : undefined,
       getSnapshot,
       applySnapshot,
