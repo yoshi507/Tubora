@@ -81,7 +81,6 @@
       <FtFlexBox>
         <FtButton
           :label="$t('Settings.Proxy Settings.Test Proxy')"
-          :disabled="isLoading || !proxyConfigurationValid"
           @click="testProxy"
         />
       </FtFlexBox>
