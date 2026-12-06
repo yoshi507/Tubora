@@ -292,6 +292,11 @@ Settings:
   Create Pairing Code: Create pairing code
   Pair with Code: Pair with code
   Share Pairing Code: Share pairing code
+  Pairing QR Code Alt: Tubora device pairing QR code
+  Scan Pairing QR: Scan pairing QR code
+  Stop QR Scan: Stop QR scanner
+  Scanning Pairing QR: Point your camera at the other device's Tubora QR code…
+  Pairing QR Scanned: Pairing code scanned. Tap Pair with Code to connect.
   Pairing Code Copied: Pairing code copied to clipboard.
   Pairing Code Share Unavailable: Sharing is unavailable on this device.
   Sync Now: Sync library now
