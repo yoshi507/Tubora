@@ -1,12 +1,23 @@
+import { createServer } from 'node:http'
 import { WebSocketServer, WebSocket } from 'ws'
 
 const port = Number(process.env.PORT || 8787)
 const maxPayload = 16 * 1024
 const rooms = new Map()
 
+const httpServer = createServer((request, response) => {
+  if (request.method === 'GET' && request.url === '/healthz') {
+    response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+    response.end(JSON.stringify({ status: 'ok', service: 'tubora-sync-relay' }))
+    return
+  }
+
+  response.writeHead(404, { 'content-type': 'application/json' })
+  response.end(JSON.stringify({ error: 'Not found' }))
+})
+
 const server = new WebSocketServer({
-  host: '0.0.0.0',
-  port,
+  server: httpServer,
   maxPayload,
   perMessageDeflate: false,
 })
@@ -129,6 +140,6 @@ const heartbeat = setInterval(() => {
 
 server.on('close', () => clearInterval(heartbeat))
 
-server.on('listening', () => {
-  process.stdout.write('Tubora sync relay listening on port ' + port + '\n')
+httpServer.listen(port, '0.0.0.0', () => {
+  process.stdout.write('Tubora sync relay listening on port ' + port + '\\n')
 })
