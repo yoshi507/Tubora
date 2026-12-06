@@ -1,8 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" role="img" aria-labelledby="title">
-<title id="title">Tubora</title>
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#77B7FF"/><stop offset="1" stop-color="#3975F6"/></linearGradient></defs>
-<rect x="8" y="8" width="184" height="184" rx="54" fill="url(#g)"/>
-<path d="M77 49h37v24h29c9 0 16 7 16 16s-7 16-16 16h-29v28c0 8 4 12 12 12h20v27h-27c-29 0-43-15-43-43v-24H56V73h21z" fill="#fff" opacity=".96"/>
-<path d="m111 85 49 29-49 29z" fill="#DCEBFF"/>
-<text x="222" y="137" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="91" font-weight="750" letter-spacing="-5" fill="#3975F6">Tubora</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" aria-labelledby="title" viewBox="0 0 640 200"><title>Tubora</title><defs><linearGradient id="a" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="#77b7ff"/><stop offset="1" stop-color="#3975f6"/></linearGradient></defs><rect width="184" height="184" x="8" y="8" fill="url(#a)" rx="54"/><path fill="#fff" d="M77 49h37v24h29c9 0 16 7 16 16s-7 16-16 16h-29v28q0 12 12 12h20v27h-27c-29 0-43-15-43-43v-24H56V73h21z" opacity=".96"/><path fill="#dcebff" d="m111 85 49 29-49 29z"/><text x="222" y="137" fill="#3975f6" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="91" font-weight="750" letter-spacing="-5">Tubora</text></svg>
