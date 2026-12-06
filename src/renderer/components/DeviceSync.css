@@ -47,3 +47,25 @@
   padding-block: 10px;
   padding-inline: 12px;
 }
+
+.deviceSyncQr {
+  background: #fff;
+  border-radius: 12px;
+  display: block;
+  inline-size: min(240px, 100%);
+  margin-block: 12px;
+  margin-inline: auto;
+  padding: 12px;
+}
+
+.deviceSyncScanner {
+  border-radius: 12px;
+  display: none;
+  inline-size: 100%;
+  max-block-size: 260px;
+  object-fit: cover;
+}
+
+.deviceSyncScannerActive {
+  display: block;
+}
