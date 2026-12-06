@@ -141,5 +141,5 @@ const heartbeat = setInterval(() => {
 server.on('close', () => clearInterval(heartbeat))
 
 httpServer.listen(port, '0.0.0.0', () => {
-  process.stdout.write('Tubora sync relay listening on port ' + port + '\\n')
+  process.stdout.write('Tubora sync relay listening on port ' + port + '\n')
 })
