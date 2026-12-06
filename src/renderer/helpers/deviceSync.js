@@ -330,11 +330,11 @@ export async function startDeviceTransfer(options) {
 
       try {
         for (let index = 0; index < count; index += 1) {
-        if (dataChannel.readyState !== 'open') throw new Error('The device connection closed during transfer.')
-        const part = bytes.slice(index * CHUNK_SIZE, Math.min((index + 1) * CHUNK_SIZE, bytes.byteLength))
-        const iv = randomBytes(12)
-        const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
-        await waitForChannelBuffer(dataChannel)
+          if (dataChannel.readyState !== 'open') throw new Error('The device connection closed during transfer.')
+          const part = bytes.slice(index * CHUNK_SIZE, Math.min((index + 1) * CHUNK_SIZE, bytes.byteLength))
+          const iv = randomBytes(12)
+          const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, part)
+          await waitForChannelBuffer(dataChannel)
           dataChannel.send(JSON.stringify({
             type: 'chunk',
             transferId,
@@ -413,7 +413,7 @@ export async function startDeviceTransfer(options) {
     const snapshot = JSON.parse(decoder.decode(combined))
     await options.applySnapshot(snapshot)
     transfers.delete(message.transferId)
-    if (channel?.readyState === 'open') channel.send(JSON.stringify({ type: 'complete' }))
+    if (channel?.readyState === 'open') channel.send(JSON.stringify({ type: 'complete', transferId: message.transferId }))
     status('Library merged successfully. Reload Tubora to see all imported changes.')
   }
 
