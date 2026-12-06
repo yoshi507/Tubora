@@ -459,6 +459,7 @@ export async function startDeviceTransfer(options) {
         const message = JSON.parse(event.data)
         if (message.type === 'chunk') {
           receiveChunk(message).catch(error => {
+            if (typeof message.transferId === 'string') transfers.delete(message.transferId)
             if (typeof message.transferId === 'string' && channel?.readyState === 'open') {
               channel.send(JSON.stringify({
                 type: 'transfer-error',
