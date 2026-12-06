@@ -32,6 +32,20 @@ test('encodes and parses a direct WebRTC answer code', async () => {
   assert.deepEqual(parsed.description, answer)
 })
 
+test('compresses larger ICE descriptions so they fit more easily in QR codes', async () => {
+  const longDescription = {
+    type: 'offer',
+    sdp: 'v=0\\r\\n' + Array.from({ length: 60 }, (_, index) => {
+      return 'a=candidate:1 1 UDP 2122260223 192.168.1.' +
+        (index % 200 + 1) + ' ' + (5000 + index) + ' typ host'
+    }).join('\\r\\n')
+  }
+  const code = await createPairingCode('offer', secret, longDescription)
+  assert.match(code, /^tubora2\\.offer\\.[A-Za-z0-9_-]{43}\\.z/u)
+  const parsed = await parsePairingCode(code, 'offer')
+  assert.deepEqual(parsed.description, longDescription)
+})
+
 test('rejects malformed, wrong-role and legacy relay pairing codes', async () => {
   await assert.rejects(parsePairingCode('not-a-pairing-code'), /valid Tubora device pairing/)
   await assert.rejects(parsePairingCode('tubora1.12345678901234567890.A'), /valid Tubora device pairing/)
