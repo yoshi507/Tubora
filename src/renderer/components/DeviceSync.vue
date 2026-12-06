@@ -143,6 +143,33 @@ watch(relayUrl, (value) => {
 
 let activeTransfer = null
 let localSnapshotVersion = null
+let autoSyncInterval = null
+
+function stopAutoSync() {
+  if (autoSyncInterval !== null) {
+    clearInterval(autoSyncInterval)
+    autoSyncInterval = null
+  }
+  document.removeEventListener('visibilitychange', syncWhenVisible)
+  window.removeEventListener('online', syncWhenOnline)
+}
+
+function syncWhenVisible() {
+  if (!document.hidden) syncNow()
+}
+
+function syncWhenOnline() {
+  syncNow()
+}
+
+function startAutoSync() {
+  stopAutoSync()
+  autoSyncInterval = setInterval(() => {
+    if (!document.hidden) syncNow()
+  }, 5 * 60 * 1000)
+  document.addEventListener('visibilitychange', syncWhenVisible)
+  window.addEventListener('online', syncWhenOnline)
+}
 
 function getDeviceId() {
   const existingId = localStorage.getItem('tubora-device-id')
@@ -306,6 +333,7 @@ async function startTransfer(role) {
 
     pairingCode.value = activeTransfer.pairingCode || ''
     isPaired.value = true
+    startAutoSync()
   } catch (error) {
     status.value = error instanceof Error ? error.message : String(error)
     activeTransfer?.disconnect()
@@ -324,7 +352,7 @@ function joinPairing() {
 }
 
 async function syncNow() {
-  if (!activeTransfer) return
+  if (!activeTransfer || isBusy.value) return
 
   isBusy.value = true
   try {
@@ -337,6 +365,7 @@ async function syncNow() {
 }
 
 function disconnect() {
+  stopAutoSync()
   activeTransfer?.disconnect()
   activeTransfer = null
   isPaired.value = false
@@ -348,6 +377,7 @@ function reloadTubora() {
 }
 
 onBeforeUnmount(() => {
+  stopAutoSync()
   activeTransfer?.disconnect()
 })
 </script>
