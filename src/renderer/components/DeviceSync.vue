@@ -239,7 +239,9 @@ isPairing.value = Boolean(syncRuntime.isPairing)
 hasPairing.value = Boolean(activeTransfer)
 pairingRole.value = syncRuntime.pairingRole || ''
 pairingCode.value = syncRuntime.pairingCode || ''
-syncRuntime.statusHandler = message => {
+syncRuntime.statusHandler = handleSyncStatus
+
+function handleSyncStatus(message) {
   status.value = message
   if (message.includes('Direct device connection established securely.')) {
     syncRuntime.isPaired = true
@@ -557,17 +559,7 @@ async function startTransfer(role) {
     : t('Settings.Creating Direct Answer')
 
   try {
-    syncRuntime.statusHandler = message => {
-      status.value = message
-      if (message.includes('Direct device connection established securely.')) {
-        syncRuntime.isPaired = true
-        syncRuntime.isPairing = false
-        isPaired.value = true
-        isPairing.value = false
-        pairingCode.value = ''
-        startAutoSync()
-      }
-    }
+    syncRuntime.statusHandler = handleSyncStatus
     activeTransfer = await startDeviceTransfer({
       role,
       turnUrl: turnUrl.value.trim(),
