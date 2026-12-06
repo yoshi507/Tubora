@@ -81,6 +81,7 @@
       <FtFlexBox>
         <FtButton
           :label="$t('Settings.Proxy Settings.Test Proxy')"
+          :disabled="isLoading || !proxyConfigurationValid"
           @click="testProxy"
         />
       </FtFlexBox>
@@ -181,8 +182,25 @@ const proxyPassword = computed(() => {
   return store.getters.getProxyPassword
 })
 
+const proxyConfigurationValid = computed(() => {
+  const hostname = proxyHostname.value.trim()
+  const port = Number(proxyPort.value)
+
+  return hostname.length > 0 &&
+    !/\s/.test(hostname) &&
+    /^\d{1,5}$/.test(proxyPort.value) &&
+    Number.isInteger(port) &&
+    port >= 1 &&
+    port <= 65535
+})
+
 const proxyUrl = computed(() => {
-  return `${proxyProtocol.value}://${proxyHostname.value}:${proxyPort.value}`
+  const hostname = proxyHostname.value.trim()
+  const formattedHostname = hostname.includes(':') && !hostname.startsWith('[')
+    ? `[${hostname}]`
+    : hostname
+
+  return `${proxyProtocol.value}://${formattedHostname}:${proxyPort.value}`
 })
 
 // locales found here: https://ipwhois.io/documentation
@@ -308,26 +326,47 @@ function disableProxy() {
 }
 
 async function testProxy() {
+  if (!proxyConfigurationValid.value || isLoading.value) {
+    showToast(t('Settings.Proxy Settings["Error getting network information. Is your proxy configured properly?"]'))
+    return
+  }
+
   isLoading.value = true
+  dataAvailable.value = false
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), 12000)
 
   if (!useProxy.value) {
     enableProxy()
   }
 
   try {
-    const response = await fetch(proxyTestUrl.value)
+    const response = await fetch(proxyTestUrl.value, {
+      signal: controller.signal
+    })
+
+    if (!response.ok) {
+      throw new Error(`Proxy test returned HTTP ${response.status}`)
+    }
+
     const json = await response.json()
 
+    if (json.success === false || typeof json.ip !== 'string' || json.ip.length === 0) {
+      throw new Error('Proxy test response did not contain a valid public IP')
+    }
+
     proxyIp.value = json.ip
-    proxyCountry.value = json.country
-    proxyRegion.value = json.region
-    proxyCity.value = json.city
+    proxyCountry.value = json.country || ''
+    proxyRegion.value = json.region || ''
+    proxyCity.value = json.city || ''
     dataAvailable.value = true
   } catch (error) {
     console.error('errored while testing proxy:', error)
     showToast(t('Settings.Proxy Settings["Error getting network information. Is your proxy configured properly?"]'))
     dataAvailable.value = false
   } finally {
+    clearTimeout(timeoutId)
+
     if (!useProxy.value) {
       disableProxy()
     }
