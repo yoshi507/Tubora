@@ -103,15 +103,37 @@ function decodeBase64Url(value) {
   return Uint8Array.from(binary, character => character.charCodeAt(0))
 }
 
-async function transformBytes(bytes, Transform) {
+async function transformBytes(bytes, Transform, maxOutput = Number.POSITIVE_INFINITY) {
   const stream = new Transform('deflate')
   const writer = stream.writable.getWriter()
-  await writer.write(bytes)
-  await writer.close()
-  return new Uint8Array(await new Response(stream.readable).arrayBuffer())
+  const writePromise = (async () => {
+    await writer.write(bytes)
+    await writer.close()
+  })()
+  const reader = stream.readable.getReader()
+  const chunks = []
+  let total = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > maxOutput) {
+      await reader.cancel()
+      throw new Error('The pairing description expands beyond the allowed size.')
+    }
+    chunks.push(value)
+  }
+  await writePromise
+  const output = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    output.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return output
 }
 
-async function createPairingCode(kind, secret, description) {
+export async function createPairingCode(kind, secret, description) {
   const raw = encoder.encode(JSON.stringify({
     type: kind,
     sdp: description.sdp
@@ -134,7 +156,7 @@ async function createPairingCode(kind, secret, description) {
   return 'tubora2.' + kind + '.' + secret + '.' + prefix + encodeBase64Url(payload)
 }
 
-async function parsePairingCode(code, expectedKind) {
+export async function parsePairingCode(code, expectedKind) {
   const parts = code.trim().split('.')
   if (parts.length !== 4 || parts[0] !== 'tubora2' ||
       !['offer', 'answer'].includes(parts[1]) ||
@@ -143,7 +165,7 @@ async function parsePairingCode(code, expectedKind) {
   }
 
   const [, kind, secret, encoded] = parts
-  if (!/^[A-Za-z0-9_-]{43}$/u.test(secret) ||
+  if (encoded.length > 100_000 || !/^[A-Za-z0-9_-]{43}$/u.test(secret) ||
       decodeBase64Url(secret).length !== 32 ||
       !/^[jz][A-Za-z0-9_-]+$/u.test(encoded)) {
     throw new Error('The pairing code is incomplete or invalid.')
@@ -154,7 +176,7 @@ async function parsePairingCode(code, expectedKind) {
     if (typeof DecompressionStream !== 'function') {
       throw new Error('This Tubora version cannot read compressed pairing codes. Update Tubora on both devices.')
     }
-    bytes = await transformBytes(bytes, DecompressionStream)
+    bytes = await transformBytes(bytes, DecompressionStream, 64 * 1024)
   }
 
   if (bytes.length > 64 * 1024) {
