@@ -214,23 +214,25 @@ Settings:
   # On Settings Page
   Settings: 'Settings'
   Device Sync: Device Sync
-  Device Sync Description: Pair devices without an account. Your library is encrypted before it leaves this device.
-  WebSocket Relay URL: WebSocket relay URL
-  Relay URL Placeholder: wss://relay.example.net
-  Device Sync Relay Hint: A self-hosted relay is required. See the relay setup guide for instructions.
-  Relay Setup Guide: Relay setup guide
-  Create Pairing Code: Create pairing code
-  Pair with Code: Pair with code
+  Device Sync Description: Pair your own devices directly without an account or a Tubora server. Library data is encrypted before transfer.
+  Device Sync Direct Hint: Pairing is offline: scan the offer QR on the second device, then scan its response QR on the first. No Tubora relay or account is used.
+  Create Pairing Offer: Create pairing offer
+  Pair with Code: Pair with offer code
+  Accept Pairing Response: Accept response code
+  Pairing QR Too Large: This connection code is too large for a QR image on this device. Copy and paste the full code instead.
+  Creating Direct Offer: Preparing a direct device offer…
+  Creating Direct Answer: Preparing the direct connection response…
+  Share Offer QR: Show this offer QR to the device you want to pair.
+  Share Answer QR: Show this response QR to the device that created the offer.
+  DirectConnectionStarting: Response accepted. Connecting the devices directly…
   Sync Now: Sync library now
   Disconnect Pairing: Disconnect
   Reload Tubora: Reload Tubora to apply imported data
   Your Pairing Code: Your pairing code
-  Pairing Code Privacy Hint: Copy this code to the other device. It contains the encryption key. Keep it private.
-  Peer Pairing Code: Pairing code from the other device
-  Device Sync Transfer Details: Pairing transfers subscriptions, profiles, playlists, watch history, search history and transferable settings. Conflicts prefer the newer pairing snapshot; deletions are not synchronised.
-  Device Sync Network Privacy: The relay can see device IP addresses, and Google's public STUN service can see your public IP. Neither receives your encrypted library contents.
-  Enter Relay URL First: Enter your WebSocket relay URL first.
-  Connecting to Pairing Relay: Connecting to the pairing relay…
+  Pairing Code Privacy Hint: This QR/code contains private connection details and the encryption key. Share it only with the device you are pairing.
+  Peer Pairing Code: Paste the offer or response code from the other device
+  Device Sync Transfer Details: Pairing transfers subscriptions, profiles, playlists, watch history, search history and transferable settings. Conflicts prefer the newer snapshot, and deletion records are shared between devices.
+  Device Sync Network Privacy: No Tubora server is involved. Google's public STUN service may see your public IP; an optional TURN provider can relay encrypted WebRTC traffic if your network blocks direct connections.
   General Settings:
     General Settings: 'General'
     Check for Updates: 'Check for updates'
