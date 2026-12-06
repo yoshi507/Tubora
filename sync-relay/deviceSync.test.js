@@ -7,6 +7,7 @@ import {
   parsePairingCode,
   validateRelayUrl
 } from '../src/renderer/helpers/deviceSync.js'
+import qrcode from '../src/renderer/helpers/qrcode-generator.mjs'
 
 test('parses a complete Tubora pairing code', () => {
   const roomId = '123456789012345678901234'
@@ -18,6 +19,7 @@ test('parses a complete Tubora pairing code', () => {
 test('rejects malformed and incomplete pairing codes', () => {
   assert.throws(() => parsePairingCode('not-a-pairing-code'), /valid Tubora pairing code/)
   assert.throws(() => parsePairingCode('tubora1.short.A'), /incomplete or invalid/)
+  assert.throws(() => parsePairingCode('tubora1.12345678901234567890.!!!'), /incomplete or invalid/)
 })
 
 test('requires secure WebSocket for remote pairing relays', () => {
@@ -76,4 +78,13 @@ test('merges playlist additions without duplicating videos', () => {
     { videoId: 'video-b' },
     { videoId: 'video-a' }
   ])
+})
+
+test('renders a local QR image for a Tubora pairing code', () => {
+  const qr = qrcode(0, 'M')
+  qr.addData('tubora1.123456789012345678901234.A'.padEnd(50, 'A'))
+  qr.make()
+
+  assert.ok(qr.getModuleCount() >= 21)
+  assert.match(qr.createSvgTag(5, 4, 'Tubora pairing code'), /<svg/u)
 })
