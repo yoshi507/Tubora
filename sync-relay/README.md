@@ -39,7 +39,9 @@ Place a TLS reverse proxy in front of the container. Do not expose an unencrypte
 - Pairing room identifiers are random and short-lived.
 - The secret portion of the pairing code is never sent to this server.
 - Messages are limited to 16 KiB and connections are rate-limited.
-- The client uses WebRTC with a public STUN server. Networks that block direct peer-to-peer traffic may require a TURN service; TURN configuration is not bundled yet.
+- The client uses WebRTC with a public STUN server by default. If direct peer-to-peer traffic is blocked, configure a TURN URI, username and credential in Tubora's Device Sync settings. TURN infrastructure and credentials are supplied by the user; they are not operated by the signalling relay.
 - Pairing performs an encrypted library merge when connected. Conflicting records use the newer pairing snapshot timestamp, so keep device clocks accurate. Run it again to transfer later changes. Deletions are not propagated as tombstones yet.
+
+TURN is a separate media relay, not this signalling service. The relay never receives TURN credentials. Use credentials from a trusted TURN provider or your own coturn deployment, and keep the credential private.
 
 This relay is intentionally simple. Keep it updated and terminate TLS at a trusted reverse proxy.
