@@ -35,7 +35,7 @@ Tubora is an active fork and rebrand. It retains the upstream FreeTube playback 
 - Replacement Windows and macOS binary application icons
 - Successful full desktop packaging and platform QA; Android debug and iOS simulator builds already pass in CI, but store signing and native integrations remain
 
-The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app returns online or becomes visible, while the Device Sync settings panel remains open. It requires a self-hosted WSS signalling relay, supports user-configured TURN servers for restrictive networks, but requires the user to provide a TURN service, does not synchronise deletions, and does not run as a background service.
+The mobile target currently packages the responsive web renderer in native application shells. It is not yet a feature-complete native mobile client. Device pairing transfers encrypted library snapshots directly between peers and syncs automatically every five minutes, or when the app becomes visible or the network returns while the peer connection remains alive, as long as the Device Sync settings panel stays open. It requires a self-hosted WSS signalling relay, supports user-configured TURN servers for restrictive networks, but requires the user to provide a TURN service, does not synchronise deletions, and does not run as a background service.
 
 ## Development
 
