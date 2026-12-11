@@ -67,6 +67,10 @@ public class TuboraNativePlayerPlugin extends Plugin {
     private static double boundsY;
     private static double boundsWidth;
     private static double boundsHeight;
+    // Overlay hidden independently of bounds (comments sheet open).
+    // Bounds sync from JS must not resurrect it; only
+    // setOverlayVisible(true) (or stop) clears this.
+    private static boolean overlaySuppressed;
 
     // Settings applied before the service exists; replayed on service ready.
     private static Float pendingVolume;
@@ -108,7 +112,9 @@ public class TuboraNativePlayerPlugin extends Plugin {
         }
     }
 
-    static void dispatchCandidateFailed(int index, String label, String error) {
+    static void dispatchCandidateFailed(
+        int index, String label, String error, String source
+    ) {
         TuboraNativePlayerPlugin plugin = current();
         if (plugin == null) {
             return;
@@ -117,6 +123,9 @@ public class TuboraNativePlayerPlugin extends Plugin {
         data.put("index", index);
         data.put("label", label);
         data.put("error", error);
+        if (source != null && !source.isEmpty()) {
+            data.put("source", source);
+        }
         plugin.notifyListeners("candidateFailed", data);
     }
 
@@ -337,6 +346,21 @@ public class TuboraNativePlayerPlugin extends Plugin {
         });
     }
 
+    /**
+     * Show/hide the overlay without touching bounds or playback, so a
+     * comments sheet can cover the stage area while audio keeps playing
+     * and closing the sheet restores the video in place.
+     */
+    @PluginMethod
+    public void setOverlayVisible(PluginCall call) {
+        boolean visible = call.getData().optBoolean("visible", true);
+        MAIN.post(() -> {
+            overlaySuppressed = !visible;
+            attachOverlayIfNeeded();
+            call.resolve();
+        });
+    }
+
     @PluginMethod
     public void stop(PluginCall call) {
         MAIN.post(() -> {
@@ -346,6 +370,7 @@ public class TuboraNativePlayerPlugin extends Plugin {
             }
             hasBounds = false;
             boundsVisible = false;
+            overlaySuppressed = false;
             removeOverlay();
             NativePlayerService service = NativePlayerService.getInstance();
             if (service != null) {
@@ -440,6 +465,7 @@ public class TuboraNativePlayerPlugin extends Plugin {
         Activity activity = getActivity();
         if (service == null || activity == null || service.isAudioOnly()
             || !service.hasMedia() || !hasBounds || !boundsVisible
+            || overlaySuppressed
             || boundsWidth <= 0 || boundsHeight <= 0) {
             if (overlay != null) {
                 overlay.setVisibility(View.GONE);

@@ -3,13 +3,22 @@ import { computed } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { isBlockedError, routesTriedOf } from '@/stores/services';
 import { useSessionStore, downloadText } from '@/stores/session';
+import CopyDiagnosticsButton from './CopyDiagnosticsButton.vue';
+import { concisePlaybackError } from '@/core/playback/diagnostics';
 
 const props = defineProps<{ title?: string; error: unknown; fallbackLabel?: string }>();
 const emit = defineEmits<{ retry: []; fallback: [] }>();
 const session = useSessionStore();
-const message = computed(() => (props.error instanceof Error ? props.error.message : String(props.error ?? 'Something went wrong.')));
+const rawMessage = computed(() => (props.error instanceof Error ? props.error.message : String(props.error ?? 'Something went wrong.')));
+const message = computed(() => concisePlaybackError(rawMessage.value));
 const routes = computed(() => routesTriedOf(props.error));
 const blocked = computed(() => isBlockedError(props.error));
+const diagnostics = computed(() => [
+  'Tubora diagnostics',
+  `error: ${rawMessage.value}`,
+  ...(routes.value.length
+    ? ['routes tried:', ...routes.value.map((r) => `- ${r}`)] : []),
+].join('\n'));
 function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoutes tried:\n${routes.value.map((r) => `- ${r}`).join('\n') || '- n/a'}\n\n${session.exportLogs()}`); }
 </script>
 <template>
@@ -52,6 +61,7 @@ function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoute
       >
         {{ fallbackLabel }}
       </button>
+      <CopyDiagnosticsButton :text="diagnostics" />
       <button
         class="btn btn-ghost"
         @click="exportLogs"

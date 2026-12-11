@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import type { CommentItem, VideoDetails } from '@/core/types';
+import type { CommentPage, VideoDetails } from '@/core/types';
+import { commentsButtonLabel, commentsPreviewText } from '@/core/comments';
 import {
   attachPlayer, hideNativeOverlay, isNativePlayback, nativePause,
-  nativePlay, nativeSeek, nativeSetMuted, svcComments, svcVideo,
+  nativePlay, nativeSeek, nativeSetMuted, setNativeOverlayVisible,
+  svcCommentsPage, svcVideo,
 } from '@/stores/services';
 import {
   buildPlaybackCandidates, clampSeekSec, formatTime,
@@ -14,13 +16,16 @@ import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingsStore } from '@/stores/settings';
 import { useSessionStore } from '@/stores/session';
-import { fmtViews, formatCount, formatExact, parseCountText } from '../format';
+import { fmtViews, formatCount, formatExact } from '../format';
 import AppIcon from '../components/AppIcon.vue';
 import VideoCard from '../components/VideoCard.vue';
 import ErrorSurface from '../components/ErrorSurface.vue';
 import SkeletonGrid from '../components/SkeletonGrid.vue';
 import SheetModal from '../components/SheetModal.vue';
 import EmptyState from '../components/EmptyState.vue';
+import CommentsSheet from '../components/CommentsSheet.vue';
+import CopyDiagnosticsButton from '../components/CopyDiagnosticsButton.vue';
+import { concisePlaybackError } from '@/core/playback/diagnostics';
 
 const route = useRoute();
 const router = useRouter();
@@ -30,8 +35,40 @@ const settings = useSettingsStore();
 const session = useSessionStore();
 
 const details = ref<VideoDetails | null>(null);
-const comments = ref<CommentItem[]>([]);
+/* Comments live behind a button + sheet (scrolling past the full list to
+   reach Up next took ages); only the first page loads here, for the
+   button's count + top-comment preview. The sheet paginates from there. */
+const commentsPage = ref<CommentPage | null>(null);
 const commentsState = ref<'idle' | 'loading' | 'error' | 'done'>('idle');
+const commentsOpen = ref(false);
+const commentsButtonEl = ref<HTMLButtonElement | null>(null);
+/**
+ * Open the comments sheet. On Android the native overlay is hidden via
+ * setOverlayVisible (playback + bounds kept), so the sheet can cover
+ * the stage area without scrolling the video offscreen first; closing
+ * restores the overlay in place.
+ */
+function openComments() {
+  if (native) setNativeOverlayVisible(false, videoEl.value ?? undefined);
+  commentsOpen.value = true;
+}
+function closeComments() {
+  commentsOpen.value = false;
+  if (native) setNativeOverlayVisible(true, videoEl.value ?? undefined);
+}
+const topComment = computed(() => commentsPage.value?.comments[0]);
+const commentsLabel = computed(() => commentsButtonLabel({
+  state: commentsState.value,
+  totalCount: commentsPage.value?.totalCount,
+  totalCountText: commentsPage.value?.totalCountText,
+  loadedCount: commentsPage.value?.comments.length ?? 0,
+  hasMore: commentsPage.value?.hasMore,
+  formatCount,
+}));
+const commentsPreview = computed(() => commentsPreviewText({
+  state: commentsState.value, top: topComment.value,
+  disabled: commentsPage.value?.disabled,
+}));
 const loading = ref(true);
 const error = ref<unknown>(null);
 const videoEl = ref<HTMLVideoElement | null>(null);
@@ -40,6 +77,7 @@ const playlistSheet = ref(false);
 const newPlaylist = ref('');
 const audioOnly = ref(settings.settings.audioOnlyDefault);
 const playbackError = ref<string | null>(null);
+const playbackDiagnostics = ref<string | null>(null);
 const streamLabel = ref('');
 /** Android native engine: <video> is a poster/bounds placeholder and the
  *  glass controls bar below the stage drives ExoPlayer. */
@@ -65,17 +103,18 @@ const candidates = computed<PlaybackCandidate[]>(() => {
   return buildPlaybackCandidates(d, { audioOnly: audioOnly.value, nativeHls });
 });
 
-async function load() {
+async function load(force = false) {
   const id = String(route.params.id);
   // Watch owns playback from here: leaving music mode stops the music
   // engine racing this page for the same track (native: one player, the
   // watch load supersedes; web: PersistentAudio pauses its element).
   player.setMusicMode(false);
-  loading.value = true; error.value = null; details.value = null; comments.value = []; commentsState.value = 'idle';
-  playbackError.value = null; streamLabel.value = ''; attachedForId = ''; candidateCursor = 0;
+  loading.value = true; error.value = null; details.value = null; commentsPage.value = null; commentsState.value = 'idle'; commentsOpen.value = false;
+  playbackError.value = null; playbackDiagnostics.value = null; streamLabel.value = ''; attachedForId = ''; candidateCursor = 0;
+  if (native) setNativeOverlayVisible(true, videoEl.value ?? undefined);
   controllerAttached = false; scrubSec.value = null;
   try {
-    details.value = await svcVideo(id);
+    details.value = await svcVideo(id, { force });
     player.play(details.value, details.value.related.length ? [details.value, ...details.value.related] : undefined);
     player.audioOnly = audioOnly.value;
     // Duration from metadata immediately, even if every stream fails.
@@ -88,8 +127,13 @@ async function load() {
 }
 async function loadComments(id: string) {
   commentsState.value = 'loading';
-  try { comments.value = await svcComments(id); commentsState.value = 'done'; }
-  catch { commentsState.value = 'error'; }
+  try {
+    const page = await svcCommentsPage(id, { sort: 'top' });
+    if (details.value?.id !== id) return; // navigated away mid-load
+    commentsPage.value = page; commentsState.value = 'done';
+  } catch {
+    if (details.value?.id === id) commentsState.value = 'error';
+  }
 }
 async function attachCurrent(startAtSec = 0): Promise<void> {
   const d = details.value, el = videoEl.value;
@@ -107,6 +151,7 @@ async function attachCurrent(startAtSec = 0): Promise<void> {
       // The controller already reported the honest candidate summary.
       playbackError.value ??= player.playbackError
         ?? 'Native playback failed for this video.';
+      playbackDiagnostics.value ??= player.playbackDiagnostics;
       return;
     }
     // PlayerController unavailable or every candidate failed: walk the
@@ -126,8 +171,14 @@ watch([details, videoEl], async ([d, el]) => {
   await attachCurrent();
 });
 function onPlaybackStatus(e: Event) {
-  const detail = (e as CustomEvent<{ error: string | null; candidateLabel: string | null }>).detail;
-  playbackError.value = detail?.error ?? null;
+  const detail = (e as CustomEvent<{
+    error: string | null; candidateLabel: string | null;
+    diagnostics?: string | null;
+  }>).detail;
+  playbackError.value = detail?.error
+    ? concisePlaybackError(detail.error) : null;
+  playbackDiagnostics.value = detail?.diagnostics
+    ?? player.playbackDiagnostics;
   if (detail?.candidateLabel) streamLabel.value = detail.candidateLabel;
 }
 function tryNextCandidate(fromStart = false) {
@@ -152,9 +203,23 @@ function tryNextCandidate(fromStart = false) {
   el.play().catch(() => { /* user presses play */ });
 }
 async function retryPlayback() {
+  // Retry remints stream URLs (force) instead of reusing cached ones
+  // that may be expired or IP/client-bound to a route now answering 403.
+  const position = player.positionSec;
   playbackError.value = null;
+  playbackDiagnostics.value = null;
+  const id = details.value?.id;
+  if (id) {
+    try {
+      details.value = await svcVideo(id, { force: true });
+    } catch (e) {
+      playbackError.value = concisePlaybackError(
+        e instanceof Error ? e.message : 'Could not reload this video.');
+      return;
+    }
+  }
   await nextTick();
-  await attachCurrent(player.positionSec);
+  await attachCurrent(position);
 }
 async function toggleAudioOnly() {
   const position = native
@@ -251,12 +316,7 @@ function createAndAdd() {
   newPlaylist.value = '';
   addTo(p.id);
 }
-const commentLikeCount = (c: CommentItem) => c.likeCount ?? parseCountText(c.likeText);
-const commentLikeLabel = (c: CommentItem) => {
-  const n = commentLikeCount(c);
-  return n !== undefined ? formatCount(n) : (c.likeText ?? '');
-};
-watch(() => route.params.id, load);
+watch(() => route.params.id, () => { void load(); });
 onMounted(() => { load(); saveTimer = setInterval(persistPosition, 10000); });
 onBeforeUnmount(() => {
   persistPosition();
@@ -277,7 +337,7 @@ onBeforeUnmount(() => {
       :error="error"
       title="Video didn’t load"
       fallback-label="Back to Home"
-      @retry="load"
+      @retry="load(true)"
       @fallback="router.push('/')"
     />
     <template v-else-if="details">
@@ -311,7 +371,7 @@ onBeforeUnmount(() => {
               class="playback-error"
               role="alert"
             >
-              <p>{{ playbackError }}</p>
+              <p>{{ concisePlaybackError(playbackError) }}</p>
               <div class="row wrap">
                 <button
                   class="btn btn-primary"
@@ -326,6 +386,10 @@ onBeforeUnmount(() => {
                 >
                   Try next stream{{ streamLabel ? ` (now: ${streamLabel})` : '' }}
                 </button>
+                <CopyDiagnosticsButton
+                  v-if="playbackDiagnostics"
+                  :text="playbackDiagnostics"
+                />
               </div>
             </div>
           </div>
@@ -461,64 +525,54 @@ onBeforeUnmount(() => {
             </button>
           </section>
 
-          <section class="comments">
-            <h2 class="section-title">
-              Comments
-            </h2>
-            <SkeletonGrid
-              v-if="commentsState === 'loading'"
-              :count="3"
-              rows
-            />
-            <EmptyState
-              v-else-if="commentsState === 'error'"
-              title="Comments didn’t load"
-              body="The video still plays — comments come through a separate route that failed this time."
+          <button
+            ref="commentsButtonEl"
+            class="comments-button glass glass-card"
+            aria-haspopup="dialog"
+            :aria-expanded="commentsOpen"
+            :aria-label="`${commentsLabel}. Open comments`"
+            @click="openComments"
+          >
+            <span class="cb-head">
+              <AppIcon name="comment" :size="20" />
+              <strong>{{ commentsLabel }}</strong>
+              <span class="spacer" />
+              <AppIcon name="chevron-down" :size="18" />
+            </span>
+            <span
+              v-if="commentsState === 'loading' || commentsState === 'idle'"
+              class="cb-skeleton"
+              aria-hidden="true"
             >
-              <button
-                class="btn btn-ghost"
-                @click="loadComments(details.id)"
-              >
-                Retry comments
-              </button>
-            </EmptyState>
-            <EmptyState
-              v-else-if="!comments.length"
-              title="No comments"
-              body="Either comments are off for this video or none were returned."
-            />
-            <article
-              v-for="c in comments"
-              :key="c.id"
-              class="comment"
+              <span class="skeleton cb-skel-avatar" />
+              <span class="skeleton cb-skel-line" />
+            </span>
+            <span
+              v-else-if="topComment"
+              class="cb-preview"
             >
               <img
-                v-if="c.avatar"
-                :src="c.avatar"
+                v-if="topComment.avatar"
+                :src="topComment.avatar"
                 alt=""
-                class="c-avatar"
+                class="cb-avatar"
                 loading="lazy"
               >
               <span
                 v-else
-                class="c-avatar c-fallback"
+                class="cb-avatar cb-fallback"
                 aria-hidden="true"
-              ><AppIcon name="profile" :size="20" /></span>
-              <div>
-                <div class="small">
-                  <strong>{{ c.author }}</strong> <span class="muted">{{ c.publishedText }}</span>
-                </div>
-                <p>{{ c.text }}</p>
-                <div
-                  v-if="commentLikeLabel(c)"
-                  class="muted small likes"
-                  :title="commentLikeCount(c) !== undefined ? `${formatExact(commentLikeCount(c))} likes` : undefined"
-                >
-                  <AppIcon name="heart" :size="15" /> {{ commentLikeLabel(c) }}
-                </div>
-              </div>
-            </article>
-          </section>
+              ><AppIcon name="profile" :size="16" /></span>
+              <span class="cb-text">
+                <strong class="small">{{ topComment.author }}</strong>
+                <span class="cb-body">{{ commentsPreview }}</span>
+              </span>
+            </span>
+            <span
+              v-else
+              class="cb-empty muted"
+            >{{ commentsPreview }}</span>
+          </button>
         </div>
 
         <aside class="upnext">
@@ -540,6 +594,15 @@ onBeforeUnmount(() => {
           </div>
         </aside>
       </div>
+
+      <CommentsSheet
+        :key="details.id"
+        :open="commentsOpen"
+        :video-id="details.id"
+        :initial-page="commentsPage"
+        :initial-state="commentsState"
+        @close="closeComments"
+      />
 
       <SheetModal
         :open="playlistSheet"
@@ -598,11 +661,19 @@ video.hidden { height: 0; aspect-ratio: auto; }
 .desc p { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
 .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .more { color: var(--accent); font-weight: 700; padding: 6px 0 0; }
-.comment { display: flex; gap: var(--space-3); padding: var(--space-3) 0; border-bottom: 1px solid var(--glass-border); }
-.comment p { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.c-avatar { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; flex: none; }
-.c-fallback { display: grid; place-items: center; background: var(--glass-tint-strong); color: var(--ink-2); }
-.likes { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
+.comments-button { display: block; width: 100%; text-align: left; margin-top: var(--space-4);
+  transition: transform .15s var(--ease), background .15s; }
+.comments-button:active { transform: scale(.99); }
+.cb-head { display: flex; align-items: center; gap: var(--space-2); }
+.cb-preview, .cb-skeleton { display: flex; gap: var(--space-3); align-items: flex-start; margin-top: var(--space-3); }
+.cb-avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; flex: none; }
+.cb-fallback { display: grid; place-items: center; background: var(--glass-tint-strong); color: var(--ink-2); }
+.cb-text { display: grid; gap: 1px; min-width: 0; }
+.cb-body { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere; color: var(--ink-2); }
+.cb-empty { display: block; margin-top: var(--space-2); }
+.cb-skel-avatar { width: 32px; height: 32px; border-radius: 50%; flex: none; }
+.cb-skel-line { height: 16px; flex: 1; align-self: center; }
 .stack { display: grid; gap: var(--space-4); }
 .pick { width: 100%; text-align: left; font-weight: 600; }
 </style>

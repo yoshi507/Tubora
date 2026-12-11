@@ -22,7 +22,7 @@ let loadedId = '';
 let controllerAttached = false;
 let loadSeq = 0;
 
-async function loadCurrent(force = false) {
+async function loadCurrent(force = false, forceFetch = false) {
   const id = player.current?.id; const music = player.musicMode;
   const audio = el.value;
   if (!audio) return;
@@ -44,7 +44,9 @@ async function loadCurrent(force = false) {
   loadedId = id;
   const seq = ++loadSeq;
   try {
-    const details = await svcVideo(id);
+    // Retry (forceFetch) remints stream URLs instead of reusing cached
+    // ones that may be expired or bound to a route now answering 403.
+    const details = await svcVideo(id, { force: forceFetch });
     if (seq !== loadSeq || loadedId !== id) return; // superseded
     const attached = await attachPlayer(audio as unknown as HTMLVideoElement, details, {
       audioOnly: true,
@@ -77,7 +79,7 @@ async function loadCurrent(force = false) {
   }
 }
 watch(() => [player.current?.id, player.musicMode] as const, () => { void loadCurrent(); }, { immediate: true });
-watch(() => player.retryNonce, () => { void loadCurrent(true); });
+watch(() => player.retryNonce, () => { void loadCurrent(true, true); });
 /** Exported controls belong to the active surface; don't route a watch
  *  play-toggle into the still-registered music controller (or vice versa)
  *  during the attach handover. */

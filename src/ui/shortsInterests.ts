@@ -12,7 +12,7 @@
  * interleaving and onboarding logic stay unit-testable.
  */
 import { sanitiseInterests } from '@/core/homeFeed';
-import type { StreamFormat, VideoSummary } from '@/core/types';
+import type { StreamFormat, StreamManifest, VideoSummary } from '@/core/types';
 
 export { sanitiseInterests };
 
@@ -253,14 +253,22 @@ export function toggleReaction(
 export function pickShortStream(details: {
   formats?: readonly StreamFormat[];
   hlsManifestUrl?: string;
+  manifests?: readonly StreamManifest[];
 }): string | null {
   const muxed = (details.formats ?? []).filter((f) => f.url && f.hasAudio && f.hasVideo);
   if (muxed.length) {
+    // Proxied routes (Piped/Invidious) first: a plain <video> cannot
+    // send per-stream headers, and WEB-minted direct URLs 403 without
+    // a PO token. Then MP4 compatibility, then bitrate.
     const rank = (f: StreamFormat) =>
-      (/mp4/i.test(f.mimeType) ? 1_000_000_000 : 0) + (f.bitrate ?? 0);
+      (f.source === 'piped' || f.source === 'invidious' ? 2_000_000_000 : 0)
+      + (/mp4/i.test(f.mimeType) ? 1_000_000_000 : 0) + (f.bitrate ?? 0);
     return [...muxed].sort((a, b) => rank(b) - rank(a))[0].url;
   }
-  return details.hlsManifestUrl || null;
+  // Invidious HLS (instance-hosted segments) before other HLS routes.
+  const hls = (details.manifests ?? []).filter((m) => m.kind === 'hls');
+  return hls.find((m) => m.source === 'invidious')?.url
+    ?? details.hlsManifestUrl ?? hls[0]?.url ?? null;
 }
 
 export function shortShareUrl(videoId: string): string {

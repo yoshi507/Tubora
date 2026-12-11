@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { usePlayerStore } from '@/stores/player';
 import { useLibraryStore } from '@/stores/library';
@@ -8,6 +8,8 @@ import { fmtDuration } from '../format';
 import EmptyState from '../components/EmptyState.vue';
 import SheetModal from '../components/SheetModal.vue';
 import AppIcon from '../components/AppIcon.vue';
+import CopyDiagnosticsButton from '../components/CopyDiagnosticsButton.vue';
+import { concisePlaybackError } from '@/core/playback/diagnostics';
 
 const player = usePlayerStore();
 const library = useLibraryStore();
@@ -21,14 +23,12 @@ const sleepLeft = computed(() => player.sleepTimerEndsAt
 // Duration from track metadata immediately; the element refines it once a
 // stream loads. (Was --:-- whenever playback failed to start.)
 const durationSec = computed(() => player.durationSec || player.current?.durationSec || 0);
-async function retryPlayback() {
+function retryPlayback() {
+  // requestRetry bumps retryNonce; PersistentAudio re-resolves the same
+  // track with force:true so stream URLs are reminted, not reused from
+  // cache after they started answering 403. (Toggling musicMode here
+  // would race a second, non-force load against the fresh one.)
   player.requestRetry();
-  // PersistentAudio (app-level engine) re-resolves when musicMode flips;
-  // toggling it is how this page forces a fresh stream attempt for the
-  // same track.
-  player.setMusicMode(false);
-  await nextTick();
-  player.setMusicMode(true);
 }
 
 function onSeek(e: Event) {
@@ -100,13 +100,19 @@ async function download() {
         class="glass glass-card playback-error"
         role="alert"
       >
-        <p>{{ player.playbackError }}</p>
-        <button
-          class="btn btn-primary"
-          @click="retryPlayback"
-        >
-          Retry track
-        </button>
+        <p>{{ concisePlaybackError(player.playbackError) }}</p>
+        <div class="row wrap">
+          <button
+            class="btn btn-primary"
+            @click="retryPlayback"
+          >
+            Retry track
+          </button>
+          <CopyDiagnosticsButton
+            v-if="player.playbackDiagnostics"
+            :text="player.playbackDiagnostics"
+          />
+        </div>
       </div>
 
       <div class="controls">

@@ -662,3 +662,250 @@ describe('description merge / enrichment / cache / comments fallthrough', () => 
     expect(await emptyService.getComments('abc')).toEqual([]);
   });
 });
+
+describe('stream source tagging / diversity (v0.1.6 playback)', () => {
+  const noToken = { name: 'null', getToken: async () => null };
+
+  it('tags Invidious formats + HLS/DASH manifests with their route', () => {
+    const d = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: 'd',
+      formatStreams: [],
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/v?itag=251', type: 'audio/webm; codecs="opus"',
+        bitrate: '160000', itag: '251',
+      }],
+      hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+      dashUrl: '/api/manifest/dash/id/abc',
+    }, 'https://yt.chocolatemoo53.com');
+    expect(d.formats[0]).toMatchObject({ source: 'invidious', itag: 251 });
+    expect(d.manifests).toEqual([
+      {
+        url: 'https://yt.chocolatemoo53.com/api/manifest/hls_variant/id/abc/index.m3u8',
+        kind: 'hls', source: 'invidious',
+      },
+      {
+        url: 'https://yt.chocolatemoo53.com/api/manifest/dash/id/abc',
+        kind: 'dash', source: 'invidious',
+      },
+    ]);
+  });
+
+  it('tags Piped proxied formats + manifests with their route', () => {
+    const d = parsePipedVideo({
+      title: 'T', description: 'd', duration: 61,
+      videoStreams: [{
+        url: 'https://piped-proxy.example/v?itag=18', mimeType: 'video/mp4',
+        quality: '360p', videoOnly: false,
+      }],
+      audioStreams: [],
+      hls: 'https://piped-proxy.example/hls.m3u8',
+    }, 'abc');
+    expect(d.formats[0]).toMatchObject({ source: 'piped', itag: 18 });
+    expect(d.manifests?.[0]).toMatchObject({ kind: 'hls', source: 'piped' });
+  });
+
+  it('merge dedupes itag+source but keeps same itag from other routes', () => {
+    const base = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: 'd',
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/a?itag=140&route=inv',
+        type: 'audio/mp4', itag: 140,
+      }],
+      hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+    }, 'https://inv.example');
+    const extra = {
+      ...base,
+      formats: [
+        { // same itag, iOS route: a diversifying URL, must survive
+          url: 'https://rr.googlevideo.com/a?itag=140&route=ios',
+          mimeType: 'audio/mp4', hasAudio: true, hasVideo: false,
+          source: 'ios' as const, itag: 140,
+          headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+        },
+        { // same itag + same route as base: duplicate, dropped
+          url: 'https://rr.googlevideo.com/a?itag=140&route=inv2',
+          mimeType: 'audio/mp4', hasAudio: true, hasVideo: false,
+          source: 'invidious' as const, itag: 140,
+        },
+      ],
+      manifests: [{
+        url: 'https://manifest.googlevideo.com/hls/index.m3u8',
+        kind: 'hls' as const, source: 'ios' as const,
+        headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+      }],
+      hlsManifestUrl: 'https://manifest.googlevideo.com/hls/index.m3u8',
+    };
+    const merged = mergeVideoDetails(base, extra);
+    expect(merged.formats.map((f) => f.source)).toEqual(['invidious', 'ios']);
+    // Both HLS routes survive; legacy field points at iOS HLS.
+    expect(merged.manifests?.filter((m) => m.kind === 'hls')
+      .map((m) => m.source).sort()).toEqual(['invidious', 'ios']);
+    expect(merged.hlsManifestUrl).toContain('manifest.googlevideo.com');
+  });
+
+  it('local iOS formats/HLS are tagged ios with the iOS UA header', async () => {
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: [], pipedInstances: [],
+      }),
+      fetchFn: (async () => new Response('down', { status: 500 })) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      enrichVideo: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: {
+            id: 'abc', title: 'T', channel_id: 'UC1', author: 'C',
+            duration: 61, short_description: 'd',
+          },
+          secondary_info: { description: { text: 'd' } },
+          streaming_data: {
+            formats: [{
+              url: 'https://rr.googlevideo.com/mux?itag=18',
+              mime_type: 'video/mp4', quality_label: '360p', itag: 18,
+              has_audio: true, has_video: true,
+            }],
+            adaptive_formats: [],
+          },
+          captions: { caption_tracks: [] },
+          watch_next_feed: [{ id: 'xyz' }],
+        }),
+        getBasicInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: { id: 'abc', title: 'T', duration: 61 },
+          streaming_data: {
+            formats: [],
+            adaptive_formats: [{
+              url: 'https://rr.googlevideo.com/a?itag=140',
+              mime_type: 'audio/mp4', itag: 140,
+              has_audio: true, has_video: false, bitrate: 131_000,
+            }],
+            hls_manifest_url: 'https://manifest.googlevideo.com/hls/index.m3u8',
+          },
+          captions: { caption_tracks: [] },
+        }),
+      })) as never,
+    });
+    const details = await service.getVideo('abc');
+    const iosAudio = details.formats.find((f) => f.itag === 140);
+    expect(iosAudio?.source).toBe('ios');
+    expect(iosAudio?.headers?.['User-Agent'])
+      .toContain('com.google.ios.youtube');
+    expect(details.formats.find((f) => f.itag === 18)?.source).toBe('web');
+    expect(details.manifests?.find((m) => m.kind === 'hls'))
+      .toMatchObject({ source: 'ios' });
+    expect(details.manifests?.find((m) => m.kind === 'hls')
+      ?.headers?.['User-Agent']).toContain('com.google.ios.youtube');
+  });
+
+  it('enriches for Invidious HLS even when everything else exists', async () => {
+    // Piped wins the ladder with description + proxied muxed + audio +
+    // related all present — the old needs-check skipped enrichment.
+    // Invidious failed during the ladder but answers on enrichment;
+    // its HLS route must still be fetched for playback diversity.
+    let invidiousCalls = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'],
+        pipedInstances: ['https://piped.example'],
+      }),
+      fetchFn: (async (url: string) => {
+        if (url.includes('inv.example/api/v1/videos/abc')) {
+          invidiousCalls += 1;
+          if (invidiousCalls === 1) return new Response('down', { status: 500 });
+          return jsonRes({
+            videoId: 'abc', title: 'T', description: 'd',
+            adaptiveFormats: [{
+              url: 'https://rr.googlevideo.com/a?itag=251',
+              type: 'audio/webm; codecs="opus"', itag: 251,
+            }],
+            hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+            recommendedVideos: [],
+          });
+        }
+        if (url.includes('piped.example/streams/abc')) {
+          return jsonRes({
+            title: 'T', description: 'Full description', duration: 61,
+            videoStreams: [{
+              url: 'https://piped-proxy.example/mux?itag=18',
+              mimeType: 'video/mp4', quality: '360p', videoOnly: false,
+            }],
+            audioStreams: [{
+              url: 'https://piped-proxy.example/a?itag=140',
+              mimeType: 'audio/mp4', bitrate: 131_000,
+            }],
+            relatedStreams: [{
+              url: '/watch?v=xyz', title: 'R', type: 'stream',
+            }],
+          });
+        }
+        return new Response('down', { status: 500 });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => { throw new Error('local down'); },
+        getBasicInfo: async () => { throw new Error('local down'); },
+      })) as never,
+    });
+    const details = await service.getVideo('abc');
+    expect(invidiousCalls).toBe(2); // ladder attempt + enrichment
+    expect(details.manifests?.some(
+      (m) => m.kind === 'hls' && m.source === 'invidious')).toBe(true);
+    expect(details.formats.some((f) => f.source === 'piped')).toBe(true);
+  });
+
+  it('getVideo force bypasses the cache and remints URLs', async () => {
+    let mints = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: [], pipedInstances: [],
+      }),
+      fetchFn: (async () => new Response('down', { status: 500 })) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      enrichVideo: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => {
+          mints += 1;
+          return {
+            playability_status: { status: 'OK' },
+            basic_info: {
+              id: 'abc', title: 'T', channel_id: 'UC1', author: 'C',
+              duration: 61, short_description: 'd',
+            },
+            secondary_info: { description: { text: 'd' } },
+            streaming_data: {
+              formats: [{
+                url: `https://rr.googlevideo.com/mux?itag=18&mint=${mints}`,
+                mime_type: 'video/mp4', quality_label: '360p', itag: 18,
+                has_audio: true, has_video: true,
+              }],
+              adaptive_formats: [],
+            },
+            captions: { caption_tracks: [] },
+            watch_next_feed: [],
+          };
+        },
+        getBasicInfo: async () => null,
+      })) as never,
+    });
+    const first = await service.getVideo('abc');
+    const cached = await service.getVideo('abc');
+    expect(cached).toBe(first);
+    expect(mints).toBe(1);
+    const fresh = await service.getVideo('abc', { force: true });
+    expect(mints).toBe(2);
+    expect(fresh.formats[0].url).toContain('mint=2');
+  });
+});

@@ -98,6 +98,7 @@ class FakeNativePlugin implements NativePlayerPlugin {
   listeners = new Map<string, Set<Listener>>();
   loadCalls: NativeLoadOptions[] = [];
   boundsCalls: unknown[] = [];
+  overlayCalls: boolean[] = [];
   playCalls = 0;
   pauseCalls = 0;
   stopCalls = 0;
@@ -128,6 +129,9 @@ class FakeNativePlugin implements NativePlayerPlugin {
   async setLoop(): Promise<void> { /* noop */ }
   async setBounds(bounds: never): Promise<void> {
     this.boundsCalls.push(bounds);
+  }
+  async setOverlayVisible(o: { visible: boolean }): Promise<void> {
+    this.overlayCalls.push(o.visible);
   }
   async stop(): Promise<void> { this.stopCalls += 1; }
   async getState() {
@@ -334,6 +338,57 @@ describe('PlayerController native mode', () => {
     expect(plugin.stopCalls).toBe(0);
     await second.destroy();
     expect(plugin.stopCalls).toBe(1);
+  });
+
+  it('total failure is concise, de-duplicated, with diagnostics', async () => {
+    const plugin = new FakeNativePlugin();
+    plugin.loadError = new Error(
+      'Every stream failed. HLS stream: ERROR_CODE_IO_BAD_HTTP_STATUS: '
+      + 'Response code: 403; Proxied 360p: ERROR_CODE_IO_BAD_HTTP_STATUS: '
+      + 'Response code: 403');
+    const controller = nativeController(plugin);
+    await controller.attach(fakeElement());
+    const realLoad = plugin.load.bind(plugin);
+    plugin.load = async (options) => {
+      plugin.emit('candidateFailed', {
+        index: 0, label: 'HLS stream', source: 'ios',
+        error: 'ERROR_CODE_IO_BAD_HTTP_STATUS: Response code: 403',
+      });
+      return realLoad(options);
+    };
+    const err = await controller.load(details)
+      .catch((e: Error) => e) as Error;
+    expect(err.message).toContain("Couldn't play this video");
+    expect(err.message).toContain('Tried: HLS stream; Proxied 360p');
+    // The failure wall appears once in diagnostics, never twice in UI.
+    expect(err.message.match(/ERROR_CODE/g) ?? []).toHaveLength(0);
+    expect(controller.playbackDiagnostics).toContain('route=');
+    expect(controller.playbackDiagnostics).toContain('status=HTTP 403');
+    expect(controller.playbackDiagnostics).not.toContain('itag=18');
+    await controller.destroy();
+  });
+
+  it('setOverlayVisible hides for a sheet and restores in place', async () => {
+    const plugin = new FakeNativePlugin();
+    const controller = nativeController(plugin);
+    await controller.attach(fakeElement());
+    await controller.load(details);
+    controller.setOverlayVisible(false);
+    expect(plugin.overlayCalls.at(-1)).toBe(false);
+    expect(plugin.boundsCalls.at(-1)).toMatchObject({ visible: false });
+    // Bounds re-sync needs a window (absent in the node test env).
+    (globalThis as Record<string, unknown>).window = {
+      innerWidth: 400, innerHeight: 800,
+    };
+    try {
+      controller.setOverlayVisible(true);
+    } finally {
+      delete (globalThis as Record<string, unknown>).window;
+    }
+    expect(plugin.overlayCalls.at(-1)).toBe(true);
+    expect(plugin.boundsCalls.at(-1)).toMatchObject({ visible: true });
+    expect(plugin.stopCalls).toBe(0);
+    await controller.destroy();
   });
 
   it('detach hides overlay but keeps playback; play reloads after stop', async () => {

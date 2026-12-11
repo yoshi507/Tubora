@@ -33,6 +33,11 @@ import ErrorSurface from '../components/ErrorSurface.vue';
 import EmptyState from '../components/EmptyState.vue';
 import SheetModal from '../components/SheetModal.vue';
 import AppIcon from '../components/AppIcon.vue';
+import CopyDiagnosticsButton from '../components/CopyDiagnosticsButton.vue';
+import {
+  concisePlaybackError, formatPlaybackDiagnostics,
+  type PlaybackAttemptDiagnostic,
+} from '@/core/playback/diagnostics';
 
 const router = useRouter();
 const library = useLibraryStore();
@@ -156,7 +161,14 @@ function onPickerSkip() {
 }
 
 /* ---- lazy stream resolution: current + next short only ---- */
-interface StreamState { status: 'idle' | 'loading' | 'ready' | 'error'; src?: string }
+interface StreamState {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  src?: string;
+  /** Concise error for the stage note (never the duplicated wall). */
+  error?: string;
+  /** Copyable per-candidate diagnostics. */
+  diagnostics?: string;
+}
 const streamState = reactive(new Map<string, StreamState>());
 const streamPromises = new Map<string, Promise<void>>();
 /** Android: one native ExoPlayer for the current short (looping), overlay
@@ -164,15 +176,20 @@ const streamPromises = new Map<string, Promise<void>>();
 const native = isNativePlayerAvailable();
 const detailsCache = new Map<string, VideoDetails>();
 
-function resolveStream(video: VideoSummary): Promise<void> {
+function resolveStream(video: VideoSummary, force = false): Promise<void> {
   const existing = streamPromises.get(video.id);
-  if (existing) return existing;
+  if (existing && !force) return existing;
   const status = streamState.get(video.id)?.status;
-  if (status === 'ready' || status === 'error') return Promise.resolve();
+  if (!force && (status === 'ready' || status === 'error')) {
+    return Promise.resolve();
+  }
   streamState.set(video.id, { status: 'loading' });
   const promise = (async () => {
+    let details: VideoDetails | undefined;
     try {
-      const details = await svcVideo(video.id);
+      // Retry passes force so stream URLs are reminted, not reused
+      // from cache after they started answering 403.
+      details = await svcVideo(video.id, { force });
       detailsCache.set(video.id, details);
       if (native) {
         if (!buildNativePlaybackCandidates(details).length) {
@@ -184,8 +201,29 @@ function resolveStream(video: VideoSummary): Promise<void> {
       const src = pickShortStream(details);
       if (!src) throw new Error('No playable stream was returned for this short.');
       streamState.set(video.id, { status: 'ready', src });
-    } catch {
-      streamState.set(video.id, { status: 'error' });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const candidates = details && native
+        ? buildNativePlaybackCandidates(details) : [];
+      streamState.set(video.id, {
+        status: 'error',
+        error: concisePlaybackError(message, candidates),
+        diagnostics: formatPlaybackDiagnostics({
+          videoId: video.id, title: video.title, message,
+          attempts: candidates.map((c) => ({
+            label: c.label, source: c.source, kind: c.kind,
+            origin: c.origin, url: c.url,
+          })),
+          notes: details ? [
+            `formats: ${details.formats.length} (sources: ${
+              [...new Set(details.formats.map((f) => f.source ?? 'unknown'))]
+                .join(', ') || 'none'})`,
+            `manifests: ${(details.manifests ?? [])
+              .map((m) => `${m.kind}:${m.source ?? 'unknown'}`)
+              .join(', ') || 'none'}`,
+          ] : undefined,
+        }),
+      });
     } finally {
       streamPromises.delete(video.id);
     }
@@ -197,7 +235,8 @@ function retryStream(video: VideoSummary) {
   streamState.delete(video.id);
   detailsCache.delete(video.id);
   if (nativeLoadedId === video.id) nativeLoadedId = '';
-  void resolveStream(video).then(() => playCurrent());
+  // Fresh URLs on retry: cached ones may be expired/IP-bound (403).
+  void resolveStream(video, true).then(() => playCurrent());
 }
 
 /* ---- playback ---- */
@@ -236,6 +275,7 @@ let nativeLoadedId = '';
 let nativeIntent = false;
 let nativeStopped = false;
 let nativeListeners: PluginListenerHandle[] = [];
+let nativeFailures: PlaybackAttemptDiagnostic[] = [];
 let boundsTimer: ReturnType<typeof setInterval> | null = null;
 let lastBoundsKey = '';
 
@@ -275,6 +315,7 @@ async function loadNativeShort(video: VideoSummary): Promise<void> {
   const details = detailsCache.get(video.id);
   if (!details || customising.value) return;
   nativeToken = claimNativePlaybackOwnership();
+  nativeFailures = [];
   const token = nativeToken;
   nativeLoadedId = video.id;
   nativeStopped = false;
@@ -282,6 +323,8 @@ async function loadNativeShort(video: VideoSummary): Promise<void> {
   progress[video.id] = 0;
   syncNativeBounds(true);
   try {
+    await TuboraNativePlayer.setOverlayVisible?.({ visible: true })
+      .catch(() => undefined);
     await TuboraNativePlayer.setMuted({ muted: muted.value });
     await TuboraNativePlayer.load(toNativeLoadOptions(details, {
       loop: true,
@@ -289,10 +332,24 @@ async function loadNativeShort(video: VideoSummary): Promise<void> {
     }));
     if (!isNativePlaybackOwner(token)) return;
     syncNativeBounds(true);
-  } catch {
+  } catch (e) {
     if (!isNativePlaybackOwner(token)) return;
     nativeIntent = false;
-    streamState.set(video.id, { status: 'error' });
+    const message = e instanceof Error ? e.message : String(e);
+    const candidates = buildNativePlaybackCandidates(details);
+    const failed = new Map(nativeFailures.map((f) => [f.label, f]));
+    const attempts = candidates.map((c) => ({
+      label: c.label, source: c.source, kind: c.kind, origin: c.origin,
+      url: c.url, error: failed.get(c.label)?.error,
+    }));
+    streamState.set(video.id, {
+      status: 'error',
+      error: concisePlaybackError(
+        `Couldn't play this short — ${message}`, attempts),
+      diagnostics: formatPlaybackDiagnostics({
+        videoId: video.id, title: video.title, message, attempts,
+      }),
+    });
     hideNativeOverlay();
   }
 }
@@ -321,6 +378,18 @@ function subscribeNative() {
       void TuboraNativePlayer.seekTo({ positionMs: 0 })
         .then(() => TuboraNativePlayer.play()).catch(() => undefined);
     }
+  }));
+  keep(TuboraNativePlayer.addListener('candidateFailed', (event) => {
+    if (!nativeOwner()) return;
+    const current = feed.value[currentIndex.value];
+    const details = current ? detailsCache.get(current.id) : undefined;
+    const candidate = details
+      ? buildNativePlaybackCandidates(details)[event.index] : undefined;
+    nativeFailures.push({
+      label: event.label, source: event.source ?? candidate?.source,
+      kind: candidate?.kind, origin: candidate?.origin,
+      url: candidate?.url, error: event.error,
+    });
   }));
   keep(TuboraNativePlayer.addListener('tap', () => {
     if (nativeOwner()) togglePlay();
@@ -667,7 +736,10 @@ onBeforeUnmount(() => {
           class="stage-note error-note"
           role="alert"
         >
-          <p>This short couldn't be loaded.</p>
+          <p>
+            {{ streamState.get(video.id)?.error
+              ?? "This short couldn't be loaded." }}
+          </p>
           <div class="row note-actions">
             <button
               class="btn btn-primary"
@@ -687,6 +759,10 @@ onBeforeUnmount(() => {
             >
               Skip <AppIcon name="chevron-right" :size="16" />
             </button>
+            <CopyDiagnosticsButton
+              v-if="streamState.get(video.id)?.diagnostics"
+              :text="streamState.get(video.id)!.diagnostics!"
+            />
           </div>
         </div>
 

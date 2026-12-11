@@ -64,9 +64,12 @@ describe('buildNativePlaybackCandidates (video)', () => {
     const noManifests = details({ hlsManifestUrl: undefined });
     const kinds = buildNativePlaybackCandidates(noManifests).map((c) => c.kind);
     expect(kinds).toContain('dash');
+    // No route DASH: a generated adaptive-pair DASH takes its place.
     const noDash = details({ dashManifestUrl: undefined });
-    expect(buildNativePlaybackCandidates(noDash).map((c) => c.kind))
-      .not.toContain('dash');
+    const generated = buildNativePlaybackCandidates(noDash)
+      .find((c) => c.kind === 'dash');
+    expect(generated?.url).toMatch(/^data:application\/dash\+xml;base64,/);
+    expect(generated?.label).toContain('DASH adaptive');
   });
 
   it('dedupes URLs and drops non-native-loadable ones', () => {
@@ -102,31 +105,31 @@ describe('buildNativePlaybackCandidates (video)', () => {
       formats: Array.from({ length: 20 }, (_, i) =>
         fmt({ url: `https://piped-proxy.example/v${i}`, qualityLabel: '360p' })),
     });
-    expect(buildNativePlaybackCandidates(many)).toHaveLength(8);
+    expect(buildNativePlaybackCandidates(many)).toHaveLength(10);
     expect(buildNativePlaybackCandidates(many, { maxCandidates: 3 }))
       .toHaveLength(3);
   });
 });
 
 describe('buildNativePlaybackCandidates (audio)', () => {
-  it('orders AAC audio -> Opus audio -> muxed -> HLS -> DASH -> LBRY', () => {
+  it('interleaves routes: AAC -> HLS -> proxied muxed -> more audio', () => {
     const list = buildNativePlaybackCandidates(details(), { audioOnly: true });
     expect(list.map((c) => c.kind)).toEqual(
-      ['audio', 'audio', 'progressive', 'progressive', 'hls', 'dash', 'progressive']);
+      ['audio', 'hls', 'progressive', 'audio', 'progressive', 'dash', 'progressive']);
     expect(list[0].url).toContain('itag=140'); // AAC beats higher-bitrate Opus
     expect(list[0].label).toContain('AAC');
-    expect(list[1].url).toContain('itag=251');
     expect(list[2].origin).toBe('proxied');
+    expect(list[3].url).toContain('itag=251');
     expect(list.at(-1)?.origin).toBe('lbry');
     expect(list.some((c) => c.url.includes('itag=137'))).toBe(false);
   });
 
-  it('falls back to muxed then HLS when there are no audio formats', () => {
+  it('falls back to HLS then muxed when there are no audio formats', () => {
     const list = buildNativePlaybackCandidates(
       details({ formats: details().formats.filter((f) => f.hasVideo) }),
       { audioOnly: true });
-    expect(list[0].label).toBe('Proxied 360p');
-    expect(list.map((c) => c.kind)).toContain('hls');
+    expect(list[0].kind).toBe('hls');
+    expect(list.map((c) => c.label)).toContain('Proxied 360p');
   });
 });
 
@@ -148,6 +151,108 @@ describe('kindForUrl / kindForFormat', () => {
     expect(kindForFormat(fmt({ mimeType: 'application/dash+xml' }))).toBe('dash');
     expect(kindForFormat(fmt({ hasVideo: false, audioOnly: true }))).toBe('audio');
     expect(kindForFormat(fmt({}))).toBe('progressive');
+  });
+});
+
+describe('candidate diversity / tagging / headers', () => {
+  const tagged = (): VideoDetails => details({
+    hlsManifestUrl: undefined, dashManifestUrl: undefined,
+    manifests: [
+      {
+        url: 'https://manifest.googlevideo.com/api/manifest/hls/x/index.m3u8',
+        kind: 'hls', source: 'ios',
+        headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+      },
+      {
+        url: 'https://yt.chocolatemoo53.com/api/manifest/hls_variant/id/abc/index.m3u8',
+        kind: 'hls', source: 'invidious',
+      },
+      {
+        url: 'https://yt.chocolatemoo53.com/api/manifest/dash/id/abc',
+        kind: 'dash', source: 'invidious',
+      },
+    ],
+    formats: [
+      fmt({
+        url: 'https://rr.googlevideo.com/v?itag=140', hasVideo: false,
+        audioOnly: true, mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+        bitrate: 131_000, source: 'ios', itag: 140,
+        headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+      }),
+      fmt({
+        url: 'https://rr.googlevideo.com/v?itag=139', hasVideo: false,
+        audioOnly: true, mimeType: 'audio/mp4; codecs="mp4a.40.5"',
+        bitrate: 50_000, source: 'ios', itag: 139,
+        headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+      }),
+      fmt({
+        url: 'https://rr.googlevideo.com/v?itag=251', hasVideo: false,
+        audioOnly: true, mimeType: 'audio/webm; codecs="opus"',
+        bitrate: 160_000, source: 'invidious', itag: 251,
+      }),
+      fmt({
+        url: 'https://piped-proxy.example/v?itag=18', qualityLabel: '360p',
+        source: 'piped', itag: 18,
+      }),
+      fmt({
+        url: 'https://rr.googlevideo.com/v?itag=18', qualityLabel: '360p',
+        source: 'web', itag: 18,
+      }),
+    ],
+  });
+
+  it('video: iOS HLS, Invidious HLS, proxied muxed, direct muxed, DASH', () => {
+    const list = buildNativePlaybackCandidates(tagged());
+    expect(list.slice(0, 5).map((c) => c.label)).toEqual([
+      'HLS (iOS)', 'HLS (Invidious)', 'Proxied 360p (Piped)',
+      'Direct 360p (Web)', 'DASH (Invidious)',
+    ]);
+    expect(list[0].source).toBe('ios');
+    expect(list[0].headers?.['User-Agent']).toContain('com.google.ios.youtube');
+    expect(list[1].headers).toBeUndefined();
+  });
+
+  it('audio: iOS AAC, Invidious audio, HLS routes, proxied muxed, more', () => {
+    const list = buildNativePlaybackCandidates(tagged(), { audioOnly: true });
+    expect(list.slice(0, 5).map((c) => c.label)).toEqual([
+      'AAC 131kbps (iOS)', 'Opus 160kbps (Invidious)', 'HLS (iOS)',
+      'HLS (Invidious)', 'Proxied 360p (Piped)',
+    ]);
+    // The second iOS AAC (the v0.1.5 50kbps retry) is no longer second.
+    expect(list.findIndex((c) => c.label.includes('50kbps'))).toBeGreaterThan(4);
+    expect(list[0].headers?.['User-Agent']).toContain('com.google.ios.youtube');
+  });
+
+  it('adaptive-only Short gets a generated DASH candidate, not []', () => {
+    const short = details({
+      hlsManifestUrl: undefined, dashManifestUrl: undefined, manifests: [],
+      durationSec: 31,
+      formats: [
+        fmt({
+          url: 'https://rr.googlevideo.com/v?itag=136&a=1&b=2',
+          hasAudio: false, qualityLabel: '720p', source: 'ios', itag: 136,
+          mimeType: 'video/mp4; codecs="avc1.4d401f"', width: 720, height: 1280,
+          headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+        }),
+        fmt({
+          url: 'https://rr.googlevideo.com/v?itag=140', hasVideo: false,
+          audioOnly: true, source: 'ios', itag: 140,
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 131_000,
+          headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+        }),
+      ],
+    });
+    const list = buildNativePlaybackCandidates(short);
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ kind: 'dash', source: 'ios' });
+    expect(list[0].label).toBe('DASH adaptive (iOS)');
+    expect(list[0].headers?.['User-Agent']).toContain('com.google.ios.youtube');
+    const xml = atob(list[0].url.split(',')[1]);
+    expect(xml).toContain('<MPD');
+    expect(xml).toContain('itag=136&amp;a=1&amp;b=2'); // XML-escaped
+    expect(xml).toContain('itag=140');
+    expect(xml).toContain('codecs="avc1.4d401f"');
+    expect(xml).toContain('mediaPresentationDuration="PT31S"');
   });
 });
 

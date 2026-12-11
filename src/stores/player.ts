@@ -18,6 +18,8 @@ interface PlayerState {
   seekRequest: { sec: number; nonce: number } | null;
   /** Honest playback failure from PlayerController (null when playing). */
   playbackError: string | null;
+  /** Copyable per-candidate diagnostics for playbackError, if any. */
+  playbackDiagnostics: string | null;
   /** Bumped by retry UI so the audio engine re-resolves the same track. */
   retryNonce: number;
 }
@@ -28,7 +30,7 @@ export const usePlayerStore = defineStore('player', {
     queue: [], index: -1, playing: false, positionSec: 0, durationSec: 0,
     musicMode: false, miniPlayerDismissed: false, shuffle: false, repeat: 'off',
     audioOnly: false, sleepTimerEndsAt: null, volume: 1, seekRequest: null,
-    playbackError: null, retryNonce: 0,
+    playbackError: null, playbackDiagnostics: null, retryNonce: 0,
   }),
   getters: {
     current: (s): VideoSummary | null => s.queue[s.index] ?? null,
@@ -45,7 +47,7 @@ export const usePlayerStore = defineStore('player', {
       // Duration from metadata immediately, not when/if a stream loads
       // (music player used to sit at 0:00 / --:-- on any stream failure).
       this.durationSec = video.durationSec ?? this.current?.durationSec ?? 0;
-      this.playbackError = null;
+      this.playbackError = null; this.playbackDiagnostics = null;
       if (music) this.musicMode = true;
     },
     enqueue(video: VideoSummary) {
@@ -66,7 +68,7 @@ export const usePlayerStore = defineStore('player', {
     jumpTo(i: number) {
       if (i >= 0 && i < this.queue.length) {
         this.index = i; this.playing = true; this.positionSec = 0;
-        this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
+        this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null; this.playbackDiagnostics = null;
       }
     },
     next(auto = false): VideoSummary | null {
@@ -79,7 +81,7 @@ export const usePlayerStore = defineStore('player', {
       else if (this.repeat === 'all' && this.queue.length) this.index = 0;
       else { this.playing = false; return null; }
       this.positionSec = 0; this.playing = true;
-      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
+      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null; this.playbackDiagnostics = null;
       return this.current;
     },
     prev(): VideoSummary | null {
@@ -92,7 +94,7 @@ export const usePlayerStore = defineStore('player', {
       }
       if (this.index > 0) this.index--;
       this.positionSec = 0; this.playing = true;
-      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
+      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null; this.playbackDiagnostics = null;
       return this.current;
     },
     togglePlay() { if (this.current) this.playing = !this.playing; },
@@ -107,18 +109,26 @@ export const usePlayerStore = defineStore('player', {
     },
     seek(sec: number) { this.positionSec = sec; this.seekRequest = { sec, nonce: Date.now() }; },
     /** PlayerController reports candidate success/failure + known duration. */
-    setPlaybackStatus(error: string | null, durationSec?: number) {
+    setPlaybackStatus(
+      error: string | null, durationSec?: number,
+      diagnostics?: string | null,
+    ) {
       this.playbackError = error;
+      // Only overwrite diagnostics when the reporter supplied them (or
+      // the error cleared); a bare error update must not wipe the
+      // copyable detail the controller just recorded.
+      if (diagnostics !== undefined) this.playbackDiagnostics = diagnostics;
+      else if (!error) this.playbackDiagnostics = null;
       if (error) this.playing = false;
       if (durationSec && durationSec > 0) this.durationSec = durationSec;
     },
     requestRetry() {
-      this.retryNonce += 1; this.playbackError = null;
+      this.retryNonce += 1; this.playbackError = null; this.playbackDiagnostics = null;
       this.positionSec = 0; this.playing = true;
     },
     stop() {
       this.queue = []; this.index = -1; this.playing = false;
-      this.positionSec = 0; this.durationSec = 0; this.playbackError = null;
+      this.positionSec = 0; this.durationSec = 0; this.playbackError = null; this.playbackDiagnostics = null;
     },
   },
 });

@@ -13,7 +13,9 @@
  *   touches `window` (tests, SSR).
  */
 import type shaka from 'shaka-player';
-import type { StreamFormat, VideoDetails, VideoSummary } from '@/core/types';
+import type {
+  StreamFormat, StreamManifest, StreamSource, VideoDetails, VideoSummary,
+} from '@/core/types';
 import type { SponsorSegment } from '@/core/extraction';
 import {
   backgroundAudio, mediaActionToCommand, shouldSyncPosition,
@@ -24,9 +26,20 @@ import type {
   PositionSyncMark,
 } from './backgroundAudio';
 import {
-  TuboraNativePlayer, buildNativePlaybackCandidates,
-  isNativePlayerAvailable, toNativeLoadOptions,
+  TuboraNativePlayer, buildAdaptiveDashManifest,
+  buildNativePlaybackCandidates, collectManifests,
+  isNativePlayerAvailable, streamSourceLabel, toNativeLoadOptions,
 } from './nativePlayer';
+import {
+  concisePlaybackError, formatPlaybackDiagnostics,
+} from './diagnostics';
+import type { PlaybackAttemptDiagnostic } from './diagnostics';
+
+export {
+  concisePlaybackError, copyTextToClipboard, dedupeErrorText,
+  formatPlaybackDiagnostics, statusOfError,
+} from './diagnostics';
+export type { PlaybackAttemptDiagnostic } from './diagnostics';
 import type {
   NativeBounds, NativeMediaActionEvent, NativePlaybackCandidate,
   NativePlayerPlugin, NativePlayerState, NativePlayerStateEvent,
@@ -116,12 +129,21 @@ export type CandidateKind = 'hls' | 'dash' | 'muxed' | 'audio' | 'video-only';
 export interface PlaybackCandidate {
   kind: CandidateKind;
   url: string;
-  /** Human label for error/retry UI, e.g. "Proxied 360p", "HLS stream". */
+  /** Human label for error/retry UI, route included when known,
+   *  e.g. "Proxied 360p (Piped)", "HLS (Invidious)". */
   label: string;
   origin: StreamOrigin;
   format?: StreamFormat;
+  /** Route/client that minted the URL (diagnostics + diversity). */
+  source?: StreamSource;
+  headers?: Record<string, string>;
   /** True when this candidate needs Shaka (MSE) rather than plain src. */
   viaShaka: boolean;
+}
+
+function labelled(label: string, source: StreamSource | undefined): string {
+  const name = streamSourceLabel(source);
+  return name && !label.includes(`(${name})`) ? `${label} (${name})` : label;
 }
 
 function codecRank(format: StreamFormat): number {
@@ -163,7 +185,12 @@ export function buildPlaybackCandidates(
     out.push(c);
   };
   const fmtCandidate = (kind: CandidateKind, f: StreamFormat, label: string) =>
-    push({ kind, url: f.url, label, origin: classifyStreamUrl(f.url), format: f, viaShaka: false });
+    push({
+      kind, url: f.url, label: labelled(label, f.source),
+      origin: classifyStreamUrl(f.url), format: f, viaShaka: false,
+      ...(f.source ? { source: f.source } : {}),
+      ...(f.headers ? { headers: f.headers } : {}),
+    });
 
   const muxed = formats.filter((f) => f.hasAudio && f.hasVideo)
     .sort((a, b) => originRank(a.url) - originRank(b.url)
@@ -178,35 +205,63 @@ export function buildPlaybackCandidates(
     .sort((a, b) => originRank(a.url) - originRank(b.url)
       || codecRank(a) - codecRank(b)
       || (b.bitrate ?? 0) - (a.bitrate ?? 0));
-  const hls = details.hlsManifestUrl;
-  const dash = details.dashManifestUrl;
-  const manifestCandidate = (kind: 'hls' | 'dash', url: string | undefined, viaShaka: boolean) => {
-    if (!url) return;
+  const manifests = collectManifests(details);
+  const manifestCandidate = (m: StreamManifest, viaShaka: boolean) => {
     push({
-      kind, url, viaShaka, origin: classifyStreamUrl(url),
-      label: kind === 'hls' ? 'HLS stream' : 'DASH stream',
+      kind: m.kind, url: m.url, viaShaka, origin: classifyStreamUrl(m.url),
+      label: labelled(m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source)
+        .replace('HLS stream (', 'HLS (').replace('DASH stream (', 'DASH ('),
+      ...(m.source ? { source: m.source } : {}),
+      ...(m.headers ? { headers: m.headers } : {}),
     });
   };
+  const hlsManifests = manifests.filter((m) => m.kind === 'hls');
 
   if (opts.audioOnly) {
     for (const f of audio) fmtCandidate('audio', f, `Audio ${f.qualityLabel ?? ''}`.trim());
     for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
     for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
-    if (opts.nativeHls) manifestCandidate('hls', hls, false);
+    if (opts.nativeHls) {
+      for (const m of hlsManifests) manifestCandidate(m, false);
+    }
     for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
-    return out.slice(0, 8);
+    return out.slice(0, 10);
   }
 
-  if (opts.nativeHls) manifestCandidate('hls', hls, false);
+  if (opts.nativeHls) {
+    // Every route's HLS, iOS then Invidious first (diversity order is
+    // the order collectManifests/merge preserved, best HLS first).
+    const rank = (m: StreamManifest) => m.source === 'ios' ? 0
+      : m.source === 'invidious' ? 1 : 2;
+    for (const m of [...hlsManifests].sort((a, b) => rank(a) - rank(b))) {
+      manifestCandidate(m, false);
+    }
+  }
   for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
   for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
   // Shaka only where manifest+segments are plausibly fetchable: proxied
-  // manifests first, CORS-suspect googlevideo/data manifests after.
-  const shakaManifests = [dash, hls].filter((u): u is string => Boolean(u))
-    .sort((a, b) => originRank(a) - originRank(b));
-  for (const url of shakaManifests) {
-    if (url === hls && opts.nativeHls) continue; // already the native candidate
-    manifestCandidate(url === dash ? 'dash' : 'hls', url, true);
+  // manifests (Invidious/Piped) first, CORS-suspect googlevideo/data
+  // manifests after. Every route's manifest is a candidate.
+  const shakaManifests = [...manifests]
+    .sort((a, b) => originRank(a.url) - originRank(b.url));
+  for (const m of shakaManifests) {
+    if (m.kind === 'hls' && opts.nativeHls) continue; // native candidate
+    manifestCandidate(m, true);
+  }
+  // Adaptive-only (a Short with no muxed/HLS): pair audio+video in a
+  // generated DASH manifest for Shaka instead of silent video-only.
+  if (!muxed.length && !manifests.length) {
+    const generated = buildAdaptiveDashManifest(formats, {
+      durationSec: details.durationSec, maxHeight,
+    });
+    if (generated) {
+      push({
+        kind: 'dash', url: generated.url, viaShaka: true, origin: 'data',
+        label: labelled('DASH adaptive', generated.source),
+        ...(generated.source ? { source: generated.source } : {}),
+        ...(generated.headers ? { headers: generated.headers } : {}),
+      });
+    }
   }
   for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
   const videoOnly = formats.filter((f) => f.hasVideo && !f.hasAudio)
@@ -217,7 +272,7 @@ export function buildPlaybackCandidates(
   for (const f of videoOnly.slice(0, 2)) {
     fmtCandidate('video-only', f, `Video-only ${f.qualityLabel ?? ''} (no audio)`.trim());
   }
-  return out.slice(0, 8);
+  return out.slice(0, 10);
 }
 
 /** How long a candidate gets to reach canplay before we try the next. */
@@ -615,7 +670,11 @@ export class PlayerController {
   private nativeStopped = false;
   private nativeEndedHandled = false;
   private nativeCandidates: NativePlaybackCandidate[] = [];
-  private nativeFailures: string[] = [];
+  private nativeFailures: PlaybackAttemptDiagnostic[] = [];
+  /** Diagnostics text for the last failure (Copy diagnostics UI). */
+  private lastDiagnostics: string | null = null;
+  /** Overlay hidden for a sheet (comments) while bounds sync continues. */
+  private overlaySheetHidden = false;
   private lastLoadOptions: LoadOptions = {};
   private boundsInterval: ReturnType<typeof setInterval> | null = null;
   private boundsDetachFns: (() => void)[] = [];
@@ -763,7 +822,15 @@ export class PlayerController {
     }));
     sub(this.nativePlugin.addListener('candidateFailed', (event) => {
       if (!this.isNativeOwner) return;
-      this.nativeFailures.push(`${event.label}: ${event.error}`);
+      const candidate = this.nativeCandidates[event.index];
+      this.nativeFailures.push({
+        label: event.label,
+        source: event.source ?? candidate?.source,
+        kind: candidate?.kind,
+        origin: candidate?.origin,
+        url: candidate?.url,
+        error: event.error,
+      });
       this.emitStatusEvent(null, `${event.label} failed — trying next stream`);
     }));
   }
@@ -812,11 +879,18 @@ export class PlayerController {
       // During load() the rejection path reports with the candidate
       // summary; this branch is for post-load total failure.
       if (!this.nativeLoading) {
-        const error = new Error(event.error || 'Native playback failed.');
+        const attempts = this.attemptDiagnostics();
+        const error = new Error(concisePlaybackError(
+          event.error || 'Native playback failed.', attempts));
+        this.lastDiagnostics = formatPlaybackDiagnostics({
+          videoId: this.details?.id, title: this.details?.title,
+          message: event.error, attempts,
+        });
         this.nativeLoaded = false;
         this.hideNativeOverlay();
-        this.reportStatus(error.message, durationSec || undefined);
-        this.emitStatusEvent(error.message, null);
+        this.reportStatus(error.message, durationSec || undefined,
+          this.lastDiagnostics);
+        this.emitStatusEvent(error.message, null, this.lastDiagnostics);
         this.callbacks.onStateChange?.(false);
         this.callbacks.onError?.(error);
       }
@@ -883,7 +957,7 @@ export class PlayerController {
   private syncNativeBounds(force = false): void {
     if (!this.isNativeOwner) { this.stopBoundsSync(); return; }
     let bounds: NativeBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
-    if (!this.overlaySuppressed && this.video
+    if (!this.overlaySuppressed && !this.overlaySheetHidden && this.video
       && typeof window !== 'undefined') {
       try {
         const rect = this.video.getBoundingClientRect();
@@ -957,6 +1031,66 @@ export class PlayerController {
       void this.nativePlugin.setBounds(this.lastBounds)
         .catch(() => undefined);
     }
+  }
+
+  /**
+   * Show/hide the overlay for a sheet (comments) without stopping
+   * bounds sync or playback: hiding keeps the last bounds, showing
+   * restores the video in place — no scrolling the stage offscreen.
+   */
+  setOverlayVisible(visible: boolean): void {
+    if (!this.isNativeMode) return;
+    this.overlaySheetHidden = !visible;
+    if (this.isNativeOwner) {
+      void this.nativePlugin.setOverlayVisible?.({ visible })
+        .catch(() => undefined);
+    }
+    if (visible && !this.overlaySuppressed) this.syncNativeBounds(true);
+    else if (!visible && this.isNativeOwner) {
+      void this.nativePlugin.setBounds(
+        { x: 0, y: 0, width: 0, height: 0, visible: false })
+        .catch(() => undefined);
+      this.lastBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+    }
+  }
+
+  /** Copyable diagnostics for the last playback failure, if any. */
+  get playbackDiagnostics(): string | null { return this.lastDiagnostics; }
+
+  /** Candidate attempts with recorded failures, for diagnostics. */
+  private attemptDiagnostics(): PlaybackAttemptDiagnostic[] {
+    const failed = new Map(this.nativeFailures.map((f) => [f.label, f]));
+    const pool = this.nativeCandidates.length
+      ? this.nativeCandidates.map((c) => ({
+        label: c.label, source: c.source, kind: c.kind,
+        origin: c.origin, url: c.url,
+      }))
+      : this.candidates.map((c) => ({
+        label: c.label, source: c.source, kind: c.kind,
+        origin: c.origin, url: c.url,
+      }));
+    if (!pool.length) return this.nativeFailures;
+    return pool.map((c) => {
+      const failure = failed.get(c.label);
+      return {
+        ...c,
+        source: c.source ?? failure?.source,
+        error: failure?.error,
+      };
+    });
+  }
+
+  private noCandidateDiagnostics(details: VideoDetails, message: string): string {
+    const sources = [...new Set(details.formats.map((f) => f.source ?? 'unknown'))];
+    const manifestSources = [...new Set(
+      collectManifests(details).map((m) => `${m.kind}:${m.source ?? 'unknown'}`))];
+    return formatPlaybackDiagnostics({
+      videoId: details.id, title: details.title, message, attempts: [],
+      notes: [
+        `formats: ${details.formats.length} (sources: ${sources.join(', ') || 'none'})`,
+        `manifests: ${manifestSources.join(', ') || 'none'}`,
+      ],
+    });
   }
 
   /**
@@ -1099,6 +1233,7 @@ export class PlayerController {
     const audioOnly = opts.audioOnly ?? false;
     // Duration is known from metadata right away; don't wait for the
     // element (music UI showed --:-- until/unless a stream loaded).
+    this.lastDiagnostics = null;
     this.reportStatus(null, details.durationSec);
     this.callbacks.onPosition?.(startAt, details.durationSec ?? 0);
     if (this.isNativeMode) {
@@ -1113,11 +1248,13 @@ export class PlayerController {
     });
     if (!this.candidates.length) {
       const error = new Error('No playable stream was returned for this video.');
-      this.reportStatus(error.message, details.durationSec);
+      this.lastDiagnostics = this.noCandidateDiagnostics(details, error.message);
+      this.reportStatus(error.message, details.durationSec, this.lastDiagnostics);
+      this.emitStatusEvent(error.message, null, this.lastDiagnostics);
       throw error;
     }
 
-    const failures: string[] = [];
+    const failures: PlaybackAttemptDiagnostic[] = [];
     this.loadingCandidate = true;
     try {
       for (let i = 0; i < this.candidates.length; i += 1) {
@@ -1130,14 +1267,22 @@ export class PlayerController {
           this.emitStatusEvent(null, candidate);
           break;
         } catch (err) {
-          failures.push(
-            `${candidate.label}: ${err instanceof Error ? err.message : String(err)}`);
+          failures.push({
+            label: candidate.label, source: candidate.source,
+            kind: candidate.kind, origin: candidate.origin, url: candidate.url,
+            error: err instanceof Error ? err.message : String(err),
+          });
           if (i === this.candidates.length - 1) {
-            const error = new Error(
-              `Couldn't play this ${audioOnly ? 'track' : 'video'} — every stream failed. `
-              + failures.join('; '));
-            this.reportStatus(error.message, details.durationSec);
-            this.emitStatusEvent(error.message, null);
+            const raw = `Couldn't play this ${audioOnly ? 'track' : 'video'} `
+              + '— every stream failed.';
+            const error = new Error(concisePlaybackError(raw, failures));
+            this.lastDiagnostics = formatPlaybackDiagnostics({
+              videoId: details.id, title: details.title,
+              message: raw, attempts: failures,
+            });
+            this.reportStatus(error.message, details.durationSec,
+              this.lastDiagnostics);
+            this.emitStatusEvent(error.message, null, this.lastDiagnostics);
             this.callbacks.onError?.(error);
             throw error;
           }
@@ -1182,6 +1327,9 @@ export class PlayerController {
     this.nativeEndedHandled = false;
     this.nativeFailures = [];
     this.overlaySuppressed = false;
+    this.overlaySheetHidden = false;
+    void this.nativePlugin.setOverlayVisible?.({ visible: true })
+      .catch(() => undefined);
     this.nativeState = {
       state: 'buffering', positionMs: startAt * 1000,
       durationMs: (details.durationSec ?? 0) * 1000, candidateIndex: -1,
@@ -1193,15 +1341,18 @@ export class PlayerController {
     this.candidates = this.nativeCandidates.map((c) => ({
       kind: c.kind === 'progressive' ? 'muxed' : c.kind,
       url: c.url, label: c.label, origin: c.origin, viaShaka: false,
+      ...(c.source ? { source: c.source } : {}),
+      ...(c.headers ? { headers: c.headers } : {}),
     }));
     this.candidateIndex = -1;
     if (!this.nativeCandidates.length) {
       const error = new Error(
         `No playable stream was returned for this ${audioOnly ? 'track' : 'video'} `
         + '(no muxed/audio format or manifest the native player can use).');
+      this.lastDiagnostics = this.noCandidateDiagnostics(details, error.message);
       this.hideNativeOverlay();
-      this.reportStatus(error.message, details.durationSec);
-      this.emitStatusEvent(error.message, null);
+      this.reportStatus(error.message, details.durationSec, this.lastDiagnostics);
+      this.emitStatusEvent(error.message, null, this.lastDiagnostics);
       this.callbacks.onError?.(error);
       throw error;
     }
@@ -1247,17 +1398,23 @@ export class PlayerController {
       this.syncNativeBounds(true);
     } catch (err) {
       if (generation !== this.loadGeneration || !this.isNativeOwner) return;
-      const summary = this.nativeFailures.length
-        ? ` Tried: ${this.nativeFailures.join('; ')}`
-        : ` Tried: ${this.nativeCandidates.map((c) => c.label).join(', ')}`;
+      // The native rejection already joins every candidate failure;
+      // appending "Tried: <same>" again was the duplicated error wall.
+      // UI gets one concise line; the full detail is diagnostics-only.
       const message = err instanceof Error ? err.message : String(err);
-      const error = new Error(
-        `Couldn't play this ${audioOnly ? 'track' : 'video'} — ${message}.${summary}`);
+      const attempts = this.attemptDiagnostics();
+      const subject = audioOnly ? 'track' : 'video';
+      const error = new Error(concisePlaybackError(
+        `Couldn't play this ${subject} — ${message}`, attempts));
+      this.lastDiagnostics = formatPlaybackDiagnostics({
+        videoId: details.id, title: details.title,
+        message, attempts,
+      });
       this.nativeLoaded = false;
       this.nativeIntent = false;
       this.hideNativeOverlay();
-      this.reportStatus(error.message, details.durationSec);
-      this.emitStatusEvent(error.message, null);
+      this.reportStatus(error.message, details.durationSec, this.lastDiagnostics);
+      this.emitStatusEvent(error.message, null, this.lastDiagnostics);
       this.callbacks.onStateChange?.(false);
       this.callbacks.onError?.(error);
       throw error;
@@ -1372,6 +1529,7 @@ export class PlayerController {
   private emitStatusEvent(
     error: string | null,
     candidate: PlaybackCandidate | string | null,
+    diagnostics: string | null = null,
   ): void {
     try {
       this.video?.dispatchEvent(new CustomEvent('tubora:playback-status', {
@@ -1379,6 +1537,7 @@ export class PlayerController {
           error,
           candidateLabel: typeof candidate === 'string'
             ? candidate : candidate?.label ?? null,
+          diagnostics,
         },
       }));
     } catch { /* non-DOM test doubles */ }
@@ -1391,14 +1550,16 @@ export class PlayerController {
    * controller without callbacks, and core must stay importable in tests
    * without an active Pinia.
    */
-  private reportStatus(error: string | null, durationSec?: number): void {
+  private reportStatus(
+    error: string | null, durationSec?: number, diagnostics?: string | null,
+  ): void {
     void (async () => {
       try {
         const [{ getActivePinia }, { usePlayerStore }] = await Promise.all([
           import('pinia'), import('@/stores/player'),
         ]);
         if (!getActivePinia()) return;
-        usePlayerStore().setPlaybackStatus(error, durationSec);
+        usePlayerStore().setPlaybackStatus(error, durationSec, diagnostics);
       } catch { /* store unavailable (tests/SSR): element event still fired */ }
     })();
   }

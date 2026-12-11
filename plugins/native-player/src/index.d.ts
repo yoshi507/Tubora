@@ -6,6 +6,11 @@ export interface NativePlaybackCandidate {
   url: string;
   kind: NativeCandidateKind;
   label: string;
+  /** Route/client that minted the URL (diagnostics). */
+  source?: string;
+  /** Per-candidate request headers (e.g. iOS YouTube User-Agent),
+   *  applied to this candidate's manifest/segment/media requests. */
+  headers?: Record<string, string>;
 }
 
 export interface NativeLoadOptions {
@@ -40,6 +45,7 @@ export interface CandidateFailedEvent {
   index: number;
   label: string;
   error: string;
+  source?: string;
 }
 
 export interface NativeMediaActionEvent {
@@ -65,6 +71,9 @@ export interface TuboraNativePlayerPlugin {
   setMuted(options: { muted: boolean }): Promise<void>;
   setLoop(options: { loop: boolean }): Promise<void>;
   setBounds(bounds: NativeBounds): Promise<void>;
+  /** Show/hide overlay independently of bounds (comments sheet);
+   *  bounds updates do not override a hidden overlay. */
+  setOverlayVisible(options: { visible: boolean }): Promise<void>;
   stop(): Promise<void>;
   getState(): Promise<NativePlayerSnapshot>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
@@ -83,6 +92,10 @@ export interface TuboraNativePlayerPlugin {
   addListener(
     eventName: 'tap',
     listenerFunc: () => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'swipe',
+    listenerFunc: (event: { direction: 'next' | 'previous' }) => void,
   ): Promise<PluginListenerHandle>;
 }
 

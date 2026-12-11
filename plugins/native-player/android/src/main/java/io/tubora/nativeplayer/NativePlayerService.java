@@ -26,6 +26,7 @@ import androidx.media3.common.Player;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.session.MediaSession;
@@ -33,7 +34,10 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -74,8 +78,9 @@ public class NativePlayerService extends Service {
     /** Continuous mid-playback buffering longer than this falls through. */
     private static final long BUFFERING_STALL_TIMEOUT_MS = 20_000;
     private static final long TICK_MS = 500;
-    // googlevideo answers 403 to unknown user agents on some routes; a
-    // mainstream Android Chrome UA is what the extracted URLs were minted for.
+    // Default UA when a candidate carries no headers of its own. Candidates
+    // minted by another client (e.g. iOS) carry that client's UA in their
+    // per-candidate headers, applied in tryCandidate().
     private static final String USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
             + "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
@@ -91,12 +96,59 @@ public class NativePlayerService extends Service {
         final String url;
         final String kind; // hls | dash | progressive | audio
         final String label;
+        /** Route/client that minted the URL (diagnostics). */
+        final String source;
+        /** Per-candidate request headers (allowlisted, may be empty). */
+        final Map<String, String> headers;
 
-        Candidate(String url, String kind, String label) {
+        Candidate(
+            String url, String kind, String label, String source,
+            Map<String, String> headers
+        ) {
             this.url = url;
             this.kind = kind;
             this.label = label;
+            this.source = source;
+            this.headers = headers;
         }
+    }
+
+    /**
+     * Parse a candidate's headers object, keeping only headers a stream
+     * route legitimately needs. Anything else from JS is dropped rather
+     * than forwarded to googlevideo/instance hosts.
+     */
+    private static Map<String, String> parseHeaders(JSONObject item) {
+        Map<String, String> headers = new HashMap<>();
+        JSONObject raw = item.optJSONObject("headers");
+        if (raw == null) {
+            return headers;
+        }
+        Iterator<String> keys = raw.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            String value = raw.optString(key, "");
+            if (value.isEmpty()) {
+                continue;
+            }
+            switch (key.toLowerCase(java.util.Locale.ROOT)) {
+                case "user-agent":
+                    headers.put("User-Agent", value);
+                    break;
+                case "referer":
+                    headers.put("Referer", value);
+                    break;
+                case "origin":
+                    headers.put("Origin", value);
+                    break;
+                case "accept-language":
+                    headers.put("Accept-Language", value);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return headers;
     }
 
     /** Parsed `load()` payload (shared by the direct and intent paths). */
@@ -126,7 +178,9 @@ public class NativePlayerService extends Service {
                 }
                 String kind = item.optString("kind", "progressive");
                 String label = item.optString("label", kind);
-                request.candidates.add(new Candidate(url, kind, label));
+                String source = item.optString("source", "");
+                request.candidates.add(new Candidate(
+                    url, kind, label, source, parseHeaders(item)));
             }
         }
         request.startPositionMs = Math.max(0, data.optLong("startPositionMs", 0));
@@ -589,7 +643,25 @@ public class NativePlayerService extends Service {
         } else if ("dash".equals(candidate.kind)) {
             item.setMimeType(MimeTypes.APPLICATION_MPD);
         }
-        player.setMediaItem(item.build(), positionMs);
+        // Per-candidate headers: rebuild the HTTP data-source factory for
+        // this attempt so the manifest, its segments and the media itself
+        // all carry the headers of the route that minted the URL (e.g.
+        // the iOS YouTube UA for iOS-minted streams). The next candidate
+        // gets its own factory, so headers never leak across routes.
+        Map<String, String> requestProperties = new HashMap<>(candidate.headers);
+        String userAgent = requestProperties.remove("User-Agent");
+        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent != null ? userAgent : USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(15_000);
+        if (!requestProperties.isEmpty()) {
+            httpFactory.setDefaultRequestProperties(requestProperties);
+        }
+        MediaSource mediaSource = new DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(new DefaultDataSource.Factory(this, httpFactory))
+            .createMediaSource(item.build());
+        player.setMediaSource(mediaSource, positionMs);
         player.prepare();
         player.setPlayWhenReady(autoplay);
         emitState();
@@ -612,7 +684,7 @@ public class NativePlayerService extends Service {
         Candidate failed = candidates.get(candidateIndex);
         failures.add(failed.label + ": " + reason);
         TuboraNativePlayerPlugin.dispatchCandidateFailed(
-            candidateIndex, failed.label, reason);
+            candidateIndex, failed.label, reason, failed.source);
         // Preserve where playback actually got to; never rewind past the
         // requested start if the candidate died before the seek landed.
         long position = Math.max(

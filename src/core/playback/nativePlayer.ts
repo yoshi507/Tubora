@@ -15,7 +15,11 @@
  */
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
-import type { StreamFormat, VideoDetails } from '@/core/types';
+import type {
+  StreamFormat, StreamManifest, StreamSource, VideoDetails,
+} from '@/core/types';
+
+export type { StreamManifest, StreamSource };
 
 export type { PluginListenerHandle };
 
@@ -28,10 +32,16 @@ export type NativeCandidateKind = 'hls' | 'dash' | 'progressive' | 'audio';
 export interface NativePlaybackCandidate {
   url: string;
   kind: NativeCandidateKind;
-  /** Human label for error/retry UI, e.g. "Proxied 360p", "HLS stream". */
+  /** Human label for error/retry UI, route included when known,
+   *  e.g. "AAC 131kbps (iOS)", "HLS (Invidious)", "Proxied 360p". */
   label: string;
   /** Where the URL is served from (diagnostics; native side ignores it). */
   origin: StreamOrigin;
+  /** Route/client that minted the URL (diagnostics + diversity order). */
+  source?: StreamSource;
+  /** Per-candidate request headers, applied natively to the manifest /
+   *  segment / media requests of this candidate only. */
+  headers?: Record<string, string>;
 }
 
 export type StreamOrigin =
@@ -71,6 +81,8 @@ export interface CandidateFailedEvent {
   index: number;
   label: string;
   error: string;
+  /** Route/client of the failed candidate, when known. */
+  source?: StreamSource;
 }
 
 export type NativeMediaAction =
@@ -109,6 +121,14 @@ export interface NativePlayerPlugin {
   setLoop(options: { loop: boolean }): Promise<void>;
   /** Position/hide the video overlay. `visible:false` keeps audio playing. */
   setBounds(bounds: NativeBounds): Promise<void>;
+  /**
+   * Show/hide the overlay independently of bounds (comments sheet open):
+   * hiding keeps playback + the last bounds, so showing restores the
+   * overlay in place without the page scrolling the stage offscreen.
+   * Bounds updates do not override a hidden overlay until this is
+   * called with `visible:true`.
+   */
+  setOverlayVisible(options: { visible: boolean }): Promise<void>;
   /** Stop playback, remove the overlay and the foreground service. */
   stop(): Promise<void>;
   getState(): Promise<NativePlayerSnapshot>;
@@ -234,29 +254,172 @@ export interface BuildNativeCandidatesOptions {
   /** Cap muxed height preference (default 1080). Higher formats are not
    *  excluded, just deprioritised below within-cap ones. */
   maxHeight?: number;
-  /** Maximum candidates returned (default 8). */
+  /** Maximum candidates returned (default 10). */
   maxCandidates?: number;
+}
+
+/** Display name for a stream source, for candidate labels. */
+export function streamSourceLabel(source: StreamSource | undefined): string {
+  switch (source) {
+    case 'ios': return 'iOS';
+    case 'web': return 'Web';
+    case 'android': return 'Android';
+    case 'tv': return 'TV';
+    case 'web-embedded': return 'Web embedded';
+    case 'invidious': return 'Invidious';
+    case 'piped': return 'Piped';
+    case 'local': return 'Local';
+    default: return '';
+  }
+}
+
+function withSource(label: string, source: StreamSource | undefined): string {
+  const name = streamSourceLabel(source);
+  return name && !label.includes(`(${name})`) ? `${label} (${name})` : label;
+}
+
+/**
+ * Every manifest a details object carries: the tagged `manifests` list
+ * plus the legacy single fields (untagged) when not already present.
+ * De-duplicated by URL; route diversity is preserved (iOS HLS and
+ * Invidious HLS are different routes, never collapsed into one).
+ */
+export function collectManifests(
+  details: Pick<VideoDetails, 'manifests' | 'hlsManifestUrl' | 'dashManifestUrl'>,
+): StreamManifest[] {
+  const out: StreamManifest[] = [];
+  const seen = new Set<string>();
+  const push = (m: StreamManifest) => {
+    if (!m.url || seen.has(m.url)) return;
+    seen.add(m.url);
+    out.push(m);
+  };
+  for (const m of details.manifests ?? []) push(m);
+  if (details.hlsManifestUrl) push({ url: details.hlsManifestUrl, kind: 'hls' });
+  if (details.dashManifestUrl) push({ url: details.dashManifestUrl, kind: 'dash' });
+  return out;
+}
+
+function escapeXml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function mimeAndCodecs(mimeType: string): { mime: string; codecs?: string } {
+  const [mime, ...params] = mimeType.split(';').map((x) => x.trim());
+  const codecParam = params.find((x) => x.toLowerCase().startsWith('codecs='));
+  const codecs = codecParam
+    ?.slice('codecs='.length).replace(/^"|"$/g, '') || undefined;
+  return { mime: mime || 'application/octet-stream', codecs };
+}
+
+function dashDataUrl(xml: string): string {
+  const bytes = new TextEncoder().encode(xml);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:application/dash+xml;base64,${btoa(binary)}`;
+}
+
+/**
+ * Generate a DASH manifest (data URL) pairing the best adaptive
+ * video-only + audio-only formats, preferring a same-source pair so the
+ * per-candidate headers fit both segment URLs. This is what saves a
+ * Short whose routes returned only adaptive formats with no HLS/muxed:
+ * ExoPlayer plays the paired tracks instead of "no playable stream".
+ * SegmentBase with no index range = one segment per Representation
+ * (the whole file, range-served); seeking is coarse but playback works.
+ * Returns null when no audio+video pair exists.
+ */
+export function buildAdaptiveDashManifest(
+  formats: StreamFormat[],
+  opts: { durationSec?: number; maxHeight?: number } = {},
+): { url: string; source?: StreamSource; headers?: Record<string, string> } | null {
+  const maxHeight = opts.maxHeight ?? 1080;
+  const usable = formats.filter((f) => f.url && isNativeLoadable(f.url));
+  const videos = usable.filter((f) => f.hasVideo && !f.hasAudio)
+    .sort((a, b) => {
+      const capA = (heightOf(a) || 720) <= maxHeight ? 0 : 1;
+      const capB = (heightOf(b) || 720) <= maxHeight ? 0 : 1;
+      return capA - capB || codecRank(a) - codecRank(b)
+        || Math.min(heightOf(b) || 720, maxHeight)
+          - Math.min(heightOf(a) || 720, maxHeight)
+        || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+    });
+  const audios = usable.filter((f) => f.hasAudio && !f.hasVideo)
+    .sort((a, b) => codecRank(a) - codecRank(b)
+      || (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  if (!videos.length || !audios.length) return null;
+  // Same-source pair first (headers/route binding fit both tracks),
+  // then the best of each regardless of source.
+  let video = videos[0];
+  let audio = audios[0];
+  outer: for (const v of videos) {
+    for (const a of audios) {
+      if (v.source && v.source === a.source) { video = v; audio = a; break outer; }
+    }
+  }
+  const representation = (f: StreamFormat, id: string) => {
+    const { mime, codecs } = mimeAndCodecs(f.mimeType);
+    const attrs = [
+      `id="${id}"`,
+      `mimeType="${escapeXml(mime)}"`,
+      codecs ? `codecs="${escapeXml(codecs)}"` : '',
+      `bandwidth="${Math.max(1, Math.round(f.bitrate ?? 800_000))}"`,
+      f.width ? `width="${f.width}"` : '',
+      f.height ? `height="${f.height}"` : '',
+    ].filter(Boolean).join(' ');
+    return `<AdaptationSet mimeType="${escapeXml(mime)}" `
+      + `contentType="${f.hasVideo ? 'video' : 'audio'}" `
+      + `segmentAlignment="true"><Representation ${attrs}>`
+      + `<BaseURL>${escapeXml(f.url)}</BaseURL><SegmentBase/>`
+      + `</Representation></AdaptationSet>`;
+  };
+  const duration = opts.durationSec && opts.durationSec > 0
+    ? ` mediaPresentationDuration="PT${Math.round(opts.durationSec)}S"` : '';
+  const xml = '<?xml version="1.0" encoding="UTF-8"?>'
+    + `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"${duration} `
+    + 'minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">'
+    + `<Period>${representation(video, 'v')}${representation(audio, 'a')}</Period></MPD>`;
+  const source = video.source ?? audio.source;
+  const headers = video.headers ?? audio.headers;
+  return {
+    url: dashDataUrl(xml),
+    ...(source ? { source } : {}),
+    ...(headers ? { headers } : {}),
+  };
 }
 
 /**
  * Ordered native candidates for `details`, most-likely-to-work first. The
  * native side walks this list on error/stall, preserving position.
  *
- * Video: HLS manifest -> proxied muxed -> direct muxed -> DASH manifest ->
- * LBRY muxed. Adaptive (separate audio+video) streams are only ever reached
- * through the DASH manifest, which pairs the tracks — a video-only
- * progressive format (no audio track) is NEVER a candidate.
+ * Diversity first: stream URLs can be bound to the client/network that
+ * minted them (a 403 on every iOS-minted AAC says nothing about the
+ * Invidious HLS route), so the head of the list interleaves routes
+ * instead of stacking near-identical formats from one route:
  *
- * Audio: audio formats (AAC/m4a first) -> proxied muxed -> direct muxed ->
- * HLS -> DASH (video track disabled natively) -> LBRY muxed.
+ * Video: iOS HLS -> Invidious HLS -> proxied muxed -> direct muxed ->
+ * DASH (incl. a generated adaptive-pair manifest when that is all a
+ * Short returned) -> other manifests -> remaining muxed -> LBRY.
+ * A video-only progressive format is NEVER a candidate on its own.
+ *
+ * Audio: iOS AAC -> Invidious audio -> Piped audio -> HLS (video track
+ * disabled natively) -> proxied muxed -> remaining audio interleaved by
+ * route -> direct muxed -> DASH -> LBRY.
  */
 export function buildNativePlaybackCandidates(
-  details: Pick<VideoDetails, 'formats' | 'hlsManifestUrl' | 'dashManifestUrl'>,
+  details: Pick<VideoDetails,
+    'formats' | 'manifests' | 'hlsManifestUrl' | 'dashManifestUrl' | 'durationSec'>,
   opts: BuildNativeCandidatesOptions = {},
 ): NativePlaybackCandidate[] {
   const maxHeight = opts.maxHeight ?? 1080;
   const formats = (details.formats ?? []).filter(
     (f) => f.url && isNativeLoadable(f.url));
+  const manifests = collectManifests(details)
+    .filter((m) => isNativeLoadable(m.url));
   const out: NativePlaybackCandidate[] = [];
   const seen = new Set<string>();
   const push = (c: NativePlaybackCandidate) => {
@@ -265,21 +428,34 @@ export function buildNativePlaybackCandidates(
     out.push(c);
   };
   const pushFormat = (f: StreamFormat, label: string) => push({
-    url: f.url, kind: kindForFormat(f), label,
+    url: f.url, kind: kindForFormat(f), label: withSource(label, f.source),
     origin: classifyNativeStreamUrl(f.url),
+    ...(f.source ? { source: f.source } : {}),
+    ...(f.headers ? { headers: f.headers } : {}),
   });
-  const pushManifest = (kind: 'hls' | 'dash', url: string | undefined) => {
-    if (!url || !isNativeLoadable(url)) return;
-    push({
-      url, kind, origin: classifyNativeStreamUrl(url),
-      label: kind === 'hls' ? 'HLS stream' : 'DASH stream',
-    });
+  const pushManifest = (m: StreamManifest) => push({
+    url: m.url, kind: m.kind, origin: classifyNativeStreamUrl(m.url),
+    label: withSource(m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source)
+      .replace('HLS stream (', 'HLS (').replace('DASH stream (', 'DASH ('),
+    ...(m.source ? { source: m.source } : {}),
+    ...(m.headers ? { headers: m.headers } : {}),
+  });
+  const manifestsOf = (kind: 'hls' | 'dash', source?: StreamSource) =>
+    manifests.filter((m) => m.kind === kind
+      && (source === undefined || m.source === source));
+  // Head HLS routes: iOS and Invidious both (different routes), or —
+  // when neither is present — the single best other HLS (untagged
+  // legacy manifests still lead, as before tagging existed).
+  const hlsHead = (): StreamManifest[] => {
+    const head = [...manifestsOf('hls', 'ios'),
+      ...manifestsOf('hls', 'invidious')];
+    if (head.length) return head;
+    const rest = manifestsOf('hls');
+    return rest.length ? [rest[0]] : [];
   };
 
   const byBitrate = (a: StreamFormat, b: StreamFormat) =>
     (b.bitrate ?? 0) - (a.bitrate ?? 0);
-  // Muxed: within-cap heights first (best first), then codec, then bitrate.
-  // Origin grouping is applied by the caller (proxied before direct).
   const muxedSort = (a: StreamFormat, b: StreamFormat) => {
     const ha = heightOf(a);
     const hb = heightOf(b);
@@ -298,37 +474,96 @@ export function buildNativePlaybackCandidates(
       .includes(classifyNativeStreamUrl(f.url))).sort(muxedSort);
   const lbryMuxed = muxed
     .filter((f) => classifyNativeStreamUrl(f.url) === 'lbry').sort(muxedSort);
-  const pushMuxed = () => {
+  const audioSort = (a: StreamFormat, b: StreamFormat) =>
+    codecRank(a) - codecRank(b)
+    || originRank(a.url) - originRank(b.url) || byBitrate(a, b);
+  const audio = formats.filter((f) => f.hasAudio && !f.hasVideo).sort(audioSort);
+  const audioLabel = (f: StreamFormat) => {
+    const kbps = f.bitrate ? ` ${Math.round(f.bitrate / 1000)}kbps` : '';
+    const codec = codecRank(f) === 0 ? 'AAC' : codecRank(f) === 1 ? 'Opus' : 'Audio';
+    return `${codec}${kbps}`.trim();
+  };
+  /** Best remaining audio from each route, in route order (diversity). */
+  const pushAudioRoundRobin = (pool: StreamFormat[]) => {
+    const routes: (StreamSource | undefined)[] = [
+      'ios', 'invidious', 'piped', 'web', 'android', 'tv', 'local', undefined,
+    ];
+    const queues = routes.map((route) =>
+      pool.filter((f) => (f.source ?? undefined) === route));
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const queue of queues) {
+        const next = queue.find((f) => !seen.has(f.url));
+        if (next) { pushFormat(next, audioLabel(next)); progressed = true; }
+      }
+    }
+  };
+  const pushGeneratedDash = () => {
+    if (opts.audioOnly) return;
+    const generated = buildAdaptiveDashManifest(formats, {
+      durationSec: details.durationSec, maxHeight,
+    });
+    if (!generated) return;
+    // An existing DASH from the same route already pairs these tracks;
+    // a generated one only adds diversity when its route differs (or
+    // there is no DASH at all — the adaptive-only Short case).
+    const dashSources = new Set(manifestsOf('dash').map((m) => m.source));
+    if (dashSources.size && dashSources.has(generated.source)) return;
+    push({
+      url: generated.url, kind: 'dash', origin: 'data',
+      label: withSource('DASH adaptive', generated.source),
+      ...(generated.source ? { source: generated.source } : {}),
+      ...(generated.headers ? { headers: generated.headers } : {}),
+    });
+  };
+
+  if (opts.audioOnly) {
+    // Head: best audio per diverse route, then HLS, then proxied muxed.
+    const headRoutes: StreamSource[] = ['ios', 'invidious', 'piped'];
+    let headPushed = 0;
+    for (const route of headRoutes) {
+      const best = audio.find((f) => f.source === route);
+      if (best) { pushFormat(best, audioLabel(best)); headPushed += 1; }
+    }
+    if (!headPushed && audio.length) pushFormat(audio[0], audioLabel(audio[0]));
+    for (const m of hlsHead()) pushManifest(m);
+    if (proxiedMuxed.length) {
+      pushFormat(proxiedMuxed[0], `Proxied ${proxiedMuxed[0].qualityLabel ?? 'video'}`);
+    }
+    // Then everything else, still interleaved by route.
+    pushAudioRoundRobin(audio);
     for (const f of proxiedMuxed) {
       pushFormat(f, `Proxied ${f.qualityLabel ?? 'video'}`);
     }
     for (const f of directMuxed) {
       pushFormat(f, `Direct ${f.qualityLabel ?? 'video'}`);
     }
-  };
-
-  if (opts.audioOnly) {
-    const audio = formats
-      .filter((f) => f.hasAudio && !f.hasVideo)
-      .sort((a, b) => codecRank(a) - codecRank(b)
-        || originRank(a.url) - originRank(b.url) || byBitrate(a, b));
-    for (const f of audio) {
-      const kbps = f.bitrate ? ` ${Math.round(f.bitrate / 1000)}kbps` : '';
-      const codec = codecRank(f) === 0 ? 'AAC' : codecRank(f) === 1 ? 'Opus' : 'Audio';
-      pushFormat(f, `${codec}${kbps}`.trim());
-    }
-    pushMuxed();
-    pushManifest('hls', details.hlsManifestUrl);
-    pushManifest('dash', details.dashManifestUrl);
+    for (const m of manifestsOf('hls')) pushManifest(m);
+    for (const m of manifestsOf('dash')) pushManifest(m);
     for (const f of lbryMuxed) pushFormat(f, 'LBRY stream');
   } else {
-    pushManifest('hls', details.hlsManifestUrl);
-    pushMuxed();
-    pushManifest('dash', details.dashManifestUrl);
+    for (const m of hlsHead()) pushManifest(m);
+    if (proxiedMuxed.length) {
+      pushFormat(proxiedMuxed[0], `Proxied ${proxiedMuxed[0].qualityLabel ?? 'video'}`);
+    }
+    if (directMuxed.length) {
+      pushFormat(directMuxed[0], `Direct ${directMuxed[0].qualityLabel ?? 'video'}`);
+    }
+    for (const m of manifestsOf('dash')) pushManifest(m);
+    pushGeneratedDash();
+    for (const m of manifestsOf('hls')) pushManifest(m);
+    for (const f of proxiedMuxed) {
+      pushFormat(f, `Proxied ${f.qualityLabel ?? 'video'}`);
+    }
+    for (const f of directMuxed) {
+      pushFormat(f, `Direct ${f.qualityLabel ?? 'video'}`);
+    }
     for (const f of lbryMuxed) pushFormat(f, 'LBRY stream');
-    // Deliberately no video-only formats: silent video is not a fallback.
+    // Deliberately no video-only formats on their own: silent video is
+    // not a fallback (adaptive pairs go through the DASH candidate).
   }
-  return out.slice(0, opts.maxCandidates ?? 8);
+  return out.slice(0, opts.maxCandidates ?? 10);
 }
 
 /** Alias matching the WebView builder's name; prefer the explicit name when
@@ -379,6 +614,7 @@ export class NativePlayerWeb implements NativePlayerPlugin {
   async setMuted(): Promise<void> { /* no native player */ }
   async setLoop(): Promise<void> { /* no native player */ }
   async setBounds(): Promise<void> { /* no native player */ }
+  async setOverlayVisible(): Promise<void> { /* no native player */ }
   async stop(): Promise<void> { /* no native player */ }
   async getState(): Promise<NativePlayerSnapshot> {
     return {

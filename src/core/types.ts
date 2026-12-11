@@ -1,9 +1,72 @@
 export interface VideoSummary { id: string; title: string; channelId: string; channelName: string; thumbnail: string; durationSec?: number; viewCount?: number; publishedText?: string; isLive?: boolean; }
 export interface ChannelSummary { id: string; name: string; avatar: string; subscriberText?: string; subscriberCount?: number; description?: string; }
-export interface StreamFormat { url: string; mimeType: string; qualityLabel?: string; bitrate?: number; hasAudio: boolean; hasVideo: boolean; audioOnly?: boolean; }
-export interface VideoDetails extends VideoSummary { description: string; likeCount?: number; formats: StreamFormat[]; dashManifestUrl?: string; hlsManifestUrl?: string; captions: CaptionTrack[]; related: VideoSummary[]; }
+/** Route/client that minted a stream URL. URLs can be bound to the client
+ *  (and network) that minted them, so playback must know which route each
+ *  format/manifest came from to interleave genuinely different routes
+ *  instead of retrying near-identical URLs from one route. */
+export type StreamSource =
+  | 'ios' | 'web' | 'android' | 'tv' | 'web-embedded'
+  | 'invidious' | 'piped' | 'local' | 'unknown';
+export interface StreamFormat {
+  url: string; mimeType: string; qualityLabel?: string; bitrate?: number;
+  hasAudio: boolean; hasVideo: boolean; audioOnly?: boolean;
+  /** Route/client that minted `url` (see StreamSource). */
+  source?: StreamSource;
+  /** Per-stream request headers (e.g. iOS YouTube UA for iOS-minted URLs). */
+  headers?: Record<string, string>;
+  /** YouTube itag when the route reports one (dedupe is itag+source). */
+  itag?: number;
+  width?: number; height?: number;
+}
+/** One HLS/DASH manifest from one route. A video can carry several (iOS
+ *  HLS, Invidious HLS, Piped DASH, …); they are different routes, not
+ *  duplicates, and the player tries them in diversity order. */
+export interface StreamManifest {
+  url: string;
+  kind: 'hls' | 'dash';
+  source?: StreamSource;
+  headers?: Record<string, string>;
+}
+export interface VideoDetails extends VideoSummary {
+  description: string; likeCount?: number; formats: StreamFormat[];
+  /** Legacy single-manifest fields (best HLS / first DASH); `manifests`
+   *  carries every route's manifest for candidate building. */
+  dashManifestUrl?: string; hlsManifestUrl?: string;
+  manifests?: StreamManifest[];
+  captions: CaptionTrack[]; related: VideoSummary[];
+}
 export interface CaptionTrack { languageCode: string; name: string; baseUrl: string; }
-export interface CommentItem { id: string; author: string; avatar: string; text: string; likeText?: string; likeCount?: number; publishedText?: string; }
+export type CommentSort = 'top' | 'newest';
+export interface CommentItem {
+  id: string; author: string; avatar: string; text: string;
+  likeText?: string; likeCount?: number; publishedText?: string;
+  /** Reply count when the route reports one (text kept for local route). */
+  replyCount?: number; replyCountText?: string;
+  isPinned?: boolean; isHearted?: boolean; authorIsChannelOwner?: boolean;
+  /**
+   * Opaque token for svcCommentReplies(); route-specific and only valid
+   * for the ExtractionService instance that issued it. Absent = no replies
+   * route data (or replies already exhausted).
+   */
+  repliesContinuation?: string;
+}
+/** One page of top-level comments (or of replies, same shape). */
+export interface CommentPage {
+  comments: CommentItem[];
+  /** Opaque next-page token; absent when the list is exhausted. */
+  continuation?: string;
+  hasMore: boolean;
+  /** Total comment count when the route reports one. */
+  totalCount?: number; totalCountText?: string;
+  /** Sort actually applied (Piped cannot sort newest; see sortFallback). */
+  sort: CommentSort;
+  /** True when `newest` was requested but the winning route served top. */
+  sortFallback?: boolean;
+  /** Route explicitly reported comments disabled for this video. */
+  disabled?: boolean;
+  /** Winning route kind, for diagnostics / honest UI notes. */
+  route?: 'local' | 'invidious' | 'piped';
+}
 export interface Playlist { id: string; title: string; videoIds: string[]; createdAt: number; updatedAt: number; }
 export interface HistoryEntry { videoId: string; title: string; channelName: string; thumbnail: string; positionSec: number; durationSec?: number; watchedAt: number; }
 export interface Profile { id: string; name: string; avatarColor: string; }

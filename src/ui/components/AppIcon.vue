@@ -17,7 +17,8 @@ export type AppIconName =
   | 'moon' | 'lyrics' | 'shuffle' | 'repeat' | 'skip-next' | 'skip-prev'
   | 'play' | 'pause' | 'heart' | 'eye' | 'chevron-right' | 'chevron-left'
   | 'chevron-up' | 'chevron-down' | 'close' | 'check' | 'plus' | 'video'
-  | 'history' | 'trending' | 'bell' | 'sync' | 'warning' | 'edit' | 'device';
+  | 'history' | 'trending' | 'bell' | 'sync' | 'warning' | 'edit' | 'device'
+  | 'comment' | 'pin';
 </script>
 <script setup lang="ts">
 import { computed } from 'vue';
@@ -205,6 +206,15 @@ const ICONS: Record<string, Shape[]> = {
   edit: [
     p('m4.5 19.5 1-3.8L16.4 4.8a2 2 0 0 1 2.9 2.9L8.4 18.5Z'),
     p('m14.6 6.6 2.9 2.9', { noFill: true, hideWhenFilled: true }),
+  ],
+  // Speech bubble with two text lines.
+  comment: [
+    p('M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H12l-4.6 4.2v-4.2H6.5A2.5 2.5 0 0 1 4 13.5Z'),
+    p('M7.5 8h9M7.5 11.4h5.5', { noFill: true, hideWhenFilled: true }),
+  ],
+  pin: [
+    p('M9 4h6l-.8 5.2L17 12H7l2.8-2.8Z'),
+    p('M12 12v8', { noFill: true }),
   ],
   device: [
     r(7, 3, 10, 18, 2.2),

@@ -10,7 +10,7 @@
  *  - '@/core/sync':       SyncEngine, encodePairingPayload, decodePairingPayload
  *  - '@/core/downloads':  DownloadManager
  */
-import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type VideoDetails, type VideoSummary } from '@/core/types';
+import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type CommentPage, type CommentSort, type VideoDetails, type VideoSummary } from '@/core/types';
 import { formatRouteAttempt, formatRouteAttempts } from '@/core/extraction/routeFormat';
 import { getActivePinia } from 'pinia';
 import { isNativePlayerAvailable } from '@/core/playback/nativePlayer';
@@ -54,10 +54,12 @@ export function isBlockedError(err: unknown): boolean {
 /* Structural views of the expected core APIs (integration may widen these). */
 export interface ExtractionLike {
   search(query: string, filters?: SearchFilters): Promise<unknown>;
-  getVideo(id: string): Promise<unknown>;
+  getVideo(id: string, opts?: { force?: boolean }): Promise<unknown>;
   getChannel(id: string): Promise<unknown>;
   getChannelVideos(id: string): Promise<unknown>;
   getComments(videoId: string): Promise<unknown>;
+  getCommentsPage(videoId: string, opts?: { sort?: CommentSort; continuation?: string }): Promise<unknown>;
+  getCommentReplies(videoId: string, continuation: string): Promise<unknown>;
   getTrending(): Promise<unknown>;
   getSubscriptionFeed(channelIds: string[]): Promise<unknown>;
 }
@@ -162,8 +164,17 @@ export async function svcSearch(query: string, filters?: SearchFilters): Promise
   const channels = Array.isArray(r.channels) ? toChannels(r.channels) : [];
   return { videos, channels };
 }
-export async function svcVideo(id: string): Promise<VideoDetails> {
-  const raw = asRecord(await call(await extraction(), ['getVideo', 'video'], [id]));
+export interface SvcVideoOptions {
+  /** Bypass the extraction cache and remint stream URLs. Playback
+   *  retries must use this: cached URLs may be expired or bound to a
+   *  network/client that is now answering 403. */
+  force?: boolean;
+}
+export async function svcVideo(
+  id: string, opts: SvcVideoOptions = {},
+): Promise<VideoDetails> {
+  const raw = asRecord(await call(await extraction(), ['getVideo', 'video'],
+    opts.force ? [id, { force: true }] : [id]));
   const base = toVideo(raw);
   if (!base) throw new ServiceUnavailableError('Video details');
   return { ...base, description: String(raw.description ?? ''),
@@ -171,6 +182,8 @@ export async function svcVideo(id: string): Promise<VideoDetails> {
     formats: Array.isArray(raw.formats) ? (raw.formats as VideoDetails['formats']) : [],
     dashManifestUrl: typeof raw.dashManifestUrl === 'string' ? raw.dashManifestUrl : undefined,
     hlsManifestUrl: typeof raw.hlsManifestUrl === 'string' ? raw.hlsManifestUrl : undefined,
+    manifests: Array.isArray(raw.manifests)
+      ? (raw.manifests as VideoDetails['manifests']) : undefined,
     captions: Array.isArray(raw.captions) ? (raw.captions as VideoDetails['captions']) : [],
     related: toVideos(raw.related ?? raw.relatedVideos ?? []) };
 }
@@ -186,13 +199,71 @@ export async function svcChannel(id: string): Promise<ChannelPage> {
     return { id: String(r.id ?? Math.random()), text: String(r.text ?? ''), publishedText: typeof r.publishedText === 'string' ? r.publishedText : undefined }; });
   return { channel, videos: videos.filter((v) => !v.isLive), live: videos.filter((v) => v.isLive), posts };
 }
+/** Normalise one comment from any core shape; exported for tests. */
+export function toComment(raw: unknown): CommentItem {
+  const r = asRecord(raw);
+  const replyCount = typeof r.replyCount === 'number' ? r.replyCount : undefined;
+  return {
+    id: String(r.id ?? ''), author: String(r.author ?? 'Someone'),
+    avatar: String(r.avatar ?? ''), text: String(r.text ?? ''),
+    likeText: typeof r.likeText === 'string' ? r.likeText : undefined,
+    likeCount: typeof r.likeCount === 'number' ? r.likeCount : undefined,
+    publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText)
+      ? r.publishedText : undefined,
+    replyCount,
+    replyCountText: typeof r.replyCountText === 'string' ? r.replyCountText
+      : replyCount !== undefined ? String(replyCount) : undefined,
+    isPinned: r.isPinned === true || undefined,
+    isHearted: r.isHearted === true || undefined,
+    authorIsChannelOwner: r.authorIsChannelOwner === true || undefined,
+    repliesContinuation: typeof r.repliesContinuation === 'string' && r.repliesContinuation
+      ? r.repliesContinuation : undefined,
+  };
+}
+
+/** Normalise a CommentPage (or a bare comment array from older cores). */
+export function toCommentPage(raw: unknown, requestedSort: CommentSort = 'top'): CommentPage {
+  const r = asRecord(raw);
+  const comments = listOf(raw, ['comments', 'items']).map(toComment);
+  const continuation = typeof r.continuation === 'string' && r.continuation
+    ? r.continuation : undefined;
+  const sort: CommentSort = r.sort === 'newest' ? 'newest'
+    : r.sort === 'top' ? 'top' : requestedSort;
+  return {
+    comments,
+    continuation,
+    hasMore: typeof r.hasMore === 'boolean' ? r.hasMore && Boolean(continuation)
+      : Boolean(continuation),
+    totalCount: typeof r.totalCount === 'number' ? r.totalCount : undefined,
+    totalCountText: typeof r.totalCountText === 'string' ? r.totalCountText : undefined,
+    sort,
+    sortFallback: r.sortFallback === true || sort !== requestedSort || undefined,
+    disabled: r.disabled === true || undefined,
+    route: r.route === 'local' || r.route === 'invidious' || r.route === 'piped'
+      ? r.route : undefined,
+  };
+}
+
+export interface CommentsPageOptions { sort?: CommentSort; continuation?: string }
+
+/** One page of comments; pass page.continuation back for the next page. */
+export async function svcCommentsPage(
+  videoId: string, opts: CommentsPageOptions = {},
+): Promise<CommentPage> {
+  const raw = await call(await extraction(), ['getCommentsPage'], [videoId, opts]);
+  return toCommentPage(raw, opts.sort ?? 'top');
+}
+
+/** Replies page for a comment's repliesContinuation (then page.continuation). */
+export async function svcCommentReplies(
+  videoId: string, continuation: string,
+): Promise<CommentPage> {
+  const raw = await call(await extraction(), ['getCommentReplies'], [videoId, continuation]);
+  return toCommentPage(raw);
+}
+
 export async function svcComments(videoId: string): Promise<CommentItem[]> {
-  const raw = await call(await extraction(), ['getComments', 'comments'], [videoId]);
-  return listOf(raw, ['comments', 'items']).map((c) => { const r = asRecord(c);
-    return { id: String(r.id ?? Math.random()), author: String(r.author ?? 'Someone'), avatar: String(r.avatar ?? ''),
-      text: String(r.text ?? ''), likeText: typeof r.likeText === 'string' ? r.likeText : undefined,
-      likeCount: typeof r.likeCount === 'number' ? r.likeCount : undefined,
-      publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined }; });
+  return (await svcCommentsPage(videoId)).comments;
 }
 export async function svcTrending(): Promise<VideoSummary[]> {
   return toVideos(await call(await extraction(), ['getTrending', 'trending'], []));
@@ -234,6 +305,7 @@ interface ControllerLike {
   stop(): Promise<void>;
   detach(): void;
   hideNativeOverlay(): void;
+  setOverlayVisible(visible: boolean): void;
   readonly playing: boolean;
   readonly isNativeOwner: boolean;
 }
@@ -484,6 +556,17 @@ export async function nativeStop(): Promise<boolean> {
 export function hideNativeOverlay(el?: HTMLVideoElement): void {
   if (!activePlayer || (el && activePlayer.el !== el)) return;
   try { activePlayer.controller.hideNativeOverlay(); } catch { /* ignore */ }
+}
+
+/**
+ * Show/hide the native overlay for a sheet (comments) without stopping
+ * playback or bounds sync. No-op on web / when `el` is not active.
+ */
+export function setNativeOverlayVisible(
+  visible: boolean, el?: HTMLVideoElement,
+): void {
+  if (!activePlayer || (el && activePlayer.el !== el)) return;
+  try { activePlayer.controller.setOverlayVisible(visible); } catch { /* ignore */ }
 }
 
 /** Fully detach the active controller (listeners removed, overlay hidden,

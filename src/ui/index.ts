@@ -6,6 +6,8 @@ export { default as GlassCard } from './components/GlassCard.vue';
 export { default as ErrorSurface } from './components/ErrorSurface.vue';
 export { default as EmptyState } from './components/EmptyState.vue';
 export { default as SheetModal } from './components/SheetModal.vue';
+export { default as CommentsSheet } from './components/CommentsSheet.vue';
+export { default as CommentRow } from './components/CommentRow.vue';
 export { default as SkeletonGrid } from './components/SkeletonGrid.vue';
 export { default as MiniPlayer } from './components/MiniPlayer.vue';
 export { default as PersistentAudio } from './components/PersistentAudio.vue';

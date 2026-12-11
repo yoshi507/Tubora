@@ -35,9 +35,11 @@ import type { RouteAttempt, RouteKind } from './routeFormat';
 export { formatRouteAttempt, formatRouteAttempts, summariseRouteAttempts };
 export type { RouteAttempt, RouteKind };
 import type {
-  AppSettings, CaptionTrack, ChannelSummary, CommentItem,
-  StreamFormat, VideoDetails, VideoSummary,
+  AppSettings, CaptionTrack, ChannelSummary, CommentItem, CommentPage,
+  CommentSort, StreamFormat, StreamManifest, StreamSource, VideoDetails,
+  VideoSummary,
 } from '@/core/types';
+import { dedupeComments } from '@/core/comments';
 
 /* ------------------------------------------------------------------ types */
 
@@ -400,6 +402,50 @@ export function dashManifestDataUrl(manifestXml: string): string {
   return `data:application/dash+xml;base64,${btoa(binary)}`;
 }
 
+
+/**
+ * UA the iOS YouTube client presents. iOS-minted googlevideo URLs are
+ * handed to the native player with this header so the request matches
+ * the client that minted them (the player otherwise sends a Chrome UA).
+ * Live checks showed the URLs also serve under other UAs from some
+ * networks, so this is belt-and-braces, not a claimed root-cause fix.
+ */
+export const IOS_YOUTUBE_USER_AGENT =
+  'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)';
+export const IOS_STREAM_HEADERS: Record<string, string> = {
+  'User-Agent': IOS_YOUTUBE_USER_AGENT,
+};
+
+function headersForSource(
+  source: StreamSource | undefined,
+): Record<string, string> | undefined {
+  return source === 'ios' ? { ...IOS_STREAM_HEADERS } : undefined;
+}
+
+function manifestList(
+  entries: { url?: string; kind: 'hls' | 'dash'; source: StreamSource }[],
+): StreamManifest[] {
+  const out: StreamManifest[] = [];
+  for (const e of entries) {
+    if (!e.url) continue;
+    const headers = headersForSource(e.source);
+    out.push({
+      url: e.url, kind: e.kind, source: e.source,
+      ...(headers ? { headers } : {}),
+    });
+  }
+  return out;
+}
+
+/** itag from a route field or the URL's itag query param. */
+function itagOf(raw: unknown, url: string): number | undefined {
+  const n = typeof raw === 'number' ? raw
+    : typeof raw === 'string' && raw ? Number(raw) : NaN;
+  if (Number.isFinite(n) && n > 0) return n;
+  const m = url.match(/[?&]itag=(\d+)/);
+  return m ? Number(m[1]) : undefined;
+}
+
 /* ------------------------------------------------------- PO token providers */
 
 export interface PoTokenContext { videoId?: string; visitorData?: string }
@@ -569,16 +615,48 @@ export function stripHtmlDescription(html: string): string {
  * instead of betting everything on whichever route answered first.
  */
 export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): VideoDetails {
-  const formats = [...base.formats];
-  const seenUrls = new Set(formats.map((f) => f.url));
-  for (const f of extra.formats) {
-    if (f.url && !seenUrls.has(f.url)) { seenUrls.add(f.url); formats.push(f); }
+  // Dedupe by itag+source (same itag from a different route is a
+  // different, diversifying URL and must survive; the same itag from
+  // the same route is a duplicate). Untagged/no-itag formats dedupe
+  // by URL. This stops a pile of WEB duplicates crowding out the
+  // iOS/Invidious routes playback actually needs to fall through to.
+  const formats: StreamFormat[] = [];
+  const seenFormats = new Set<string>();
+  for (const f of [...base.formats, ...extra.formats]) {
+    if (!f.url) continue;
+    const key = f.itag !== undefined
+      ? `itag:${f.source ?? 'unknown'}:${f.itag}:${f.hasAudio ? 'a' : ''}${f.hasVideo ? 'v' : ''}`
+      : `url:${f.url}`;
+    if (seenFormats.has(key) || seenFormats.has(`url:${f.url}`)) continue;
+    seenFormats.add(key);
+    seenFormats.add(`url:${f.url}`);
+    formats.push(f);
   }
   const captions = [...base.captions];
   const seenLangs = new Set(captions.map((c) => c.languageCode));
   for (const c of extra.captions) {
     if (!seenLangs.has(c.languageCode)) { seenLangs.add(c.languageCode); captions.push(c); }
   }
+  // Manifests: union by URL, route tags preserved. Legacy fields point
+  // at the most trustworthy route (iOS HLS, then Invidious HLS — the
+  // instance HLS route verified live — then Piped, then the rest).
+  const manifests: StreamManifest[] = [];
+  const seenManifests = new Set<string>();
+  const addManifest = (m: StreamManifest) => {
+    if (!m.url || seenManifests.has(m.url)) return;
+    seenManifests.add(m.url);
+    manifests.push(m);
+  };
+  for (const d of [base, extra]) {
+    for (const m of d.manifests ?? []) addManifest(m);
+    if (d.hlsManifestUrl) addManifest({ url: d.hlsManifestUrl, kind: 'hls' });
+    if (d.dashManifestUrl) addManifest({ url: d.dashManifestUrl, kind: 'dash' });
+  }
+  const hlsRank = (m: StreamManifest) => m.source === 'ios' ? 0
+    : m.source === 'invidious' ? 1 : m.source === 'piped' ? 2 : 3;
+  const bestHls = manifests.filter((m) => m.kind === 'hls')
+    .sort((a, b) => hlsRank(a) - hlsRank(b))[0];
+  const firstDash = manifests.find((m) => m.kind === 'dash');
   const description = (extra.description?.trim().length ?? 0)
     > (base.description?.trim().length ?? 0) ? extra.description : base.description;
   return {
@@ -594,8 +672,9 @@ export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): Vide
     description: description ?? '',
     likeCount: base.likeCount ?? extra.likeCount,
     formats,
-    dashManifestUrl: base.dashManifestUrl ?? extra.dashManifestUrl,
-    hlsManifestUrl: base.hlsManifestUrl ?? extra.hlsManifestUrl,
+    dashManifestUrl: firstDash?.url,
+    hlsManifestUrl: bestHls?.url,
+    manifests,
     captions,
     related: extra.related.length > base.related.length ? extra.related : base.related,
   };
@@ -617,21 +696,29 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
   };
   const formats: StreamFormat[] = [];
   for (const f of Array.isArray(v.formatStreams) ? v.formatStreams : []) {
-    if (f?.url) formats.push({
-      url: absUrl(str(f.url), base), mimeType: str(f.type),
+    if (!f?.url) continue;
+    const url = absUrl(str(f.url), base);
+    formats.push({
+      url, mimeType: str(f.type),
       qualityLabel: str(f.qualityLabel) || undefined,
       bitrate: num(Number(f.bitrate)) || undefined, hasAudio: true, hasVideo: true,
+      source: 'invidious', itag: itagOf(f.itag, url),
     });
   }
   for (const f of Array.isArray(v.adaptiveFormats) ? v.adaptiveFormats : []) {
     if (!f?.url) continue;
     const mime = str(f.type);
+    const url = absUrl(str(f.url), base);
+    const size = str(f.size).match(/(\d+)x(\d+)/);
     formats.push({
-      url: absUrl(str(f.url), base), mimeType: mime,
+      url, mimeType: mime,
       qualityLabel: str(f.qualityLabel) || undefined,
       bitrate: num(Number(f.bitrate)) || undefined,
       hasAudio: mime.startsWith('audio'), hasVideo: mime.startsWith('video'),
       audioOnly: mime.startsWith('audio'),
+      source: 'invidious', itag: itagOf(f.itag, url),
+      width: num(Number(f.width)) || (size ? Number(size[1]) : undefined),
+      height: num(Number(f.height)) || (size ? Number(size[2]) : undefined),
     });
   }
   const captions: CaptionTrack[] = (Array.isArray(v.captions) ? v.captions : [])
@@ -650,6 +737,13 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
     formats,
     dashManifestUrl: str(v.dashUrl) ? absUrl(str(v.dashUrl), base) : undefined,
     hlsManifestUrl: str(v.hlsUrl) ? absUrl(str(v.hlsUrl), base) : undefined,
+    // Invidious HLS (instance /api/manifest/hls_variant/...) is a
+    // genuinely different route from iOS HLS and is tagged as such;
+    // its DASH (companion) route is kept but ordered after HLS.
+    manifests: manifestList([
+      { url: str(v.hlsUrl) ? absUrl(str(v.hlsUrl), base) : undefined, kind: 'hls', source: 'invidious' },
+      { url: str(v.dashUrl) ? absUrl(str(v.dashUrl), base) : undefined, kind: 'dash', source: 'invidious' },
+    ]),
     captions,
     related: (Array.isArray(v.recommendedVideos) ? v.recommendedVideos : [])
       .map((r: unknown) => parseInvidiousSummary(r, base))
@@ -686,6 +780,8 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       url: str(f.url), mimeType: str(f.mimeType) || str(f.format),
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: true, hasAudio: !videoOnly,
+      source: 'piped', itag: itagOf(f.itag, str(f.url)),
+      width: num(f.width), height: num(f.height),
     });
   }
   for (const f of Array.isArray(v.audioStreams) ? v.audioStreams : []) {
@@ -694,6 +790,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       url: str(f.url), mimeType: str(f.mimeType) || str(f.format),
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: false, hasAudio: true, audioOnly: true,
+      source: 'piped', itag: itagOf(f.itag, str(f.url)),
     });
   }
   return {
@@ -708,6 +805,10 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
     formats,
     dashManifestUrl: str(v.dash) || undefined,
     hlsManifestUrl: str(v.hls) || undefined,
+    manifests: manifestList([
+      { url: str(v.hls) || undefined, kind: 'hls', source: 'piped' },
+      { url: str(v.dash) || undefined, kind: 'dash', source: 'piped' },
+    ]),
     captions: (Array.isArray(v.subtitles) ? v.subtitles : [])
       .filter((s: AnyRec) => s?.url)
       .map((s: AnyRec) => ({
@@ -716,6 +817,116 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
     related: (Array.isArray(v.relatedStreams) ? v.relatedStreams : [])
       .map((r: unknown) => parsePipedSummary(r))
       .filter((r): r is VideoSummary => r !== null),
+  };
+}
+
+
+/* --------------------------------------------------------- comment parsers */
+
+/**
+ * Raw page straight off a route, before continuation tokens are wrapped
+ * in the service's opaque cursor registry. `continuation` here is the
+ * route's own token (Invidious/Piped) — never hand it to the UI.
+ */
+export interface RawCommentPage {
+  comments: CommentItem[];
+  continuation?: string;
+  totalCount?: number;
+  totalCountText?: string;
+  disabled?: boolean;
+}
+
+function invidiousComment(raw: unknown, base?: string): CommentItem {
+  const c = rec(raw);
+  const thumbs = Array.isArray(c.authorThumbnails) ? c.authorThumbnails : [];
+  const replies = rec(c.replies);
+  const replyCount = num(replies.replyCount);
+  return {
+    id: str(c.commentId), author: str(c.author),
+    avatar: absUrl(str(thumbs.at(-1)?.url) || str(c.authorThumbnail), base),
+    // contentHtml fallback mirrors the description handling: some
+    // instances leave `content` empty and only ship the HTML form.
+    text: str(c.content) || stripHtmlDescription(str(c.contentHtml)),
+    likeCount: num(c.likeCount),
+    likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
+    publishedText: str(c.publishedText) || undefined,
+    replyCount,
+    replyCountText: replyCount !== undefined ? String(replyCount) : undefined,
+    // Raw route token; wrapped into an opaque cursor by the service.
+    repliesContinuation: str(replies.continuation) || undefined,
+    isPinned: c.isPinned === true || undefined,
+    isHearted: Boolean(c.creatorHeart) || undefined,
+    authorIsChannelOwner: c.authorIsChannelOwner === true || undefined,
+  };
+}
+
+/** Invidious /api/v1/comments/:id (+ ?continuation= / ?sort_by=top|new). */
+export function parseInvidiousComments(data: unknown, base?: string): RawCommentPage {
+  const d = rec(data);
+  const items = Array.isArray(d.comments) ? d.comments : [];
+  return {
+    comments: dedupeComments(items.map((i) => invidiousComment(i, base))),
+    continuation: str(d.continuation) || undefined,
+    totalCount: num(d.commentCount),
+  };
+}
+
+function pipedComment(raw: unknown): CommentItem {
+  const c = rec(raw);
+  const replyCount = num(c.replyCount);
+  return {
+    id: str(c.commentId), author: str(c.author),
+    avatar: str(c.thumbnail),
+    // Piped commentText can carry markup; strip to plain text like
+    // descriptions so the UI never renders raw tags.
+    text: stripHtmlDescription(str(c.commentText)),
+    likeCount: num(c.likeCount),
+    likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
+    publishedText: str(c.commentedTime) || undefined,
+    replyCount,
+    replyCountText: replyCount !== undefined ? String(replyCount) : undefined,
+    // Raw route token (pass back as ?nextpage=); wrapped by the service.
+    repliesContinuation: str(c.repliesPage) || undefined,
+    isPinned: c.pinned === true || undefined,
+    isHearted: c.hearted === true || undefined,
+  };
+}
+
+/** Piped /comments/:id (+ ?nextpage=). No total count, no sort support. */
+export function parsePipedComments(data: unknown): RawCommentPage {
+  const d = rec(data);
+  const items = Array.isArray(d.comments) ? d.comments : [];
+  return {
+    comments: dedupeComments(items.map(pipedComment)),
+    continuation: str(d.nextpage) || undefined,
+    disabled: d.disabled === true || undefined,
+  };
+}
+
+/** One youtubei.js CommentView (top-level or reply) -> CommentItem. */
+export function parseLocalComment(raw: unknown): CommentItem | null {
+  const c = rec(raw);
+  if (!Object.keys(c).length) return null;
+  const author = rec(c.author);
+  const replyCountText = str(c.reply_count) || undefined;
+  return {
+    id: str(c.comment_id),
+    author: str(author.name),
+    avatar: str(rec(author.best_thumbnail).url)
+      || str((Array.isArray(author.thumbnails) ? author.thumbnails[0] : undefined)?.url),
+    text: textOf(c.content),
+    likeText: str(c.like_count) || undefined,
+    // Only purely numeric text becomes a count; "8.4K" stays text so the
+    // UI never invents exact-looking precision from a rounded source.
+    likeCount: /^\d[\d,]*$/.test(str(c.like_count).trim())
+      ? parseCountText(str(c.like_count)) : undefined,
+    publishedText: str(c.published_time) || undefined,
+    replyCount: replyCountText && /^\d[\d,]*$/.test(replyCountText.trim())
+      ? parseCountText(replyCountText) : undefined,
+    replyCountText,
+    isPinned: c.is_pinned === true || undefined,
+    isHearted: c.is_hearted === true || undefined,
+    authorIsChannelOwner: c.author_is_channel_owner === true || undefined,
   };
 }
 
@@ -870,6 +1081,26 @@ const CLIENT_ROTATION: { session: ClientType; info: 'WEB' | 'ANDROID' | 'IOS' | 
 interface RouteState extends RouteHealthStats { openUntil: number }
 
 export const VIDEO_CACHE_TTL_MS = 10 * 60_000;
+
+/** Internal state behind an opaque comment cursor (see getCommentsPage). */
+interface CommentCursor {
+  kind: 'comments' | 'replies';
+  route: 'local' | 'invidious' | 'piped';
+  videoId: string;
+  sort: CommentSort;
+  at: number;
+  /** Instance base for invidious/piped cursors. */
+  base?: string;
+  /** The instance's own continuation/nextpage/replies token. */
+  rawToken?: string;
+  /** youtubei.js Comments object for local next-page cursors. */
+  localPage?: unknown;
+  /** youtubei.js CommentThread for local replies cursors. */
+  localThread?: unknown;
+  parentId?: string;
+}
+const COMMENT_CURSOR_TTL_MS = 30 * 60_000;
+const COMMENT_CURSOR_MAX = 1000;
 const VIDEO_CACHE_MAX = 50;
 
 export class ExtractionService {
@@ -908,6 +1139,7 @@ export class ExtractionService {
   resetSessions(): void {
     this.sessions.clear();
     this.videoCache.clear();
+    this.commentCursors.clear();
     this.poTokens.invalidate?.();
   }
   /** Drop cached video details (stream URLs expire; force a re-resolve). */
@@ -1356,11 +1588,18 @@ export class ExtractionService {
     const info = infoResult.info;
     const infoError = infoResult.error;
     if (!info && !ios) throw infoError ?? new Error('Local route returned no info');
+    // Tag every format/manifest with the client that minted it: WEB
+    // deciphered URLs and iOS direct URLs fail independently, and the
+    // player interleaves routes only if it can tell them apart.
+    const primarySource: StreamSource = infoClient === 'IOS' ? 'ios'
+      : infoClient === 'WEB' ? 'web'
+        : infoClient === 'ANDROID' ? 'android'
+          : infoClient === 'TV' ? 'tv' : 'web-embedded';
     const primary = info
-      ? this.detailsFromLocalInfo(info, yt, id)
-      : this.detailsFromLocalInfo(ios, yt, id);
+      ? this.detailsFromLocalInfo(info, yt, id, primarySource)
+      : this.detailsFromLocalInfo(ios, yt, id, 'ios');
     const merged = info && ios
-      ? mergeVideoDetails(primary, this.detailsFromLocalInfo(ios, yt, id))
+      ? mergeVideoDetails(primary, this.detailsFromLocalInfo(ios, yt, id, 'ios'))
       : primary;
     if (!merged.formats.length && !merged.hlsManifestUrl && !merged.dashManifestUrl) {
       throw new Error('No playable formats returned (possible bot check)');
@@ -1376,7 +1615,15 @@ export class ExtractionService {
       && typeof rec(info).toDash === 'function') {
       try {
         const manifest = await (rec(info).toDash as () => Promise<string>)();
-        if (manifest) merged.dashManifestUrl = dashManifestDataUrl(manifest);
+        if (manifest) {
+          merged.dashManifestUrl = dashManifestDataUrl(manifest);
+          merged.manifests = [...(merged.manifests ?? []), {
+            url: merged.dashManifestUrl, kind: 'dash' as const,
+            source: primarySource,
+            ...(headersForSource(primarySource)
+              ? { headers: headersForSource(primarySource) } : {}),
+          }];
+        }
       } catch { /* player falls through single-format candidates */ }
     }
     return merged;
@@ -1394,7 +1641,9 @@ export class ExtractionService {
     } catch { return null; }
   }
 
-  private detailsFromLocalInfo(info: unknown, yt: Innertube, id: string): VideoDetails {
+  private detailsFromLocalInfo(
+    info: unknown, yt: Innertube, id: string, source: StreamSource = 'web',
+  ): VideoDetails {
     const root = rec(info);
     const status = rec(root.playability_status);
     if (status.status && status.status !== 'OK') {
@@ -1416,12 +1665,16 @@ export class ExtractionService {
         catch { url = ''; }
       }
       if (!url) continue;
+      const headers = headersForSource(source);
       formats.push({
         url, mimeType: str(fmt.mime_type),
         qualityLabel: str(fmt.quality_label) || undefined,
         bitrate: num(fmt.bitrate),
         hasAudio: Boolean(fmt.has_audio), hasVideo: Boolean(fmt.has_video),
         audioOnly: Boolean(fmt.has_audio) && !fmt.has_video,
+        source, itag: itagOf(fmt.itag, url),
+        width: num(fmt.width), height: num(fmt.height),
+        ...(headers ? { headers } : {}),
       });
     }
     const channel = rec(basic.channel);
@@ -1449,6 +1702,10 @@ export class ExtractionService {
       formats,
       dashManifestUrl: str(streaming.dash_manifest_url) || undefined,
       hlsManifestUrl: str(streaming.hls_manifest_url) || undefined,
+      manifests: manifestList([
+        { url: str(streaming.hls_manifest_url) || undefined, kind: 'hls', source },
+        { url: str(streaming.dash_manifest_url) || undefined, kind: 'dash', source },
+      ]),
       captions,
       related: summariesFrom(root.watch_next_feed ?? []),
     };
@@ -1457,8 +1714,10 @@ export class ExtractionService {
   /**
    * Top up ladder results from the instance routes that didn't win, in
    * parallel and fail-soft, when something playable/descriptive is missing
-   * (no proxied muxed format, no audio format, empty description, or no
-   * related videos). Bounded: at most two instances per route kind and a
+   * (no proxied muxed format, no audio format, empty description, no
+   * related videos, or no diverse playback route — neither an Invidious
+   * HLS manifest nor any proxied candidate). Bounded: at most two
+   * instances per route kind and a
    * soft deadline, so a dead instance can't stall the watch page.
    */
   private async enrichVideo(id: string, details: VideoDetails): Promise<VideoDetails> {
@@ -1466,20 +1725,40 @@ export class ExtractionService {
     const hasProxiedMuxed = details.formats.some(
       (f) => f.hasAudio && f.hasVideo && isProxiedStreamUrl(f.url));
     const hasAudio = details.formats.some((f) => f.hasAudio);
-    const needs = !details.description.trim() || !hasProxiedMuxed
+    // Playback diversity: an Invidious HLS manifest (instance-hosted,
+    // verified serving master/variant/segments) or any proxied
+    // candidate is a route that can survive iOS/WEB URLs 403ing on
+    // this network. Without one, enrich even when description, audio
+    // and related all look complete — that was the v0.1.5 music trap:
+    // AAC formats present, so enrichment skipped, so every candidate
+    // was the same route and every candidate 403'd.
+    const hasInvidiousHls = (details.manifests ?? []).some(
+      (m) => m.kind === 'hls' && m.source === 'invidious');
+    const hasProxiedCandidate = hasProxiedMuxed
+      || details.formats.some((f) => isProxiedStreamUrl(f.url))
+      || (details.manifests ?? []).some((m) => isProxiedStreamUrl(m.url));
+    // Invidious HLS is worth fetching even when a proxied candidate
+    // exists: Piped's proxied route has been seen answering 401/empty
+    // while Invidious HLS served, so they are not substitutes.
+    const needsDiversity = !hasInvidiousHls;
+    const otherNeeds = !details.description.trim() || !hasProxiedMuxed
       || !hasAudio || !details.related.length;
-    if (!needs) return details;
+    if (!otherNeeds && !needsDiversity) return details;
     const settings = this.settings();
     const includeBuiltins = this.opts.includeBuiltinInstances !== false;
     const winner = this.lastLadderRoute;
     const jobs: Promise<VideoDetails | null>[] = [];
-    if (winner !== 'invidious') {
+    // Invidious job runs when it didn't win, or when it won without an
+    // HLS manifest (another instance may still serve one).
+    if (winner !== 'invidious' || !hasInvidiousHls) {
       const bases = mergeInstances(settings.invidiousInstances,
         includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []).slice(0, 2);
       jobs.push(this.firstInstanceVideo(bases, async (base) => parseInvidiousVideo(
         await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base)));
     }
-    if (winner !== 'piped') {
+    // Piped only when something besides Invidious-HLS diversity is
+    // missing (or no proxied candidate exists at all).
+    if (winner !== 'piped' && (otherNeeds || !hasProxiedCandidate)) {
       const bases = mergeInstances(settings.pipedInstances,
         includeBuiltins ? BUILTIN_PIPED_INSTANCES : []).slice(0, 2);
       jobs.push(this.firstInstanceVideo(bases, async (base) => parsePipedVideo(
@@ -1491,9 +1770,11 @@ export class ExtractionService {
     });
     const extras = await Promise.all(jobs.map((j) => Promise.race([j, deadline])));
     let merged = details;
-    // Piped first (proxied muxed + description), then Invidious.
+    // Piped first (proxied muxed + description), then Invidious (its
+    // HLS manifest is preserved by the merge either way).
     for (const extra of [...extras].reverse()) {
-      if (extra && (extra.formats.length || extra.description.trim())) {
+      if (extra && (extra.formats.length || extra.manifests?.length
+        || extra.description.trim())) {
         merged = mergeVideoDetails(merged, extra);
       }
     }
@@ -1507,7 +1788,8 @@ export class ExtractionService {
     for (const base of bases) {
       try {
         const details = await fetchOne(base);
-        if (details.formats.length || details.description.trim()) return details;
+        if (details.formats.length || details.manifests?.length
+          || details.description.trim()) return details;
       } catch { /* next instance */ }
     }
     return null;
@@ -1579,65 +1861,330 @@ export class ExtractionService {
       { isEmpty: (videos) => videos.length === 0 });
   }
 
-  async getComments(videoId: string): Promise<CommentItem[]> {
-    // isEmpty is essential here: the local route can answer with zero
-    // comments (or throw, verified live 2026-12-11: HTTP 403 from /next)
-    // for videos that plainly have comments, while Invidious/Piped return
-    // them fine. An empty answer must fall through, not be accepted as
-    // "No comments". Only when every route answers empty is [] returned.
-    return this.ladder('getComments',
-      async (yt) => {
-        const comments = await yt.getComments(videoId, 'TOP_COMMENTS');
-        const out: CommentItem[] = [];
-        for (const thread of comments.contents ?? []) {
+  /* ------------------------------------------------------------ comments */
+
+  /**
+   * Opaque comment cursors. Continuation tokens are route-specific (a
+   * youtubei.js Comments/CommentThread object locally, an instance-bound
+   * token string for Invidious/Piped), so the UI only ever sees registry
+   * ids and a continuation request sticks to the route + instance that
+   * issued it — handing one route's token to another cannot work, and
+   * silently restarting on a different route would duplicate/reorder the
+   * list. First pages and sort changes still run the full ladder with
+   * empty-result fallthrough. Cursors expire after 30 min / 1000 entries;
+   * an expired cursor errors honestly and the UI offers a restart.
+   */
+  private commentCursors = new Map<string, CommentCursor>();
+  private commentCursorSeq = 0;
+
+  private registerCursor(cursor: CommentCursor): string {
+    const now = this.now();
+    for (const [id, c] of this.commentCursors) {
+      if (now - c.at > COMMENT_CURSOR_TTL_MS) this.commentCursors.delete(id);
+    }
+    while (this.commentCursors.size >= COMMENT_CURSOR_MAX) {
+      const oldest = this.commentCursors.keys().next().value;
+      if (oldest === undefined) break;
+      this.commentCursors.delete(oldest);
+    }
+    this.commentCursorSeq += 1;
+    const id = `cmt_${this.commentCursorSeq.toString(36)}_${
+      Math.random().toString(36).slice(2, 10)}`;
+    this.commentCursors.set(id, cursor);
+    return id;
+  }
+
+  private cursorsInFlight = new Set<string>();
+
+  /**
+   * Validate + claim a cursor for one fetch. The cursor is only consumed
+   * on success (see consumeCursor), so a failed page load can be retried
+   * with the same token; the in-flight claim stops a double-tap / double
+   * sentinel fire fetching the same page twice concurrently.
+   */
+  private claimCursor(id: string, videoId: string, kind: CommentCursor['kind']): CommentCursor {
+    const cursor = this.commentCursors.get(id);
+    if (!cursor || cursor.kind !== kind || cursor.videoId !== videoId
+      || this.now() - cursor.at > COMMENT_CURSOR_TTL_MS) {
+      this.commentCursors.delete(id);
+      throw new Error(
+        'This comments page has expired — reopen comments to start again.');
+    }
+    if (this.cursorsInFlight.has(id)) {
+      throw new Error('That comments page is already loading.');
+    }
+    this.cursorsInFlight.add(id);
+    return cursor;
+  }
+
+  private releaseCursor(id: string, consume: boolean): void {
+    this.cursorsInFlight.delete(id);
+    if (consume) this.commentCursors.delete(id);
+  }
+
+  /** Wrap a raw route page: register next-page + per-comment reply cursors. */
+  private wrapCommentPage(
+    raw: RawCommentPage,
+    ctx: {
+      videoId: string; sort: CommentSort; requestedSort: CommentSort;
+      route: NonNullable<CommentPage['route']>;
+      nextCursor?: () => CommentCursor | undefined;
+      replyCursor: (_comment: CommentItem) => CommentCursor | undefined;
+      stripReplyCursors?: boolean;
+    },
+  ): CommentPage {
+    const comments = raw.comments.map((c) => {
+      if (ctx.stripReplyCursors) return { ...c, repliesContinuation: undefined };
+      const cursor = ctx.replyCursor(c);
+      return {
+        ...c,
+        repliesContinuation: cursor ? this.registerCursor(cursor) : undefined,
+      };
+    });
+    const next = ctx.nextCursor?.();
+    return {
+      comments,
+      continuation: next ? this.registerCursor(next) : undefined,
+      hasMore: Boolean(next),
+      totalCount: raw.totalCount,
+      totalCountText: raw.totalCountText,
+      sort: ctx.sort,
+      sortFallback: ctx.sort !== ctx.requestedSort || undefined,
+      disabled: raw.disabled,
+      route: ctx.route,
+    };
+  }
+
+  /** Map a youtubei.js Comments object to a page (threads kept for replies). */
+  private localCommentPage(
+    page: unknown, videoId: string, sort: CommentSort,
+  ): CommentPage {
+    const root = rec(page);
+    const header = rec(root.header);
+    const totalCountText = textOf(header.comments_count) || textOf(header.count)
+      || undefined;
+    const threads = Array.isArray(root.contents) ? root.contents : [];
+    const byId = new Map<string, unknown>();
+    const comments: CommentItem[] = [];
+    for (const thread of threads) {
+      const t = rec(thread);
+      const item = parseLocalComment(t.comment ?? t.comment_view
+        ?? (t.content ? t : null));
+      if (!item) continue;
+      comments.push(item);
+      if (item.id) byId.set(item.id, thread);
+    }
+    const hasMore = root.has_continuation === true
+      && typeof root.getContinuation === 'function';
+    return this.wrapCommentPage(
+      {
+        comments: dedupeComments(comments),
+        totalCount: totalCountText && /^\d[\d,]*\s*(comments?)?$/i.test(totalCountText.trim())
+          ? parseCountText(totalCountText) : undefined,
+        totalCountText,
+      },
+      {
+        videoId, sort, requestedSort: sort, route: 'local',
+        nextCursor: hasMore ? () => ({
+          kind: 'comments', route: 'local', videoId, sort,
+          localPage: page, at: this.now(),
+        }) : undefined,
+        replyCursor: (c) => {
+          const thread = c.id ? byId.get(c.id) : undefined;
           const t = rec(thread);
-          const c = rec(t.comment ?? t.comment_view ?? (t.content ? t : null));
-          if (!c || !Object.keys(c).length) continue;
-          const author = rec(c.author);
-          out.push({
-            id: str(c.comment_id), author: str(author.name),
-            avatar: str(rec(author.best_thumbnail).url)
-              || str((Array.isArray(author.thumbnails) ? author.thumbnails[0] : undefined)?.url),
-            text: textOf(c.content),
-            likeText: str(c.like_count) || undefined,
-            publishedText: str(c.published_time) || undefined,
-          });
+          const canReply = Boolean(thread)
+            && (t.has_replies === true || Boolean(t.comment_replies_data))
+            && typeof t.getReplies === 'function';
+          return canReply ? {
+            kind: 'replies', route: 'local', videoId, sort,
+            parentId: c.id, localThread: thread, at: this.now(),
+          } : undefined;
+        },
+      });
+  }
+
+  private instanceCommentPage(
+    raw: RawCommentPage, base: string, route: 'invidious' | 'piped',
+    videoId: string, sort: CommentSort, requestedSort: CommentSort,
+    stripReplyCursors = false,
+  ): CommentPage {
+    return this.wrapCommentPage(raw, {
+      videoId, sort, requestedSort, route, stripReplyCursors,
+      nextCursor: raw.continuation ? () => ({
+        kind: 'comments', route, base, videoId, sort,
+        rawToken: raw.continuation, at: this.now(),
+      }) : undefined,
+      replyCursor: (c) => (c.repliesContinuation ? {
+        kind: 'replies', route, base, videoId, sort,
+        parentId: c.id, rawToken: c.repliesContinuation, at: this.now(),
+      } : undefined),
+    });
+  }
+
+  private async fetchInstanceComments(
+    route: 'invidious' | 'piped', base: string, videoId: string,
+    opts: { sort: CommentSort; rawToken?: string; replies?: boolean },
+  ): Promise<RawCommentPage> {
+    const id = encodeURIComponent(videoId);
+    if (route === 'invidious') {
+      const params = new URLSearchParams();
+      if (opts.rawToken) params.set('continuation', opts.rawToken);
+      else params.set('sort_by', opts.sort === 'newest' ? 'new' : 'top');
+      // Reply continuations need the action flag Invidious' own web UI
+      // sends; plain next-page continuations must not carry it.
+      if (opts.replies) params.set('action', 'action_get_comment_replies');
+      const data = await this.routeJson(
+        `${base}/api/v1/comments/${id}?${params.toString()}`);
+      return parseInvidiousComments(data, base);
+    }
+    const params = new URLSearchParams();
+    if (opts.rawToken) params.set('nextpage', opts.rawToken);
+    const query = params.toString();
+    const data = await this.routeJson(
+      `${base}/comments/${id}${query ? `?${query}` : ''}`);
+    return parsePipedComments(data);
+  }
+
+  /**
+   * One page of comments. Without `continuation`: full route ladder
+   * (local -> Invidious -> Piped, empty answers fall through — the local
+   * route can answer zero comments, or throw HTTP 403 from /next, for
+   * videos that plainly have comments; verified live 2026-12-11).
+   * With `continuation`: sticky to the issuing route/instance.
+   *
+   * Sort: local TOP_COMMENTS/NEWEST_FIRST and Invidious sort_by=top|new
+   * honour `newest`; Piped has no sort parameter, so if Piped wins a
+   * newest request the page is flagged sortFallback instead of silently
+   * pretending — the UI tells the user it is showing top comments.
+   */
+  async getCommentsPage(
+    videoId: string,
+    opts: { sort?: CommentSort; continuation?: string } = {},
+  ): Promise<CommentPage> {
+    const requestedSort = opts.sort ?? 'top';
+    if (opts.continuation) {
+      const token = opts.continuation;
+      const cursor = this.claimCursor(token, videoId, 'comments');
+      try {
+        let page: CommentPage;
+        if (cursor.route === 'local') {
+          const local = rec(cursor.localPage);
+          if (typeof local.getContinuation !== 'function') {
+            throw new Error('This comments page has expired — reopen comments to start again.');
+          }
+          const next = await (local.getContinuation as () => Promise<unknown>).call(local);
+          page = this.localCommentPage(next, videoId, cursor.sort);
+        } else {
+          const raw = await this.fetchInstanceComments(
+            cursor.route, cursor.base ?? '', videoId,
+            { sort: cursor.sort, rawToken: cursor.rawToken });
+          page = this.instanceCommentPage(
+            raw, cursor.base ?? '', cursor.route, videoId, cursor.sort, cursor.sort);
         }
-        return out;
+        this.releaseCursor(token, true);
+        return page;
+      } catch (err) {
+        this.releaseCursor(token, false); // retryable with the same token
+        throw err;
+      }
+    }
+    return this.ladder<CommentPage>('getComments',
+      async (yt) => {
+        const page = await yt.getComments(
+          videoId, requestedSort === 'newest' ? 'NEWEST_FIRST' : 'TOP_COMMENTS');
+        return this.localCommentPage(page, videoId, requestedSort);
       },
-      async (base) => {
-        const data = rec(await this.routeJson(
-          `${base}/api/v1/comments/${encodeURIComponent(videoId)}`));
-        const items = Array.isArray(data.comments) ? data.comments : [];
-        return items.map((raw: unknown) => {
-          const c = rec(raw);
-          const thumbs = Array.isArray(c.authorThumbnails) ? c.authorThumbnails : [];
-          return {
-            id: str(c.commentId), author: str(c.author),
-            avatar: absUrl(str(thumbs.at(-1)?.url), base),
-            text: str(c.content),
-            likeCount: num(c.likeCount),
-            likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
-            publishedText: str(c.publishedText) || undefined,
-          };
+      async (base) => this.instanceCommentPage(
+        await this.fetchInstanceComments('invidious', base, videoId,
+          { sort: requestedSort }),
+        base, 'invidious', videoId, requestedSort, requestedSort),
+      async (base) => this.instanceCommentPage(
+        await this.fetchInstanceComments('piped', base, videoId,
+          { sort: requestedSort }),
+        base, 'piped', videoId, 'top', requestedSort),
+      // Empty-but-has-continuation / explicitly-disabled pages are real
+      // answers; a bare empty page is a miss and falls through. Only when
+      // every route answers bare-empty is that page returned.
+      {
+        isEmpty: (page) => page.comments.length === 0
+          && !page.hasMore && !page.disabled,
+      });
+  }
+
+  /**
+   * Replies for one comment, paginated with the same opaque cursors:
+   * pass the comment's `repliesContinuation` first, then each returned
+   * page's `continuation`. Sticky to the issuing route (local thread
+   * getReplies/getContinuation, Invidious replies continuation, Piped
+   * repliesPage via ?nextpage=). Nested reply cursors are stripped —
+   * replies-to-replies are not a separate list on any route.
+   */
+  async getCommentReplies(
+    videoId: string, continuation: string,
+  ): Promise<CommentPage> {
+    const cursor = this.claimCursor(continuation, videoId, 'replies');
+    try {
+      const page = await this.fetchCommentReplies(cursor, videoId);
+      this.releaseCursor(continuation, true);
+      return page;
+    } catch (err) {
+      this.releaseCursor(continuation, false);
+      throw err;
+    }
+  }
+
+  private async fetchCommentReplies(
+    cursor: CommentCursor, videoId: string,
+  ): Promise<CommentPage> {
+    if (cursor.route === 'local') {
+      const thread = rec(cursor.localThread);
+      const started = Array.isArray(thread.replies);
+      const fn = started ? thread.getContinuation : thread.getReplies;
+      if (typeof fn !== 'function') {
+        throw new Error('Replies are no longer available for this comment.');
+      }
+      await (fn as () => Promise<unknown>).call(thread);
+      const replies = (Array.isArray(thread.replies) ? thread.replies : [])
+        .map((r: unknown) => parseLocalComment(r))
+        .filter((r): r is CommentItem => r !== null);
+      let hasMore = false;
+      try { hasMore = thread.has_continuation === true; } catch { hasMore = false; }
+      return this.wrapCommentPage(
+        { comments: dedupeComments(replies) },
+        {
+          videoId, sort: cursor.sort, requestedSort: cursor.sort,
+          route: 'local', stripReplyCursors: true,
+          nextCursor: hasMore ? () => ({
+            kind: 'replies', route: 'local', videoId, sort: cursor.sort,
+            parentId: cursor.parentId, localThread: cursor.localThread,
+            at: this.now(),
+          }) : undefined,
+          replyCursor: () => undefined,
         });
-      },
-      async (base) => {
-        const data = rec(await this.routeJson(
-          `${base}/comments/${encodeURIComponent(videoId)}`));
-        const items = Array.isArray(data.comments) ? data.comments : [];
-        return items.map((raw: unknown) => {
-          const c = rec(raw);
-          return {
-            id: str(c.commentId), author: str(c.author),
-            avatar: str(c.thumbnail), text: str(c.commentText),
-            likeCount: num(c.likeCount),
-            likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
-            publishedText: str(c.commentedTime) || undefined,
-          };
-        });
-      },
-      { isEmpty: (comments) => comments.length === 0 });
+    }
+    const raw = await this.fetchInstanceComments(
+      cursor.route, cursor.base ?? '', videoId,
+      { sort: cursor.sort, rawToken: cursor.rawToken, replies: true });
+    // The replies page's own continuation is the next *replies* page, so
+    // re-wrap it as a replies cursor, not a top-level comments cursor.
+    const page = this.wrapCommentPage(raw, {
+      videoId, sort: cursor.sort, requestedSort: cursor.sort,
+      route: cursor.route, stripReplyCursors: true,
+      nextCursor: raw.continuation ? () => ({
+        kind: 'replies', route: cursor.route, base: cursor.base,
+        videoId, sort: cursor.sort, parentId: cursor.parentId,
+        rawToken: raw.continuation, at: this.now(),
+      }) : undefined,
+      replyCursor: () => undefined,
+    });
+    return { ...page, totalCount: undefined, totalCountText: undefined };
+  }
+
+  /** Back-compat: first page's comments only. Prefer getCommentsPage. */
+  async getComments(
+    videoId: string, sort: CommentSort = 'top',
+  ): Promise<CommentItem[]> {
+    return (await this.getCommentsPage(videoId, { sort })).comments;
   }
 
   async getTrending(): Promise<VideoSummary[]> {

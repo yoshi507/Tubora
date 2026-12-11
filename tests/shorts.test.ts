@@ -194,6 +194,22 @@ describe('reactions and stream picking', () => {
       hlsManifestUrl: 'hls',
     })).toBe('mp4-high');
     expect(pickShortStream({ formats: [fmt('v', { hasAudio: false })], hlsManifestUrl: 'hls' })).toBe('hls');
+    // Proxied-route muxed beats a higher-bitrate WEB direct URL, and
+    // Invidious HLS beats the legacy (iOS) HLS field.
+    expect(pickShortStream({
+      formats: [
+        fmt('https://rr.googlevideo.com/v', { bitrate: 900_000, source: 'web' }),
+        fmt('https://piped-proxy.example/v', { bitrate: 300_000, source: 'piped' }),
+      ],
+    })).toBe('https://piped-proxy.example/v');
+    expect(pickShortStream({
+      formats: [],
+      hlsManifestUrl: 'https://manifest.googlevideo.com/hls.m3u8',
+      manifests: [
+        { url: 'https://manifest.googlevideo.com/hls.m3u8', kind: 'hls', source: 'ios' },
+        { url: 'https://inv.example/hls.m3u8', kind: 'hls', source: 'invidious' },
+      ],
+    })).toBe('https://inv.example/hls.m3u8');
     expect(pickShortStream({ formats: [fmt('v', { hasAudio: false })] })).toBeNull();
     expect(pickShortStream({})).toBeNull();
   });

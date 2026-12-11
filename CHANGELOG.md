@@ -4,6 +4,24 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-11
+
+### Fixed
+- Playback candidates are route-diverse and source-tagged (iOS HLS/AAC,
+  Invidious HLS/audio, proxied muxed, DASH) with per-candidate request
+  headers applied in ExoPlayer, instead of a wall of same-route AAC
+  formats that 403 together. Shorts with only adaptive formats get a
+  generated DASH candidate instead of "no playable stream". Retry
+  re-mints fresh stream URLs instead of reusing cached ones.
+- Playback errors are concise (no duplicated wall of text) with a
+  Copy diagnostics button naming route/client/status per candidate.
+
+### Added
+- Comments are a button with count + top-comment preview opening a
+  bottom sheet (mobile) / panel (desktop) with the full paginated
+  comment list (infinite scroll + load more), replies expansion and
+  Top/Newest sort. Up next is reachable without scrolling past comments.
+
 ## [0.1.5] - 2026-12-11
 
 ### Fixed
