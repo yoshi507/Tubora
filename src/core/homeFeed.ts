@@ -141,3 +141,53 @@ export function dedupeSectionVideos<T extends { id: string }>(
     return true;
   }));
 }
+
+/** Max videos rendered per home section (DOM/image cost cap). */
+export const HOME_SECTION_CAPS: Record<HomeSectionKind, number> = {
+  continue: 8,
+  subscriptions: 12,
+  interest: 8,
+  trending: 12,
+};
+export function sectionItemCap(kind: HomeSectionKind): number {
+  return HOME_SECTION_CAPS[kind];
+}
+
+/** Fetchable sections loaded immediately; the rest wait until near the viewport. */
+export const INITIAL_HOME_SECTIONS = 2;
+
+/**
+ * Ids of the first `count` fetchable (non-continue) sections, in plan
+ * order. These load in parallel on mount; later sections are deferred
+ * (IntersectionObserver) so first paint isn't competing with up to
+ * nine extraction requests at once.
+ */
+export function initialFetchSectionIds(
+  plan: readonly HomeSection[],
+  count: number = INITIAL_HOME_SECTIONS,
+): Set<string> {
+  return new Set(
+    plan.filter((s) => s.kind !== 'continue').slice(0, Math.max(0, count)).map((s) => s.id),
+  );
+}
+
+/**
+ * Right-size a YouTube thumbnail URL for a card. Extraction may hand us
+ * maxresdefault (1280px) for a ~330px-wide card; hqdefault (480px) for
+ * cards and mqdefault (320px) for 168px rows decode far faster on
+ * Android WebView. Non-ytimg URLs (Invidious/Piped/DeArrow) pass through.
+ */
+export function cardThumbnail(url: string, layout: 'card' | 'row' = 'card'): string {
+  if (!url) return url;
+  const wanted = layout === 'row' ? 'mqdefault' : 'hqdefault';
+  return url.replace(
+    /(i\.ytimg\.com\/vi\/[^/]+\/)(?:maxresdefault|sddefault|hq720)(\.jpg)/,
+    `$1${wanted}$2`,
+  );
+}
+
+/** Right-size a Google-hosted channel avatar (`=s176-…` -> `=s152`, 2x the 76px slot). */
+export function channelAvatar(url: string, size = 152): string {
+  if (!url) return url;
+  return url.replace(/=s\d+(?=[-/?#]|$)/, `=s${size}`);
+}

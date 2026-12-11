@@ -198,7 +198,7 @@ export async function svcSubscriptionFeed(channelIds: string[]): Promise<VideoSu
 }
 
 /* ---- playback: hand the <video> element + details to PlayerController if present ---- */
-export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails): Promise<boolean> {
+export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, opts: { audioOnly?: boolean } = {}): Promise<boolean> {
   const mod = await loadModule('playback');
   const controller = instantiate(mod, ['PlayerController', 'createPlayerController'], [{}]);
   if (!controller) return false;
@@ -214,7 +214,7 @@ export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails):
         try { sponsorSegments = await call(ex, ['getSponsorSegments'], [details.id]); } catch { sponsorSegments = undefined; }
       }
     }
-    await call(controller, ['load', 'setVideo'], [details, { audioOnly: settings.audioOnlyDefault, sponsorSegments }]);
+    await call(controller, ['load', 'setVideo'], [details, { audioOnly: opts.audioOnly ?? settings.audioOnlyDefault, sponsorSegments }]);
     return true;
   } catch { return false; }
 }

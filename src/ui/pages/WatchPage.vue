@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { CommentItem, VideoDetails } from '@/core/types';
 import { attachPlayer, svcComments, svcVideo } from '@/stores/services';
+import { buildPlaybackCandidates, type PlaybackCandidate } from '@/core/playback';
 import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingsStore } from '@/stores/settings';
@@ -31,22 +32,30 @@ const showDesc = ref(false);
 const playlistSheet = ref(false);
 const newPlaylist = ref('');
 const audioOnly = ref(settings.settings.audioOnlyDefault);
+const playbackError = ref<string | null>(null);
+const streamLabel = ref('');
 let saveTimer: ReturnType<typeof setInterval> | null = null;
+let attachedForId = '';
+let candidateCursor = 0;
 
 const summary = computed(() => details.value ? { ...details.value } : null);
-const nativeSrc = computed(() => {
-  const d = details.value; if (!d) return '';
-  const progressive = d.formats.find((f) => f.hasAudio && f.hasVideo) ?? d.formats.find((f) => f.hasAudio);
-  return progressive?.url ?? d.hlsManifestUrl ?? '';
+const candidates = computed<PlaybackCandidate[]>(() => {
+  const d = details.value; if (!d) return [];
+  const nativeHls = Boolean(d.hlsManifestUrl) && Boolean(videoEl.value)
+    && videoEl.value!.canPlayType('application/vnd.apple.mpegurl') !== '';
+  return buildPlaybackCandidates(d, { audioOnly: audioOnly.value, nativeHls });
 });
 
 async function load() {
   const id = String(route.params.id);
   loading.value = true; error.value = null; details.value = null; comments.value = []; commentsState.value = 'idle';
+  playbackError.value = null; streamLabel.value = ''; attachedForId = ''; candidateCursor = 0;
   try {
     details.value = await svcVideo(id);
     player.play(details.value, details.value.related.length ? [details.value, ...details.value.related] : undefined);
     player.audioOnly = audioOnly.value;
+    // Duration from metadata immediately, even if every stream fails.
+    if (details.value.durationSec) player.durationSec = details.value.durationSec;
     library.recordHistory({ videoId: id, title: details.value.title, channelName: details.value.channelName,
       thumbnail: details.value.thumbnail, positionSec: 0, durationSec: details.value.durationSec, watchedAt: Date.now() });
     loadComments(id);
@@ -58,15 +67,79 @@ async function loadComments(id: string) {
   try { comments.value = await svcComments(id); commentsState.value = 'done'; }
   catch { commentsState.value = 'error'; }
 }
-watch(details, async (d) => {
-  if (!d || !videoEl.value) return;
-  const attached = await attachPlayer(videoEl.value, d);
-  if (!attached && nativeSrc.value) { videoEl.value.src = nativeSrc.value; }
-  videoEl.value.play().catch(() => { /* autoplay policy: user presses play */ });
+// Watch BOTH details and the element: the old watch(details) fired while
+// the skeleton was still up (videoEl null) and never re-ran once the
+// <video> rendered, so no src was ever set and the player sat at 0:00.
+watch([details, videoEl], async ([d, el]) => {
+  if (!d || !el || attachedForId === d.id) return;
+  attachedForId = d.id;
+  const attached = await attachPlayer(el, d, { audioOnly: audioOnly.value });
+  if (!attached) {
+    // PlayerController unavailable or every candidate failed: walk the
+    // candidate list directly so the user still gets playback or an
+    // honest error with a next-stream retry.
+    tryNextCandidate(true);
+    return;
+  }
+  el.play().catch(() => { /* autoplay policy: user presses play */ });
 });
+function onPlaybackStatus(e: Event) {
+  const detail = (e as CustomEvent<{ error: string | null; candidateLabel: string | null }>).detail;
+  playbackError.value = detail?.error ?? null;
+  if (detail?.candidateLabel) streamLabel.value = detail.candidateLabel;
+}
+function tryNextCandidate(fromStart = false) {
+  const el = videoEl.value;
+  // Plain-src retry can't do Shaka/MSE manifests; skip those here.
+  const list = candidates.value.filter((c) => !c.viaShaka);
+  if (!el || !list.length) {
+    playbackError.value = 'No playable stream was returned for this video.';
+    return;
+  }
+  if (fromStart) candidateCursor = 0;
+  const candidate = list[candidateCursor % list.length];
+  candidateCursor += 1;
+  playbackError.value = null;
+  streamLabel.value = candidate.label;
+  const position = el.currentTime;
+  el.src = candidate.url;
+  el.load();
+  if (position > 1) {
+    el.addEventListener('loadedmetadata', () => { el.currentTime = position; }, { once: true });
+  }
+  el.play().catch(() => { /* user presses play */ });
+}
+async function retryPlayback() {
+  playbackError.value = null;
+  attachedForId = '';
+  await nextTick();
+  if (details.value && videoEl.value) {
+    attachedForId = details.value.id;
+    const attached = await attachPlayer(videoEl.value, details.value, { audioOnly: audioOnly.value });
+    if (!attached) tryNextCandidate(true);
+    else videoEl.value.play().catch(() => undefined);
+  }
+}
+function toggleAudioOnly() {
+  audioOnly.value = !audioOnly.value;
+  player.audioOnly = audioOnly.value;
+  // Actually switch streams (audio candidate <-> video candidate),
+  // keeping position, instead of only hiding the picture.
+  candidateCursor = 0;
+  void nextTick(() => tryNextCandidate(true));
+}
 function onTime() {
   const el = videoEl.value; if (!el) return;
-  player.positionSec = el.currentTime; player.durationSec = el.duration || details.value?.durationSec || 0;
+  player.positionSec = el.currentTime;
+  player.durationSec = (Number.isFinite(el.duration) && el.duration > 0)
+    ? el.duration : details.value?.durationSec || player.durationSec || 0;
+}
+function onVideoError() {
+  // Candidate fallthrough inside PlayerController handles load-time
+  // errors; this catches post-load failures for the overlay UI.
+  if (!playbackError.value && videoEl.value?.error) {
+    playbackError.value = 'This stream stopped working. Try the next stream or retry.';
+  }
 }
 function persistPosition() {
   const d = details.value, el = videoEl.value;
@@ -135,10 +208,35 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
               playsinline
               :class="{ hidden: audioOnly }"
               @timeupdate="onTime"
+              @loadedmetadata="onTime"
               @play="player.playing = true"
               @pause="player.playing = false; persistPosition()"
               @ended="onEnded"
+              @error="onVideoError"
+              @tubora:playback-status="onPlaybackStatus"
             />
+            <div
+              v-if="playbackError"
+              class="playback-error"
+              role="alert"
+            >
+              <p>{{ playbackError }}</p>
+              <div class="row wrap">
+                <button
+                  class="btn btn-primary"
+                  @click="retryPlayback"
+                >
+                  Retry playback
+                </button>
+                <button
+                  v-if="candidates.length > 1"
+                  class="btn btn-ghost"
+                  @click="tryNextCandidate()"
+                >
+                  Try next stream{{ streamLabel ? ` (now: ${streamLabel})` : '' }}
+                </button>
+              </div>
+            </div>
           </div>
           <h1 class="title">
             {{ details.title }}
@@ -163,7 +261,7 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
             <button
               class="chip"
               :aria-pressed="audioOnly"
-              @click="audioOnly = !audioOnly; player.audioOnly = audioOnly"
+              @click="toggleAudioOnly"
             >
               ♪ Audio only
             </button>
@@ -328,7 +426,10 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
 .watch { max-width: 1500px; }
 .layout { display: grid; gap: var(--space-5); }
 @media (min-width: 1080px) { .layout { grid-template-columns: minmax(0, 1fr) 380px; } }
-.stage { border-radius: var(--radius-l); overflow: hidden; padding: 0; background: #000; }
+.stage { border-radius: var(--radius-l); overflow: hidden; padding: 0; background: #000; position: relative; }
+.playback-error { position: absolute; inset: auto 12px 12px; padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-m); background: color-mix(in srgb, #000 72%, transparent); color: #fff; }
+.playback-error p { margin: 0 0 var(--space-3); overflow-wrap: anywhere; }
 video { width: 100%; aspect-ratio: 16/9; display: block; background: #000; }
 video.hidden { height: 0; aspect-ratio: auto; }
 .audio-art { width: 100%; aspect-ratio: 16/9; object-fit: cover; }

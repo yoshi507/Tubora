@@ -41,7 +41,9 @@ export function chooseFormat(
   const byBitrate = (a: StreamFormat, b: StreamFormat) =>
     (b.bitrate ?? 0) - (a.bitrate ?? 0);
   if (audioOnly) {
-    const audio = usable.filter((f) => f.hasAudio && !f.hasVideo).sort(byBitrate);
+    const audio = usable.filter((f) => f.hasAudio && !f.hasVideo)
+      .sort((a, b) => originRank(a.url) - originRank(b.url)
+        || codecRank(a) - codecRank(b) || byBitrate(a, b));
     if (audio.length) return audio[0];
     return usable.filter((f) => f.hasAudio).sort(byBitrate)[0] ?? usable[0];
   }
@@ -49,8 +51,10 @@ export function chooseFormat(
   if (muxed.length) {
     const withinCap = muxed.filter((f) => heightOf(f) === 0 || heightOf(f) <= maxHeight);
     const pool = withinCap.length ? withinCap : muxed;
+    // Proxied muxed first (CORS/range, no PO-token 403), then height.
     return [...pool].sort((a, b) =>
-      heightOf(b) - heightOf(a) || byBitrate(a, b))[0];
+      originRank(a.url) - originRank(b.url)
+      || heightOf(b) - heightOf(a) || byBitrate(a, b))[0];
   }
   const videoOnly = usable.filter((f) => f.hasVideo);
   if (videoOnly.length) {
@@ -58,6 +62,169 @@ export function chooseFormat(
       heightOf(b) - heightOf(a) || byBitrate(a, b))[0];
   }
   return usable.sort(byBitrate)[0];
+}
+
+/* ------------------------------------------------- playback candidates */
+
+/**
+ * Where a stream URL is served from. Verified live 2026-12-11:
+ * - googlevideo/youtube: no CORS headers, so Shaka/fetch segment loads are
+ *   blocked in a WebView, but a plain media-element `src` load is not
+ *   CORS-gated and direct adaptive/muxed URLs serve range requests (206).
+ *   Exception: deciphered WEB-client muxed URLs answer 403 without a PO
+ *   token, so they must never be the only candidate tried.
+ * - proxied (Piped proxy / instance host): CORS `*` + range support;
+ *   playable via src and via Shaka.
+ * - lbry (odycdn): muxed but often multi-GB; last resort on mobile data.
+ */
+export type StreamOrigin = 'proxied' | 'googlevideo' | 'youtube' | 'lbry' | 'data' | 'other';
+
+export function classifyStreamUrl(url: string): StreamOrigin {
+  if (url.startsWith('data:')) return 'data';
+  try {
+    const host = new URL(url).host.toLowerCase();
+    if (host.endsWith('googlevideo.com')) return 'googlevideo';
+    if (host.endsWith('youtube.com')) return 'youtube';
+    if (host.endsWith('odycdn.com')) return 'lbry';
+    return 'proxied';
+  } catch { return 'other'; }
+}
+
+export type CandidateKind = 'hls' | 'dash' | 'muxed' | 'audio' | 'video-only';
+export interface PlaybackCandidate {
+  kind: CandidateKind;
+  url: string;
+  /** Human label for error/retry UI, e.g. "Proxied 360p", "HLS stream". */
+  label: string;
+  origin: StreamOrigin;
+  format?: StreamFormat;
+  /** True when this candidate needs Shaka (MSE) rather than plain src. */
+  viaShaka: boolean;
+}
+
+function codecRank(format: StreamFormat): number {
+  // Android WebViews reliably decode AVC+AAC; VP9 varies, AV1 rarely.
+  const mime = format.mimeType.toLowerCase();
+  if (mime.includes('avc1') || mime.includes('mp4a')) return 0;
+  if (mime.includes('vp9') || mime.includes('vp09') || mime.includes('opus')) return 1;
+  if (mime.includes('av01')) return 3;
+  return 2;
+}
+function originRank(url: string): number {
+  const origin = classifyStreamUrl(url);
+  return origin === 'proxied' ? 0 : origin === 'lbry' ? 3 : 1;
+}
+
+/**
+ * Ordered list of ways to play `details`, most-likely-to-work first.
+ * The player tries each in turn on error/stall instead of betting on one
+ * stream and sitting at 0:00.
+ *
+ * Video: native HLS (media-element load, no CORS; carries audio+video at
+ * real quality) -> proxied muxed -> direct muxed -> Shaka manifest (only
+ * proxied manifests first; googlevideo/data manifests are CORS-suspect and
+ * go later) -> LBRY muxed -> silent video-only (AVC, capped height).
+ * Audio: proxied audio -> direct audio (mp4/AAC first) -> proxied muxed ->
+ * direct muxed -> native HLS -> LBRY.
+ */
+export function buildPlaybackCandidates(
+  details: VideoDetails,
+  opts: { audioOnly?: boolean; nativeHls?: boolean; maxHeight?: number } = {},
+): PlaybackCandidate[] {
+  const maxHeight = opts.maxHeight ?? 1080;
+  const formats = details.formats.filter((f) => f.url);
+  const out: PlaybackCandidate[] = [];
+  const seen = new Set<string>();
+  const push = (c: PlaybackCandidate) => {
+    if (!c.url || seen.has(c.url)) return;
+    seen.add(c.url);
+    out.push(c);
+  };
+  const fmtCandidate = (kind: CandidateKind, f: StreamFormat, label: string) =>
+    push({ kind, url: f.url, label, origin: classifyStreamUrl(f.url), format: f, viaShaka: false });
+
+  const muxed = formats.filter((f) => f.hasAudio && f.hasVideo)
+    .sort((a, b) => originRank(a.url) - originRank(b.url)
+      || codecRank(a) - codecRank(b)
+      || Math.min(heightOf(b) || 360, maxHeight) - Math.min(heightOf(a) || 360, maxHeight)
+      || (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  const proxiedMuxed = muxed.filter((f) => classifyStreamUrl(f.url) === 'proxied');
+  const directMuxed = muxed.filter((f) => ['googlevideo', 'youtube', 'other']
+    .includes(classifyStreamUrl(f.url)));
+  const lbryMuxed = muxed.filter((f) => classifyStreamUrl(f.url) === 'lbry');
+  const audio = formats.filter((f) => f.hasAudio && !f.hasVideo)
+    .sort((a, b) => originRank(a.url) - originRank(b.url)
+      || codecRank(a) - codecRank(b)
+      || (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  const hls = details.hlsManifestUrl;
+  const dash = details.dashManifestUrl;
+  const manifestCandidate = (kind: 'hls' | 'dash', url: string | undefined, viaShaka: boolean) => {
+    if (!url) return;
+    push({
+      kind, url, viaShaka, origin: classifyStreamUrl(url),
+      label: kind === 'hls' ? 'HLS stream' : 'DASH stream',
+    });
+  };
+
+  if (opts.audioOnly) {
+    for (const f of audio) fmtCandidate('audio', f, `Audio ${f.qualityLabel ?? ''}`.trim());
+    for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
+    for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+    if (opts.nativeHls) manifestCandidate('hls', hls, false);
+    for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
+    return out.slice(0, 8);
+  }
+
+  if (opts.nativeHls) manifestCandidate('hls', hls, false);
+  for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
+  for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+  // Shaka only where manifest+segments are plausibly fetchable: proxied
+  // manifests first, CORS-suspect googlevideo/data manifests after.
+  const shakaManifests = [dash, hls].filter((u): u is string => Boolean(u))
+    .sort((a, b) => originRank(a) - originRank(b));
+  for (const url of shakaManifests) {
+    if (url === hls && opts.nativeHls) continue; // already the native candidate
+    manifestCandidate(url === dash ? 'dash' : 'hls', url, true);
+  }
+  for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
+  const videoOnly = formats.filter((f) => f.hasVideo && !f.hasAudio)
+    .filter((f) => (heightOf(f) || 720) <= Math.max(maxHeight, 720))
+    .sort((a, b) => codecRank(a) - codecRank(b)
+      || Math.min(heightOf(b) || 720, 720) - Math.min(heightOf(a) || 720, 720)
+      || (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  for (const f of videoOnly.slice(0, 2)) {
+    fmtCandidate('video-only', f, `Video-only ${f.qualityLabel ?? ''} (no audio)`.trim());
+  }
+  return out.slice(0, 8);
+}
+
+/** How long a candidate gets to reach canplay before we try the next. */
+export function candidateTimeoutMs(index: number): number {
+  return index === 0 ? 9_000 : 7_000;
+}
+
+export interface StallSnapshot {
+  elapsedMs: number;
+  timeoutMs: number;
+  readyState: number;
+  currentTime: number;
+  startAtSec: number;
+  hasError: boolean;
+}
+/**
+ * Pure fallthrough decision for one candidate attempt: 'ready' once the
+ * element can play / is progressing, 'failed' on error or stall timeout,
+ * otherwise 'wait'. A metadata-only load (duration known, readyState < 2,
+ * no progress) at timeout is a stall — the old silent 0:00.
+ */
+export function candidateVerdict(s: StallSnapshot): 'ready' | 'failed' | 'wait' {
+  if (s.hasError) return 'failed';
+  // HAVE_CURRENT_DATA (2) already proves the stream serves decodable
+  // media; waiting for canplay (3) can stall on preload policies.
+  if (s.readyState >= 2) return 'ready';
+  if (s.currentTime > s.startAtSec + 0.25) return 'ready';
+  if (s.elapsedMs >= s.timeoutMs) return 'failed';
+  return 'wait';
 }
 
 /** `m:ss` under an hour, `h:mm:ss` above. NaN/negative clamp to `0:00`. */
@@ -252,6 +419,8 @@ export interface PlayerCallbacks {
   /** Resolve the next queue summary into playable details. */
   loadNext?: (summary: VideoSummary) => Promise<VideoDetails>;
   onError?: (error: Error) => void;
+  /** A candidate stream started working (label for UI/diagnostics). */
+  onCandidate?: (candidate: PlaybackCandidate, index: number, total: number) => void;
 }
 export const DEFAULT_SKIP_CATEGORIES = ['sponsor', 'selfpromo', 'interaction'] as const;
 
@@ -273,6 +442,14 @@ export class PlayerController {
   private bgActive = false;
   private notificationPermissionRequested = false;
   private lastPositionSync: PositionSyncMark | null = null;
+  /** Incremented per load()/destroy() so stale attempts stop touching the element. */
+  private loadGeneration = 0;
+  /** True while load() is walking candidates; element errors are handled there. */
+  private loadingCandidate = false;
+  private shakaErrorHook: ((message: string) => void) | null = null;
+  /** Candidates of the current load, for retry-next-stream UI. */
+  private candidates: PlaybackCandidate[] = [];
+  private candidateIndex = -1;
 
   constructor(
     private callbacks: PlayerCallbacks = {},
@@ -308,7 +485,13 @@ export class PlayerController {
     on('ended', () => { void this.handleEnded(); });
     on('error', () => {
       const err = videoEl.error;
-      if (err) this.callbacks.onError?.(new Error(`Media error ${err.code}: ${err.message}`));
+      // During candidate fallthrough load() owns error handling; only
+      // surface errors that arrive after a candidate was accepted.
+      if (err && !this.loadingCandidate) {
+        const error = new Error(`Media error ${err.code}: ${err.message || 'stream failed'}`);
+        this.callbacks.onError?.(error);
+        this.reportStatus(error.message);
+      }
     });
     this.subscribeBackgroundAudio();
     await this.ensureShaka();
@@ -436,6 +619,13 @@ export class PlayerController {
         streaming: { bufferingGoal: 30, rebufferingGoal: 2 },
         abr: { enabled: true },
       });
+      // Segment/manifest failures after load() resolves used to be silent
+      // (stuck at 0:00). Route them into the candidate attempt waiter.
+      this.shakaPlayer.addEventListener('error', (event: Event) => {
+        const detail = (event as Event & { detail?: { code?: number; message?: string } }).detail;
+        this.shakaErrorHook?.(
+          `Shaka error ${detail?.code ?? ''} ${detail?.message ?? ''}`.trim());
+      });
       return this.shakaPlayer;
     } catch {
       this.shakaFailed = true; // native src fallback still works
@@ -443,37 +633,69 @@ export class PlayerController {
     }
   }
 
+  /**
+   * Load details by walking the candidate list (see
+   * buildPlaybackCandidates) until one actually reaches canplay/progress.
+   * Each candidate gets an error+stall timeout; failures fall through to
+   * the next route/format instead of sitting silently at 0:00. Only when
+   * every candidate fails does load() throw, with every attempt named.
+   */
   async load(details: VideoDetails, opts: LoadOptions = {}): Promise<void> {
     if (!this.video) throw new Error('PlayerController.load called before attach()');
+    const generation = ++this.loadGeneration;
     this.details = details;
     this.segments = opts.sponsorSegments ?? [];
     const startAt = Math.max(0, opts.startAtSec ?? 0);
     const audioOnly = opts.audioOnly ?? false;
-    const player = audioOnly ? null : await this.ensureShaka();
-    let loaded = false;
+    // Duration is known from metadata right away; don't wait for the
+    // element (music UI showed --:-- until/unless a stream loaded).
+    this.reportStatus(null, details.durationSec);
+    this.callbacks.onPosition?.(startAt, details.durationSec ?? 0);
 
-    if (player && (details.dashManifestUrl || details.hlsManifestUrl)) {
-      try {
-        await player.load(
-          (details.dashManifestUrl ?? details.hlsManifestUrl) as string, startAt);
-        loaded = true;
-      } catch { loaded = false; }
+    const nativeHls = Boolean(details.hlsManifestUrl)
+      && this.video.canPlayType('application/vnd.apple.mpegurl') !== '';
+    this.candidates = buildPlaybackCandidates(details, {
+      audioOnly, nativeHls, maxHeight: opts.maxHeight,
+    });
+    if (!this.candidates.length) {
+      const error = new Error('No playable stream was returned for this video.');
+      this.reportStatus(error.message, details.durationSec);
+      throw error;
     }
-    if (!loaded) {
-      const format = chooseFormat(details.formats, audioOnly, opts.maxHeight);
-      const nativeHls = details.hlsManifestUrl
-        && this.video.canPlayType('application/vnd.apple.mpegurl');
-      const src = audioOnly ? format?.url
-        : nativeHls ? details.hlsManifestUrl : format?.url ?? details.hlsManifestUrl;
-      if (!src) throw new Error('No playable stream for this video');
-      if (player) { try { await player.unload(); } catch { /* already unloaded */ } }
-      this.video.src = src;
-      if (startAt > 0) {
-        const seek = () => { if (this.video) this.video.currentTime = startAt; };
-        this.video.addEventListener('loadedmetadata', seek, { once: true });
+
+    const failures: string[] = [];
+    this.loadingCandidate = true;
+    try {
+      for (let i = 0; i < this.candidates.length; i += 1) {
+        if (generation !== this.loadGeneration) return; // superseded
+        const candidate = this.candidates[i];
+        try {
+          await this.attemptCandidate(candidate, i, startAt, generation, opts.autoplay !== false);
+          this.candidateIndex = i;
+          this.callbacks.onCandidate?.(candidate, i, this.candidates.length);
+          this.emitStatusEvent(null, candidate);
+          break;
+        } catch (err) {
+          failures.push(
+            `${candidate.label}: ${err instanceof Error ? err.message : String(err)}`);
+          if (i === this.candidates.length - 1) {
+            const error = new Error(
+              `Couldn't play this ${audioOnly ? 'track' : 'video'} — every stream failed. `
+              + failures.join('; '));
+            this.reportStatus(error.message, details.durationSec);
+            this.emitStatusEvent(error.message, null);
+            this.callbacks.onError?.(error);
+            throw error;
+          }
+        }
       }
+    } finally {
+      if (generation === this.loadGeneration) this.loadingCandidate = false;
     }
-    await this.installCaptions(details, player);
+    if (generation !== this.loadGeneration) return;
+
+    const accepted = this.candidates[this.candidateIndex];
+    await this.installCaptions(details, accepted?.viaShaka ? this.shakaPlayer : null);
     this.updateMediaSession(details);
     // Start/refresh the background service for the new track. Playing state
     // is corrected by the play event (or stays paused if autoplay is off /
@@ -484,6 +706,136 @@ export class PlayerController {
     };
     void this.bg.setNowPlaying(this.nowPlayingInfo(this.playing, startAt));
     if (opts.autoplay !== false) await this.play().catch(() => undefined);
+  }
+
+  /** Candidates from the last load() and which one is playing (retry UI). */
+  get playbackCandidates(): PlaybackCandidate[] { return this.candidates; }
+  get activeCandidateIndex(): number { return this.candidateIndex; }
+
+  private async attemptCandidate(
+    candidate: PlaybackCandidate, index: number, startAt: number,
+    generation: number, autoplay: boolean,
+  ): Promise<void> {
+    const video = this.video as HTMLVideoElement;
+    const timeoutMs = candidateTimeoutMs(index);
+    if (candidate.viaShaka) {
+      const player = await this.ensureShaka();
+      if (!player) throw new Error('Shaka unsupported here');
+      if (generation !== this.loadGeneration) throw new Error('superseded');
+      await this.waitForCandidate(candidate, startAt, timeoutMs, generation, async () => {
+        await player.load(candidate.url, startAt);
+      });
+      return;
+    }
+    if (this.shakaPlayer) {
+      try { await this.shakaPlayer.unload(); } catch { /* already unloaded */ }
+    }
+    if (generation !== this.loadGeneration) throw new Error('superseded');
+    await this.waitForCandidate(candidate, startAt, timeoutMs, generation, async () => {
+      // Force buffering so canplay/loadeddata can fire during the attempt
+      // (default preload=metadata would stall the verdict at readyState 1).
+      video.preload = 'auto';
+      video.removeAttribute('src');
+      video.src = candidate.url;
+      video.load?.();
+      // Best-effort: autoplay policy may reject; buffering still proceeds.
+      if (autoplay) void video.play().catch(() => undefined);
+    });
+  }
+
+  /**
+   * Run `start` (set src / Shaka load) and wait until the element can
+   * actually play, errors, or stalls past the timeout. Resolving on
+   * Shaka's load() alone is not enough: segment fetches fail afterwards.
+   */
+  private waitForCandidate(
+    candidate: PlaybackCandidate,
+    startAt: number,
+    timeoutMs: number,
+    generation: number,
+    start: () => Promise<void>,
+  ): Promise<void> {
+    const video = this.video as HTMLVideoElement;
+    return new Promise<void>((resolve, reject) => {
+      const startedAt = Date.now();
+      let settled = false;
+      const cleanup = () => {
+        clearInterval(poll);
+        for (const type of ['canplay', 'playing', 'error', 'loadedmetadata', 'loadeddata']) {
+          video.removeEventListener(type, check);
+        }
+        if (this.shakaErrorHook === onShakaError) this.shakaErrorHook = null;
+      };
+      const settle = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err); else resolve();
+      };
+      const onShakaError = (message: string) => {
+        if (candidate.viaShaka) settle(new Error(message));
+      };
+      const check = () => {
+        if (generation !== this.loadGeneration) {
+          settle(new Error('superseded'));
+          return;
+        }
+        if (startAt > 0 && video.readyState >= 1
+          && Math.abs(video.currentTime - startAt) > 1
+          && video.currentTime < startAt) {
+          try { video.currentTime = startAt; } catch { /* not seekable yet */ }
+        }
+        const verdict = candidateVerdict({
+          elapsedMs: Date.now() - startedAt,
+          timeoutMs,
+          readyState: video.readyState,
+          currentTime: video.currentTime,
+          startAtSec: startAt,
+          hasError: Boolean(video.error),
+        });
+        if (verdict === 'ready') settle();
+        else if (verdict === 'failed') {
+          settle(new Error(video.error
+            ? `media error ${video.error.code}${video.error.message ? `: ${video.error.message}` : ''}`
+            : `stalled (no progress within ${Math.round(timeoutMs / 1000)}s)`));
+        }
+      };
+      const poll = setInterval(check, 250);
+      for (const type of ['canplay', 'playing', 'error', 'loadedmetadata', 'loadeddata']) {
+        video.addEventListener(type, check);
+      }
+      this.shakaErrorHook = onShakaError;
+      start().then(check).catch((err: unknown) => {
+        settle(err instanceof Error ? err : new Error(String(err)));
+      });
+    });
+  }
+
+  private emitStatusEvent(error: string | null, candidate: PlaybackCandidate | null): void {
+    try {
+      this.video?.dispatchEvent(new CustomEvent('tubora:playback-status', {
+        detail: { error, candidateLabel: candidate?.label ?? null },
+      }));
+    } catch { /* non-DOM test doubles */ }
+  }
+
+  /**
+   * Mirror playback status into the player store so pages that don't own
+   * the media element (music player, mini-player) can show duration and
+   * honest errors. Guarded dynamic import: services.ts constructs this
+   * controller without callbacks, and core must stay importable in tests
+   * without an active Pinia.
+   */
+  private reportStatus(error: string | null, durationSec?: number): void {
+    void (async () => {
+      try {
+        const [{ getActivePinia }, { usePlayerStore }] = await Promise.all([
+          import('pinia'), import('@/stores/player'),
+        ]);
+        if (!getActivePinia()) return;
+        usePlayerStore().setPlaybackStatus(error, durationSec);
+      } catch { /* store unavailable (tests/SSR): element event still fired */ }
+    })();
   }
 
   private async installCaptions(
@@ -667,6 +1019,8 @@ export class PlayerController {
     this.detachFns = [];
   }
   async destroy(): Promise<void> {
+    this.loadGeneration += 1;
+    this.loadingCandidate = false;
     this.detachListeners();
     if (this.sleepInterval) clearInterval(this.sleepInterval);
     this.sleepInterval = null;

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ChannelSummary } from '@/core/types';
+import { channelAvatar } from '@/core/homeFeed';
 import { initials } from '../format';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
@@ -18,10 +19,14 @@ function toggle() {
     >
       <img
         v-if="channel.avatar"
-        :src="channel.avatar"
+        :src="channelAvatar(channel.avatar)"
         alt=""
         class="avatar"
         loading="lazy"
+        decoding="async"
+        fetchpriority="low"
+        width="76"
+        height="76"
       >
       <span
         v-else
@@ -43,9 +48,9 @@ function toggle() {
   </div>
 </template>
 <style scoped>
-.cc { display: grid; gap: var(--space-3); justify-items: center; text-align: center; }
+.cc { display: grid; gap: var(--space-3); justify-items: center; text-align: center; content-visibility: auto; contain-intrinsic-size: auto 190px; }
 .head { display: grid; gap: 4px; justify-items: center; }
-.avatar { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; box-shadow: var(--glass-shadow); }
+.avatar { width: 76px; height: 76px; aspect-ratio: 1; border-radius: 50%; object-fit: cover; box-shadow: var(--glass-shadow); }
 .fallback { display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); font-size: var(--text-xl); font-weight: 800; }
 .name { font-weight: 700; }
 </style>

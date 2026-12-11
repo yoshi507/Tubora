@@ -2,12 +2,13 @@
 import { computed } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
+import { cardThumbnail } from '@/core/homeFeed';
 import { fmtDuration, fmtViews } from '../format';
 import { usePlayerStore } from '@/stores/player';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
 
-const props = withDefaults(defineProps<{ video: VideoSummary; layout?: 'card' | 'row'; progress?: number }>(), { layout: 'card' });
+const props = withDefaults(defineProps<{ video: VideoSummary; layout?: 'card' | 'row'; progress?: number; eager?: boolean }>(), { layout: 'card', eager: false, progress: 0 });
 const router = useRouter();
 const player = usePlayerStore();
 const library = useLibraryStore();
@@ -32,9 +33,13 @@ function later() { session.toast(library.toggleWatchLater(props.video) ? 'Saved 
       @click="open"
     >
       <img
-        :src="video.thumbnail"
+        :src="cardThumbnail(video.thumbnail, layout)"
         :alt="''"
-        loading="lazy"
+        :loading="eager ? 'eager' : 'lazy'"
+        :fetchpriority="eager ? 'high' : 'low'"
+        decoding="async"
+        width="480"
+        height="270"
       >
       <span
         v-if="video.isLive"
@@ -87,11 +92,13 @@ function later() { session.toast(library.toggleWatchLater(props.video) ? 'Saved 
 </template>
 <style scoped>
 .vc { min-width: 0; }
+/* Offscreen cards in long grids skip layout/paint until near the viewport. */
+.vc.card { content-visibility: auto; contain-intrinsic-size: auto 300px; }
 .vc.row { display: flex; gap: var(--space-3); }
 .thumb { position: relative; display: block; width: 100%; padding: 0; border-radius: var(--radius-m); overflow: hidden; aspect-ratio: 16/9; background: var(--surface-solid-2); box-shadow: var(--glass-shadow); }
 .vc.row .thumb { width: 168px; flex: none; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; transition: transform .3s var(--ease); }
-.thumb:hover img { transform: scale(1.04); }
+@media (hover: hover) { .thumb:hover img { transform: scale(1.04); } }
 .badge { position: absolute; right: 8px; bottom: 8px; padding: 2px 7px; border-radius: 7px; background: rgba(4,8,16,.78); color: #fff; font-size: .75rem; font-weight: 700; }
 .badge.live { background: var(--danger); }
 .resume { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(255,255,255,.25); }
@@ -103,4 +110,8 @@ function later() { session.toast(library.toggleWatchLater(props.video) ? 'Saved 
 .acts { display: flex; gap: 6px; margin-top: 6px; opacity: 0; transition: opacity .15s; }
 .vc:hover .acts, .vc:focus-within .acts { opacity: 1; }
 @media (hover: none) { .acts { opacity: 1; } }
+@media (pointer: coarse), (max-width: 819px) {
+  .thumb { box-shadow: 0 2px 10px rgba(0,0,0,.28); }
+  .thumb img { transition: none; }
+}
 </style>

@@ -64,6 +64,43 @@ html[data-glass="off"] .glass { backdrop-filter: none; -webkit-backdrop-filter: 
 .glass-pill { border-radius: var(--radius-pill); }
 .glass-card { border-radius: var(--radius-l); padding: var(--space-4); }
 
+/*
+ * Performance: backdrop-filter is the single most expensive thing we ask
+ * an Android WebView to do — every blurred element re-samples and
+ * re-blurs everything scrolling underneath it, every frame.
+ * On touch / small screens (phones, the Capacitor build):
+ *  - blur radius is capped hard even in Full mode (22px -> 10px;
+ *    Reduced 8px -> 6px) and saturate is toned down;
+ *  - scrolling cards (.glass-card: channel/interest/empty/error cards,
+ *    home section errors) and the little icon tiles inside the More
+ *    sheet get NO backdrop-filter at all — a more opaque tint keeps the
+ *    glass look/legibility without per-frame blur. Bars, sheets, the
+ *    mini-player and toasts keep real blur: few, fixed, small areas.
+ *  - shadows shrink (large-blur shadows are also per-frame paint cost
+ *    on every card that carries --glass-shadow).
+ * Desktop / fine-pointer keeps the full 22px liquid glass untouched.
+ * The Full/Reduced/Off switch still works everywhere; Off already
+ * removes blur entirely above.
+ */
+@media (pointer: coarse), (max-width: 819px) {
+  html[data-glass="full"] {
+    --glass-blur: 10px; --glass-saturate: 140%;
+    --glass-shadow: 0 6px 20px rgba(0,0,0,.32), 0 1px 6px rgba(0,0,0,.22);
+  }
+  html[data-glass="reduced"] {
+    --glass-blur: 6px; --glass-saturate: 120%;
+    --glass-shadow: 0 4px 14px rgba(0,0,0,.28);
+  }
+  html[data-theme="light"][data-glass="full"] {
+    --glass-shadow: 0 6px 18px rgba(31,58,110,.16), 0 1px 6px rgba(31,58,110,.1);
+  }
+  .glass-card, .more-ic {
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    background: color-mix(in srgb, var(--surface-solid) 84%, transparent);
+  }
+  html[data-glass="off"] .glass-card { background: var(--surface-solid); }
+}
+
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass-blur: 0px; }
   .glass { backdrop-filter: none; -webkit-backdrop-filter: none; }

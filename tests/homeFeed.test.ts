@@ -121,3 +121,50 @@ describe('dedupeSectionVideos', () => {
     expect(out.map((s) => s.map((x) => x.id))).toEqual([[], ['b']]);
   });
 });
+
+import {
+  cardThumbnail,
+  channelAvatar,
+  initialFetchSectionIds,
+  sectionItemCap,
+} from '../src/core/homeFeed';
+
+describe('home performance planning', () => {
+  it('loads only the first fetchable sections immediately, deferring the rest', () => {
+    const plan = planHomeSections({
+      interests: ['Tech', 'Gaming', 'AI', 'Linux'],
+      hasSubscriptions: true,
+      hasContinueWatching: true,
+    });
+    // continue is local (no fetch); subscriptions + first interest go first
+    expect([...initialFetchSectionIds(plan)]).toEqual(['subscriptions', 'interest:tech']);
+    expect([...initialFetchSectionIds(plan, 0)]).toEqual([]);
+    expect(initialFetchSectionIds(planHomeSections({ interests: [] }))).toEqual(new Set(['trending']));
+  });
+
+  it('caps rendered items per section', () => {
+    expect(sectionItemCap('interest')).toBeLessThanOrEqual(8);
+    expect(sectionItemCap('trending')).toBeLessThanOrEqual(12);
+    expect(sectionItemCap('subscriptions')).toBeLessThanOrEqual(12);
+    expect(sectionItemCap('continue')).toBeLessThanOrEqual(8);
+  });
+
+  it('right-sizes ytimg thumbnails for cards and rows, passes others through', () => {
+    expect(cardThumbnail('https://i.ytimg.com/vi/abc123/maxresdefault.jpg'))
+      .toBe('https://i.ytimg.com/vi/abc123/hqdefault.jpg');
+    expect(cardThumbnail('https://i.ytimg.com/vi/abc123/sddefault.jpg', 'row'))
+      .toBe('https://i.ytimg.com/vi/abc123/mqdefault.jpg');
+    expect(cardThumbnail('https://i.ytimg.com/vi/abc123/hqdefault.jpg'))
+      .toBe('https://i.ytimg.com/vi/abc123/hqdefault.jpg');
+    expect(cardThumbnail('https://example.com/thumb/maxresdefault.jpg'))
+      .toBe('https://example.com/thumb/maxresdefault.jpg');
+    expect(cardThumbnail('')).toBe('');
+  });
+
+  it('right-sizes google channel avatars', () => {
+    expect(channelAvatar('https://yt3.googleusercontent.com/abc=s176-c-k-c0x00ffffff-no-rj'))
+      .toBe('https://yt3.googleusercontent.com/abc=s152-c-k-c0x00ffffff-no-rj');
+    expect(channelAvatar('https://example.com/avatar.png')).toBe('https://example.com/avatar.png');
+    expect(channelAvatar('')).toBe('');
+  });
+});

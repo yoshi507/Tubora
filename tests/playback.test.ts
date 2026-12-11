@@ -123,3 +123,72 @@ describe('sleep timer', () => {
     expect(timer.check({ ended: true })).toBe(true);
   });
 });
+
+describe('buildPlaybackCandidates / candidateVerdict', () => {
+  const details = {
+    id: 'abc', title: 'T', channelId: 'UC1', channelName: 'C', thumbnail: '',
+    durationSec: 213, description: 'd', captions: [], related: [],
+    hlsManifestUrl: 'https://manifest.googlevideo.com/api/manifest/hls/playlist/index.m3u8',
+    dashManifestUrl: 'https://yt.example/api/manifest/dash/id/abc',
+    formats: [
+      fmt({ url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=18', qualityLabel: '360p' }),
+      fmt({ url: 'https://piped-proxy.example/videoplayback?itag=18', qualityLabel: '360p' }),
+      fmt({ url: 'https://player.odycdn.com/v6/streams/x/y.mp4', qualityLabel: '2160p' }),
+      fmt({ url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=140', hasVideo: false, audioOnly: true, mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128_000 }),
+      fmt({ url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=251', hasVideo: false, audioOnly: true, mimeType: 'audio/webm; codecs="opus"', bitrate: 160_000 }),
+      fmt({ url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=137', hasAudio: false, qualityLabel: '1080p', mimeType: 'video/mp4; codecs="avc1.640028"' }),
+      fmt({ url: 'https://rr1---sn.googlevideo.com/videoplayback?itag=401', hasAudio: false, qualityLabel: '2160p', mimeType: 'video/mp4; codecs="av01.0.12M"' }),
+    ],
+  };
+  it('classifies stream origins', async () => {
+    const { classifyStreamUrl } = await import('../src/core/playback');
+    expect(classifyStreamUrl('https://rr1---sn-x.googlevideo.com/v')).toBe('googlevideo');
+    expect(classifyStreamUrl('https://piped-proxy.example/v')).toBe('proxied');
+    expect(classifyStreamUrl('https://player.odycdn.com/v.mp4')).toBe('lbry');
+    expect(classifyStreamUrl('data:application/dash+xml;base64,x')).toBe('data');
+  });
+  it('video order: native HLS, proxied muxed, direct muxed, Shaka, LBRY, video-only', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const list = buildPlaybackCandidates(details, { nativeHls: true });
+    expect(list.map((c) => c.kind)).toEqual(
+      ['hls', 'muxed', 'muxed', 'dash', 'muxed', 'video-only']);
+    expect(list[0].viaShaka).toBe(false);
+    expect(list[1].origin).toBe('proxied');
+    expect(list[2].origin).toBe('googlevideo');
+    expect(list[3].viaShaka).toBe(true);
+    expect(list[4].origin).toBe('lbry');
+    // AV1 2160p video-only is excluded by height cap; AVC 1080p remains.
+    expect(list[5].format?.qualityLabel).toBe('1080p');
+  });
+  it('without native HLS, HLS goes through Shaka after muxed candidates', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const list = buildPlaybackCandidates(details, { nativeHls: false });
+    expect(list[0].origin).toBe('proxied');
+    const shaka = list.filter((c) => c.viaShaka);
+    expect(shaka.map((c) => c.kind)).toContain('hls');
+    expect(shaka.map((c) => c.kind)).toContain('dash');
+  });
+  it('audio order: direct mp4 audio before opus, then muxed fallbacks', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const list = buildPlaybackCandidates(details, { audioOnly: true, nativeHls: true });
+    expect(list[0].kind).toBe('audio');
+    expect(list[0].url).toContain('itag=140'); // AAC mp4 beats higher-bitrate opus
+    expect(list[1].url).toContain('itag=251');
+    expect(list[2].origin).toBe('proxied');
+    expect(list.at(-1)?.origin).toBe('lbry');
+  });
+  it('verdict: error/stall fail, current-data/progress ready', async () => {
+    const { candidateVerdict, candidateTimeoutMs } = await import('../src/core/playback');
+    const base = { elapsedMs: 0, timeoutMs: 9000, readyState: 0, currentTime: 0, startAtSec: 0, hasError: false };
+    expect(candidateVerdict(base)).toBe('wait');
+    expect(candidateVerdict({ ...base, hasError: true })).toBe('failed');
+    expect(candidateVerdict({ ...base, readyState: 1, elapsedMs: 9000 })).toBe('failed');
+    expect(candidateVerdict({ ...base, readyState: 2 })).toBe('ready');
+    expect(candidateVerdict({ ...base, currentTime: 1 })).toBe('ready');
+    expect(candidateTimeoutMs(0)).toBeGreaterThan(candidateTimeoutMs(1));
+  });
+  it('chooseFormat prefers proxied muxed over direct googlevideo', () => {
+    const picked = chooseFormat(details.formats);
+    expect(picked?.url).toContain('piped-proxy');
+  });
+});

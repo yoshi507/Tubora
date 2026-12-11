@@ -16,6 +16,10 @@ interface PlayerState {
   sleepTimerEndsAt: number | null;
   volume: number;
   seekRequest: { sec: number; nonce: number } | null;
+  /** Honest playback failure from PlayerController (null when playing). */
+  playbackError: string | null;
+  /** Bumped by retry UI so the audio engine re-resolves the same track. */
+  retryNonce: number;
 }
 let sleepHandle: ReturnType<typeof setTimeout> | null = null;
 
@@ -24,6 +28,7 @@ export const usePlayerStore = defineStore('player', {
     queue: [], index: -1, playing: false, positionSec: 0, durationSec: 0,
     musicMode: false, miniPlayerDismissed: false, shuffle: false, repeat: 'off',
     audioOnly: false, sleepTimerEndsAt: null, volume: 1, seekRequest: null,
+    playbackError: null, retryNonce: 0,
   }),
   getters: {
     current: (s): VideoSummary | null => s.queue[s.index] ?? null,
@@ -37,6 +42,10 @@ export const usePlayerStore = defineStore('player', {
       this.index = Math.max(0, this.queue.findIndex((v) => v.id === video.id));
       if (this.queue[this.index]?.id !== video.id) { this.queue.unshift(video); this.index = 0; }
       this.playing = true; this.positionSec = 0; this.miniPlayerDismissed = false;
+      // Duration from metadata immediately, not when/if a stream loads
+      // (music player used to sit at 0:00 / --:-- on any stream failure).
+      this.durationSec = video.durationSec ?? this.current?.durationSec ?? 0;
+      this.playbackError = null;
       if (music) this.musicMode = true;
     },
     enqueue(video: VideoSummary) {
@@ -54,7 +63,12 @@ export const usePlayerStore = defineStore('player', {
       if (i < this.index) this.index--;
       if (this.index >= this.queue.length) this.index = this.queue.length - 1;
     },
-    jumpTo(i: number) { if (i >= 0 && i < this.queue.length) { this.index = i; this.playing = true; this.positionSec = 0; } },
+    jumpTo(i: number) {
+      if (i >= 0 && i < this.queue.length) {
+        this.index = i; this.playing = true; this.positionSec = 0;
+        this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
+      }
+    },
     next(auto = false): VideoSummary | null {
       if (auto && this.repeat === 'one') { this.positionSec = 0; this.playing = true; return this.current; }
       if (this.shuffle && this.queue.length > 1) {
@@ -65,12 +79,14 @@ export const usePlayerStore = defineStore('player', {
       else if (this.repeat === 'all' && this.queue.length) this.index = 0;
       else { this.playing = false; return null; }
       this.positionSec = 0; this.playing = true;
+      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
       return this.current;
     },
     prev(): VideoSummary | null {
       if (this.positionSec > 4) { this.positionSec = 0; return this.current; }
       if (this.index > 0) this.index--;
       this.positionSec = 0; this.playing = true;
+      this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;
       return this.current;
     },
     togglePlay() { if (this.current) this.playing = !this.playing; },
@@ -84,6 +100,19 @@ export const usePlayerStore = defineStore('player', {
       if (minutes) sleepHandle = setTimeout(() => { this.playing = false; this.sleepTimerEndsAt = null; }, minutes * 60_000);
     },
     seek(sec: number) { this.positionSec = sec; this.seekRequest = { sec, nonce: Date.now() }; },
-    stop() { this.queue = []; this.index = -1; this.playing = false; this.positionSec = 0; this.durationSec = 0; },
+    /** PlayerController reports candidate success/failure + known duration. */
+    setPlaybackStatus(error: string | null, durationSec?: number) {
+      this.playbackError = error;
+      if (error) this.playing = false;
+      if (durationSec && durationSec > 0) this.durationSec = durationSec;
+    },
+    requestRetry() {
+      this.retryNonce += 1; this.playbackError = null;
+      this.positionSec = 0; this.playing = true;
+    },
+    stop() {
+      this.queue = []; this.index = -1; this.playing = false;
+      this.positionSec = 0; this.durationSec = 0; this.playbackError = null;
+    },
   },
 });

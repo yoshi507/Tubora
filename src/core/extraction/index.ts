@@ -537,6 +537,79 @@ export function parseInvidiousSummary(raw: unknown, base?: string): VideoSummary
     publishedText: str(v.publishedText) || undefined, isLive: Boolean(v.liveNow),
   };
 }
+/**
+ * Invidious frequently returns `description: ""` with the real text only in
+ * `descriptionHtml` (verified live 2026-12-11 on yt.chocolatemoo53.com:
+ * description length 0, descriptionHtml length 3045 for a video with a full
+ * description). Piped descriptions can also carry markup. Strip tags to
+ * plain text, preserving line breaks and link targets.
+ */
+export function stripHtmlDescription(html: string): string {
+  if (!html) return '';
+  if (!/<[a-z][^>]*>/i.test(html)) return html.trim();
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>\s*<p[^>]*>/gi, '\n\n')
+    .replace(/<a[^>]*href="([^"]+)"[^>]*>(.*?)<\/a>/gi,
+      (_m, href: string, label: string) =>
+        label.replace(/<[^>]+>/g, '').trim() === href ? href : `${label.replace(/<[^>]+>/g, '')} (${href})`)
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&nbsp;/g, ' ')
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Merge two routes' views of the same video, keeping the best of each:
+ * longest description, union of formats/captions (by URL/language), longest
+ * related list, manifests and scalar metadata filled from whichever route
+ * has them. This is what lets playback try a Piped proxied muxed stream,
+ * an iOS-client HLS manifest and Invidious adaptive formats for one video
+ * instead of betting everything on whichever route answered first.
+ */
+export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): VideoDetails {
+  const formats = [...base.formats];
+  const seenUrls = new Set(formats.map((f) => f.url));
+  for (const f of extra.formats) {
+    if (f.url && !seenUrls.has(f.url)) { seenUrls.add(f.url); formats.push(f); }
+  }
+  const captions = [...base.captions];
+  const seenLangs = new Set(captions.map((c) => c.languageCode));
+  for (const c of extra.captions) {
+    if (!seenLangs.has(c.languageCode)) { seenLangs.add(c.languageCode); captions.push(c); }
+  }
+  const description = (extra.description?.trim().length ?? 0)
+    > (base.description?.trim().length ?? 0) ? extra.description : base.description;
+  return {
+    ...base,
+    title: base.title && base.title !== 'Untitled' ? base.title : extra.title,
+    channelId: base.channelId || extra.channelId,
+    channelName: base.channelName || extra.channelName,
+    thumbnail: base.thumbnail || extra.thumbnail,
+    durationSec: base.durationSec ?? extra.durationSec,
+    viewCount: base.viewCount ?? extra.viewCount,
+    publishedText: base.publishedText ?? extra.publishedText,
+    isLive: base.isLive ?? extra.isLive,
+    description: description ?? '',
+    likeCount: base.likeCount ?? extra.likeCount,
+    formats,
+    dashManifestUrl: base.dashManifestUrl ?? extra.dashManifestUrl,
+    hlsManifestUrl: base.hlsManifestUrl ?? extra.hlsManifestUrl,
+    captions,
+    related: extra.related.length > base.related.length ? extra.related : base.related,
+  };
+}
+
+/** True when a format URL is served by a proxy/instance, not googlevideo. */
+export function isProxiedStreamUrl(url: string): boolean {
+  try {
+    const host = new URL(url).host.toLowerCase();
+    return !host.endsWith('googlevideo.com') && !host.endsWith('youtube.com')
+      && !host.endsWith('odycdn.com');
+  } catch { return false; }
+}
+
 export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
   const v = rec(raw);
   const summary = parseInvidiousSummary(v, base) ?? {
@@ -570,7 +643,9 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
     }));
   return {
     ...summary,
-    description: str(v.description),
+    // description is often "" while descriptionHtml carries the real text.
+    description: str(v.description).trim()
+      || stripHtmlDescription(str(v.descriptionHtml)),
     likeCount: num(v.likeCount),
     formats,
     dashManifestUrl: str(v.dashUrl) ? absUrl(str(v.dashUrl), base) : undefined,
@@ -629,7 +704,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
     durationSec: num(v.duration), viewCount: num(v.views),
     publishedText: str(v.uploadDate) || undefined,
-    description: str(v.description), likeCount: num(v.likes),
+    description: stripHtmlDescription(str(v.description)), likeCount: num(v.likes),
     formats,
     dashManifestUrl: str(v.dash) || undefined,
     hlsManifestUrl: str(v.hls) || undefined,
@@ -766,6 +841,14 @@ export interface ExtractionOptions {
   discoverInvidious?: boolean;
   poTokenProvider?: PoTokenProvider;
   timeoutMs?: number;
+  /**
+   * After the ladder returns video details, top them up from the other
+   * instance routes (proxied muxed formats, description, related) in
+   * parallel, fail-soft. Default true; test seam to disable.
+   */
+  enrichVideo?: boolean;
+  /** In-memory getVideo cache TTL. Default 10 minutes. */
+  videoCacheTtlMs?: number;
   /** Consecutive failures before a route's circuit opens. Default 3. */
   circuitThreshold?: number;
   circuitCooldownMs?: number;
@@ -786,8 +869,15 @@ const CLIENT_ROTATION: { session: ClientType; info: 'WEB' | 'ANDROID' | 'IOS' | 
 
 interface RouteState extends RouteHealthStats { openUntil: number }
 
+export const VIDEO_CACHE_TTL_MS = 10 * 60_000;
+const VIDEO_CACHE_MAX = 50;
+
 export class ExtractionService {
   private sessions = new Map<ClientType, Promise<Innertube>>();
+  private videoCache = new Map<string, { at: number; details: VideoDetails }>();
+  private videoInflight = new Map<string, Promise<VideoDetails>>();
+  /** Route kind that won the most recent ladder run (enrichment skips it). */
+  private lastLadderRoute: RouteKind | null = null;
   private clientIndex = 0;
   private health = new Map<string, RouteState>();
   private discoveredInvidious: { at: number; instances: string[] } | null = null;
@@ -815,7 +905,13 @@ export class ExtractionService {
     return out;
   }
   /** Drop cached sessions + tokens (e.g. after a proxy change). */
-  resetSessions(): void { this.sessions.clear(); this.poTokens.invalidate?.(); }
+  resetSessions(): void {
+    this.sessions.clear();
+    this.videoCache.clear();
+    this.poTokens.invalidate?.();
+  }
+  /** Drop cached video details (stream URLs expire; force a re-resolve). */
+  clearVideoCache(): void { this.videoCache.clear(); }
 
   private stateFor(key: string): RouteState {
     let s = this.health.get(key);
@@ -1061,6 +1157,7 @@ export class ExtractionService {
           return 'empty';
         }
         lastValue = value;
+        this.lastLadderRoute = candidate.kind;
         this.record(key, true, latencyMs);
         attempts.push({
           route: candidate.kind, target: candidate.target, ok: true, latencyMs,
@@ -1166,99 +1263,254 @@ export class ExtractionService {
       { isEmpty: (videos) => videos.length === 0 });
   }
 
-  /** Video details with resolved stream formats included. */
-  async getVideo(id: string): Promise<VideoDetails> {
-    const details = await this.ladder<VideoDetails>('getVideo',
-      async (yt, infoClient) => {
-        const token = await this.poTokens.getToken({ videoId: id }).catch(() => null);
-        const info = await yt.getInfo(id, {
-          client: infoClient, po_token: token ?? undefined,
-        });
-        const status = rec(info.playability_status);
-        if (status.status && status.status !== 'OK') {
-          throw new Error(`Playability ${str(status.status)}: ${textOf(status.reason)}`);
-        }
-        const basic = rec(info.basic_info);
-        const streaming = rec(info.streaming_data);
-        const player = rec(yt.session).player;
-        const rawFormats = [
-          ...(Array.isArray(streaming.formats) ? streaming.formats : []),
-          ...(Array.isArray(streaming.adaptive_formats) ? streaming.adaptive_formats : []),
-        ];
-        const formats: StreamFormat[] = [];
-        for (const f of rawFormats) {
-          const fmt = rec(f);
-          let url = str(fmt.url);
-          if (!url && typeof fmt.decipher === 'function') {
-            try { url = str(fmt.decipher(player)); } catch { url = ''; }
-          }
-          if (!url) continue;
-          formats.push({
-            url, mimeType: str(fmt.mime_type),
-            qualityLabel: str(fmt.quality_label) || undefined,
-            bitrate: num(fmt.bitrate),
-            hasAudio: Boolean(fmt.has_audio), hasVideo: Boolean(fmt.has_video),
-            audioOnly: Boolean(fmt.has_audio) && !fmt.has_video,
-          });
-        }
-        if (!formats.length && !streaming.hls_manifest_url) {
-          throw new Error('No playable formats returned (possible bot check)');
-        }
-        // Adaptive-only results (no muxed format, no manifest) would leave
-        // the player with a silent video-only stream: generate a DASH
-        // manifest from the adaptive formats so Shaka can pair audio+video.
-        let dashManifestUrl = str(streaming.dash_manifest_url) || undefined;
-        const hasMuxed = formats.some((f) => f.hasAudio && f.hasVideo);
-        if (!dashManifestUrl && !streaming.hls_manifest_url && !hasMuxed
-          && formats.length && typeof rec(info).toDash === 'function') {
-          try {
-            const manifest = await (rec(info).toDash as () => Promise<string>)();
-            if (manifest) dashManifestUrl = dashManifestDataUrl(manifest);
-          } catch { /* player falls back to the best single format */ }
-        }
-        const channel = rec(basic.channel);
-        const captions: CaptionTrack[] = (info.captions?.caption_tracks ?? [])
-          .map((c) => ({
-            languageCode: c.language_code, name: textOf(c.name), baseUrl: c.base_url,
-          }));
-        return {
-          id: str(basic.id) || id,
-          title: str(basic.title) || 'Untitled',
-          channelId: str(basic.channel_id) || str(channel.id),
-          channelName: str(basic.author) || str(channel.name),
-          thumbnail: thumbOf({ thumbnails: basic.thumbnail }, id),
-          durationSec: num(basic.duration), viewCount: num(basic.view_count),
-          isLive: Boolean(basic.is_live) || undefined,
-          description: str(basic.short_description),
-          likeCount: num(basic.like_count),
-          formats,
-          dashManifestUrl,
-          hlsManifestUrl: str(streaming.hls_manifest_url) || undefined,
-          captions,
-          related: summariesFrom(info.watch_next_feed ?? []),
-        } satisfies VideoDetails;
-      },
+  /**
+   * Video details with resolved stream formats included.
+   *
+   * Why merging matters (verified live 2026-12-11): the local WEB client
+   * returns a ciphered muxed 360p whose deciphered googlevideo URL answers
+   * 403 without a PO token, and adaptive formats with neither URL nor
+   * cipher; the iOS client returns direct-URL adaptive formats plus an HLS
+   * manifest that serve 206; Invidious returns adaptive direct URLs but an
+   * empty `description` (text is in descriptionHtml) and a DASH manifest
+   * that 403s via its companion; Piped (when not bot-blocked) returns a
+   * proxied muxed 360p with CORS + range support. No single route is
+   * reliably playable on mobile, so details are merged across routes and
+   * the player falls through candidates in playability order.
+   *
+   * Results are cached in memory (TTL, default 10 min) so repeat opens /
+   * music-queue revisits don't re-run the whole ladder; concurrent calls
+   * for the same id share one in-flight request.
+   */
+  async getVideo(id: string, opts: { force?: boolean } = {}): Promise<VideoDetails> {
+    const ttl = this.opts.videoCacheTtlMs ?? VIDEO_CACHE_TTL_MS;
+    if (!opts.force) {
+      const cached = this.videoCache.get(id);
+      if (cached && this.now() - cached.at < ttl) return cached.details;
+      const inflight = this.videoInflight.get(id);
+      if (inflight) return inflight;
+    }
+    const pending = this.getVideoUncached(id);
+    this.videoInflight.set(id, pending);
+    try {
+      const details = await pending;
+      this.videoCache.set(id, { at: this.now(), details });
+      while (this.videoCache.size > VIDEO_CACHE_MAX) {
+        const oldest = this.videoCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.videoCache.delete(oldest);
+      }
+      return details;
+    } finally {
+      if (this.videoInflight.get(id) === pending) this.videoInflight.delete(id);
+    }
+  }
+
+  private async getVideoUncached(id: string): Promise<VideoDetails> {
+    let details = await this.ladder<VideoDetails>('getVideo',
+      (yt, infoClient) => this.localVideo(yt, infoClient, id),
       async (base) => {
-        const details = parseInvidiousVideo(
+        const parsed = parseInvidiousVideo(
           await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base);
-        if (!details.formats.length && !details.hlsManifestUrl) {
+        if (!parsed.formats.length && !parsed.hlsManifestUrl) {
           throw new Error('Invidious returned no formats');
         }
-        return details;
+        return parsed;
       },
       async (base) => {
-        const details = parsePipedVideo(
+        const parsed = parsePipedVideo(
           await this.routeJson(`${base}/streams/${encodeURIComponent(id)}`), id);
-        if (!details.formats.length && !details.hlsManifestUrl) {
+        if (!parsed.formats.length && !parsed.hlsManifestUrl) {
           throw new Error('Piped returned no formats');
         }
-        return details;
+        return parsed;
       });
+    details = await this.enrichVideo(id, details);
     if (this.settings().deArrow) {
       const branding = await fetchDeArrow(id, { fetchFn: this.fetchFn });
       if (branding.title) details.title = branding.title;
     }
     return details;
+  }
+
+  /**
+   * Local route: WEB getInfo for metadata/related/description, topped up
+   * with iOS-client getBasicInfo streams (direct URLs + HLS; WEB adaptive
+   * formats currently carry no usable URL and its muxed URL 403s without a
+   * PO token). If getInfo itself fails, iOS basic info alone still yields
+   * a playable, described video.
+   */
+  private async localVideo(
+    yt: Innertube,
+    infoClient: typeof CLIENT_ROTATION[number]['info'],
+    id: string,
+  ): Promise<VideoDetails> {
+    const token = await this.poTokens.getToken({ videoId: id }).catch(() => null);
+    // WEB metadata and iOS streams in parallel: sequential would add a
+    // full round-trip to every watch-page open.
+    const [infoResult, ios] = await Promise.all([
+      yt.getInfo(id, { client: infoClient, po_token: token ?? undefined })
+        .then((info) => ({ info: info as unknown, error: null as unknown }))
+        .catch((error: unknown) => ({ info: null as unknown, error })),
+      infoClient === 'IOS' ? Promise.resolve(null) : this.iosBasicInfo(yt, id),
+    ]);
+    const info = infoResult.info;
+    const infoError = infoResult.error;
+    if (!info && !ios) throw infoError ?? new Error('Local route returned no info');
+    const primary = info
+      ? this.detailsFromLocalInfo(info, yt, id)
+      : this.detailsFromLocalInfo(ios, yt, id);
+    const merged = info && ios
+      ? mergeVideoDetails(primary, this.detailsFromLocalInfo(ios, yt, id))
+      : primary;
+    if (!merged.formats.length && !merged.hlsManifestUrl && !merged.dashManifestUrl) {
+      throw new Error('No playable formats returned (possible bot check)');
+    }
+    // Adaptive-only with both audio+video: a generated DASH manifest lets
+    // Shaka pair them where segment CORS allows. (toDash throws when any
+    // format lacks a URL, hence the audio+video URL check first.)
+    const hasMuxed = merged.formats.some((f) => f.hasAudio && f.hasVideo);
+    const hasAudio = merged.formats.some((f) => f.hasAudio && !f.hasVideo);
+    const hasVideoOnly = merged.formats.some((f) => f.hasVideo && !f.hasAudio);
+    if (!merged.dashManifestUrl && !merged.hlsManifestUrl && !hasMuxed
+      && hasAudio && hasVideoOnly && info
+      && typeof rec(info).toDash === 'function') {
+      try {
+        const manifest = await (rec(info).toDash as () => Promise<string>)();
+        if (manifest) merged.dashManifestUrl = dashManifestDataUrl(manifest);
+      } catch { /* player falls through single-format candidates */ }
+    }
+    return merged;
+  }
+
+  private async iosBasicInfo(yt: Innertube, id: string): Promise<unknown | null> {
+    const getBasicInfo = rec(yt).getBasicInfo;
+    if (typeof getBasicInfo !== 'function') return null;
+    try {
+      const info = await (getBasicInfo as (v: string, o: object) => Promise<unknown>)
+        .call(yt, id, { client: 'IOS' });
+      const status = rec(rec(info).playability_status);
+      if (status.status && status.status !== 'OK') return null;
+      return info;
+    } catch { return null; }
+  }
+
+  private detailsFromLocalInfo(info: unknown, yt: Innertube, id: string): VideoDetails {
+    const root = rec(info);
+    const status = rec(root.playability_status);
+    if (status.status && status.status !== 'OK') {
+      throw new Error(`Playability ${str(status.status)}: ${textOf(status.reason)}`);
+    }
+    const basic = rec(root.basic_info);
+    const streaming = rec(root.streaming_data);
+    const player = rec(yt.session).player;
+    const rawFormats = [
+      ...(Array.isArray(streaming.formats) ? streaming.formats : []),
+      ...(Array.isArray(streaming.adaptive_formats) ? streaming.adaptive_formats : []),
+    ];
+    const formats: StreamFormat[] = [];
+    for (const f of rawFormats) {
+      const fmt = rec(f);
+      let url = str(fmt.url);
+      if (!url && typeof fmt.decipher === 'function') {
+        try { url = str((fmt.decipher as (p: unknown) => unknown)(player)); }
+        catch { url = ''; }
+      }
+      if (!url) continue;
+      formats.push({
+        url, mimeType: str(fmt.mime_type),
+        qualityLabel: str(fmt.quality_label) || undefined,
+        bitrate: num(fmt.bitrate),
+        hasAudio: Boolean(fmt.has_audio), hasVideo: Boolean(fmt.has_video),
+        audioOnly: Boolean(fmt.has_audio) && !fmt.has_video,
+      });
+    }
+    const channel = rec(basic.channel);
+    const captions: CaptionTrack[] = (Array.isArray(rec(root.captions).caption_tracks)
+      ? rec(root.captions).caption_tracks as AnyRec[] : [])
+      .map((c) => ({
+        languageCode: str(c.language_code), name: textOf(c.name),
+        baseUrl: str(c.base_url),
+      }))
+      .filter((c) => c.baseUrl);
+    // Full description lives in secondary_info on WEB; short_description
+    // can be truncated or empty depending on client.
+    const secondaryDesc = textOf(rec(root.secondary_info).description);
+    const shortDesc = str(basic.short_description);
+    return {
+      id: str(basic.id) || id,
+      title: str(basic.title) || 'Untitled',
+      channelId: str(basic.channel_id) || str(channel.id),
+      channelName: str(basic.author) || str(channel.name),
+      thumbnail: thumbOf({ thumbnails: basic.thumbnail }, id),
+      durationSec: num(basic.duration), viewCount: num(basic.view_count),
+      isLive: Boolean(basic.is_live) || undefined,
+      description: secondaryDesc.length > shortDesc.length ? secondaryDesc : shortDesc,
+      likeCount: num(basic.like_count),
+      formats,
+      dashManifestUrl: str(streaming.dash_manifest_url) || undefined,
+      hlsManifestUrl: str(streaming.hls_manifest_url) || undefined,
+      captions,
+      related: summariesFrom(root.watch_next_feed ?? []),
+    };
+  }
+
+  /**
+   * Top up ladder results from the instance routes that didn't win, in
+   * parallel and fail-soft, when something playable/descriptive is missing
+   * (no proxied muxed format, no audio format, empty description, or no
+   * related videos). Bounded: at most two instances per route kind and a
+   * soft deadline, so a dead instance can't stall the watch page.
+   */
+  private async enrichVideo(id: string, details: VideoDetails): Promise<VideoDetails> {
+    if (this.opts.enrichVideo === false) return details;
+    const hasProxiedMuxed = details.formats.some(
+      (f) => f.hasAudio && f.hasVideo && isProxiedStreamUrl(f.url));
+    const hasAudio = details.formats.some((f) => f.hasAudio);
+    const needs = !details.description.trim() || !hasProxiedMuxed
+      || !hasAudio || !details.related.length;
+    if (!needs) return details;
+    const settings = this.settings();
+    const includeBuiltins = this.opts.includeBuiltinInstances !== false;
+    const winner = this.lastLadderRoute;
+    const jobs: Promise<VideoDetails | null>[] = [];
+    if (winner !== 'invidious') {
+      const bases = mergeInstances(settings.invidiousInstances,
+        includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []).slice(0, 2);
+      jobs.push(this.firstInstanceVideo(bases, async (base) => parseInvidiousVideo(
+        await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base)));
+    }
+    if (winner !== 'piped') {
+      const bases = mergeInstances(settings.pipedInstances,
+        includeBuiltins ? BUILTIN_PIPED_INSTANCES : []).slice(0, 2);
+      jobs.push(this.firstInstanceVideo(bases, async (base) => parsePipedVideo(
+        await this.routeJson(`${base}/streams/${encodeURIComponent(id)}`), id)));
+    }
+    if (!jobs.length) return details;
+    const deadline = new Promise<null>((resolve) => {
+      setTimeout(() => resolve(null), 7_000);
+    });
+    const extras = await Promise.all(jobs.map((j) => Promise.race([j, deadline])));
+    let merged = details;
+    // Piped first (proxied muxed + description), then Invidious.
+    for (const extra of [...extras].reverse()) {
+      if (extra && (extra.formats.length || extra.description.trim())) {
+        merged = mergeVideoDetails(merged, extra);
+      }
+    }
+    return merged;
+  }
+
+  private async firstInstanceVideo(
+    bases: string[],
+    fetchOne: (base: string) => Promise<VideoDetails>,
+  ): Promise<VideoDetails | null> {
+    for (const base of bases) {
+      try {
+        const details = await fetchOne(base);
+        if (details.formats.length || details.description.trim()) return details;
+      } catch { /* next instance */ }
+    }
+    return null;
   }
   /** Alias emphasising that formats are resolved, not just metadata. */
   resolveStreams(id: string): Promise<VideoDetails> { return this.getVideo(id); }
@@ -1326,13 +1578,19 @@ export class ExtractionService {
   }
 
   async getComments(videoId: string): Promise<CommentItem[]> {
+    // isEmpty is essential here: the local route can answer with zero
+    // comments (or throw, verified live 2026-12-11: HTTP 403 from /next)
+    // for videos that plainly have comments, while Invidious/Piped return
+    // them fine. An empty answer must fall through, not be accepted as
+    // "No comments". Only when every route answers empty is [] returned.
     return this.ladder('getComments',
       async (yt) => {
         const comments = await yt.getComments(videoId, 'TOP_COMMENTS');
         const out: CommentItem[] = [];
-        for (const thread of comments.contents) {
-          const c = rec(thread).comment;
-          if (!c) continue;
+        for (const thread of comments.contents ?? []) {
+          const t = rec(thread);
+          const c = rec(t.comment ?? t.comment_view ?? (t.content ? t : null));
+          if (!c || !Object.keys(c).length) continue;
           const author = rec(c.author);
           out.push({
             id: str(c.comment_id), author: str(author.name),
@@ -1374,7 +1632,8 @@ export class ExtractionService {
             publishedText: str(c.commentedTime) || undefined,
           };
         });
-      });
+      },
+      { isEmpty: (comments) => comments.length === 0 });
   }
 
   async getTrending(): Promise<VideoSummary[]> {

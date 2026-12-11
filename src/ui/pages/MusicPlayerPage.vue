@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { usePlayerStore } from '@/stores/player';
 import { useLibraryStore } from '@/stores/library';
@@ -17,6 +17,18 @@ const sleepOpen = ref(false);
 const showLyrics = ref(false);
 const sleepLeft = computed(() => player.sleepTimerEndsAt
   ? Math.max(0, Math.ceil((player.sleepTimerEndsAt - Date.now()) / 60000)) : null);
+// Duration from track metadata immediately; the element refines it once a
+// stream loads. (Was --:-- whenever playback failed to start.)
+const durationSec = computed(() => player.durationSec || player.current?.durationSec || 0);
+async function retryPlayback() {
+  player.requestRetry();
+  // PersistentAudio (app-level engine) re-resolves when musicMode flips;
+  // toggling it is how this page forces a fresh stream attempt for the
+  // same track.
+  player.setMusicMode(false);
+  await nextTick();
+  player.setMusicMode(true);
+}
 
 function onSeek(e: Event) {
   const v = Number((e.target as HTMLInputElement).value);
@@ -73,13 +85,27 @@ async function download() {
         <input
           type="range"
           min="0"
-          :max="player.durationSec || 0"
+          :max="durationSec || 0"
           step="1"
           :value="player.positionSec"
           aria-label="Seek"
           @input="onSeek"
         >
-        <span class="small muted">{{ fmtDuration(player.durationSec) || '–:––' }}</span>
+        <span class="small muted">{{ fmtDuration(durationSec) || '–:––' }}</span>
+      </div>
+
+      <div
+        v-if="player.playbackError"
+        class="glass glass-card playback-error"
+        role="alert"
+      >
+        <p>{{ player.playbackError }}</p>
+        <button
+          class="btn btn-primary"
+          @click="retryPlayback"
+        >
+          Retry track
+        </button>
       </div>
 
       <div class="controls">
@@ -255,6 +281,8 @@ async function download() {
 .art.spinning { transform: scale(1.02); }
 .title { font-size: var(--text-xl); margin-bottom: 4px; }
 .chan:hover { color: var(--accent); }
+.playback-error { margin: var(--space-4) 0; text-align: left; }
+.playback-error p { margin-top: 0; overflow-wrap: anywhere; }
 .seek { display: flex; align-items: center; gap: var(--space-3); margin: var(--space-5) 0 var(--space-2); }
 .seek input { flex: 1; accent-color: var(--accent); height: 32px; }
 .controls { display: flex; align-items: center; justify-content: center; gap: var(--space-3); }

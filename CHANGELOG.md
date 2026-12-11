@@ -4,6 +4,30 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-11
+
+### Fixed
+- Playback actually plays: watch page never set a stream src (element
+  race), local WEB streams are PO-token 403s — now iOS-client streams/HLS,
+  proxied Piped muxed and Invidious enrichment are merged, and the player
+  walks playback candidates with stall/error fallthrough and honest
+  retry UI instead of silent 0:00. Music uses the audio-only pipeline.
+- Description (descriptionHtml) and comments merge across routes instead
+  of showing "none returned".
+- No white screen on launch/resume: themed boot splash, deferred init,
+  page transition delay removed.
+
+### Added
+- Shorts on the phone nav bar (Home/Shorts/Subs/Library/More) and rail;
+  top bar is wordmark + search icon + profile (no input pill).
+- Search history + live autocomplete suggestions, autofocus, skeletons,
+  stale-while-revalidate caching for search and home sections.
+
+### Performance
+- Mobile glass blur capped, no backdrop-filter on scrolling cards,
+  Reduced glass default on mobile, right-sized lazy thumbnails,
+  deferred below-fold home sections, code-split player/extraction.
+
 ## [0.1.3] - 2026-12-11
 
 ### Fixed

@@ -4,8 +4,9 @@ import {
   ExtractionError, ExtractionService, applyProxy, backoffDelay,
   createNativeFetch, dashManifestDataUrl, detectBlock, fetchDeArrow,
   fetchSponsorSegments, formatRouteAttempt, healthScore, mergeInstances,
-  parseCountText, parseDurationText, parseInvidiousInstances,
-  parseInvidiousVideo, parsePipedVideo, resolveExtractionFetch,
+  isProxiedStreamUrl, mergeVideoDetails, parseCountText, parseDurationText,
+  parseInvidiousInstances, parseInvidiousVideo, parsePipedVideo,
+  resolveExtractionFetch, stripHtmlDescription,
   type NativeHttpClient,
 } from '../src/core/extraction';
 import { routesTriedOf } from '../src/stores/services';
@@ -126,6 +127,8 @@ describe('SponsorBlock / DeArrow helpers', () => {
 describe('ExtractionService ladder', () => {
   it('falls over local block -> Invidious and records health', async () => {
     const fetchFn = vi.fn(async (url: string) => {
+      // Enrichment may also probe Piped for a proxied muxed format.
+      if (!url.includes('inv.example')) return new Response('down', { status: 500 });
       expect(url).toContain('inv.example/api/v1/videos/abc');
       return jsonRes({
         videoId: 'abc', title: 'Via Invidious', author: 'C', authorId: 'UC1',
@@ -502,5 +505,160 @@ describe('ExtractionService ladder recovery', () => {
     const details = await service.getVideo('abc');
     expect(details.formats).toHaveLength(2);
     expect(details.dashManifestUrl).toBe(dashManifestDataUrl('<MPD>manifest</MPD>'));
+  });
+});
+
+describe('description merge / enrichment / cache / comments fallthrough', () => {
+  const noToken = { name: 'null', getToken: async () => null };
+
+  it('strips descriptionHtml and uses it when description is empty', () => {
+    expect(stripHtmlDescription('Line one<br>Line <a href="https://x.example">link</a> &amp; more'))
+      .toContain('Line one\nLine link (https://x.example) & more');
+    const d = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: '',
+      descriptionHtml: 'Real description<br>second line',
+      adaptiveFormats: [{ url: 'https://x/a', type: 'audio/mp4' }],
+    }, 'https://inv.example');
+    expect(d.description).toBe('Real description\nsecond line');
+  });
+
+  it('mergeVideoDetails keeps longest description and unions formats', () => {
+    const base = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: '',
+      adaptiveFormats: [{ url: 'https://rr.googlevideo.com/a', type: 'audio/mp4' }],
+    }, 'https://inv.example');
+    const extra = parsePipedVideo({
+      title: 'T', description: 'Full description', duration: 61,
+      videoStreams: [{ url: 'https://piped-proxy.example/mux', mimeType: 'video/mp4', quality: '360p', videoOnly: false }],
+      relatedStreams: [{ url: '/watch?v=xyz', title: 'R', type: 'stream' }],
+    }, 'abc');
+    const merged = mergeVideoDetails(base, extra);
+    expect(merged.description).toBe('Full description');
+    expect(merged.formats).toHaveLength(2);
+    expect(merged.durationSec).toBe(61);
+    expect(merged.related).toHaveLength(1);
+    expect(isProxiedStreamUrl('https://piped-proxy.example/mux')).toBe(true);
+    expect(isProxiedStreamUrl('https://rr1---sn.googlevideo.com/v')).toBe(false);
+    expect(isProxiedStreamUrl('https://player.odycdn.com/v.mp4')).toBe(false);
+  });
+
+  it('local WEB details are enriched with Piped proxied muxed + description, then cached', async () => {
+    let pipedCalls = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'],
+        pipedInstances: ['https://piped.example'],
+      }),
+      fetchFn: (async (url: string) => {
+        if (url.includes('piped.example/streams/abc')) {
+          pipedCalls += 1;
+          return jsonRes({
+            title: 'T', description: 'Piped description', duration: 61,
+            videoStreams: [{
+              url: 'https://piped-proxy.example/mux', mimeType: 'video/mp4',
+              quality: '360p', videoOnly: false,
+            }],
+            audioStreams: [], relatedStreams: [],
+          });
+        }
+        return new Response('down', { status: 500 });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: {
+            id: 'abc', title: 'T', channel_id: 'UC1', author: 'C',
+            duration: 61, short_description: '',
+          },
+          secondary_info: { description: { text: 'Local secondary description' } },
+          streaming_data: {
+            formats: [{
+              url: 'https://rr.googlevideo.com/mux18', mime_type: 'video/mp4',
+              quality_label: '360p', has_audio: true, has_video: true,
+            }],
+            adaptive_formats: [],
+          },
+          captions: { caption_tracks: [] },
+          watch_next_feed: [],
+        }),
+        getBasicInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: { id: 'abc', title: 'T', duration: 61, short_description: '' },
+          streaming_data: {
+            formats: [],
+            adaptive_formats: [{
+              url: 'https://rr.googlevideo.com/a140', mime_type: 'audio/mp4',
+              has_audio: true, has_video: false, bitrate: 128_000,
+            }],
+            hls_manifest_url: 'https://manifest.googlevideo.com/hls/index.m3u8',
+          },
+          captions: { caption_tracks: [] },
+        }),
+      })) as never,
+    });
+    const details = await service.getVideo('abc');
+    // iOS streams + HLS merged into the local route.
+    expect(details.hlsManifestUrl).toContain('manifest.googlevideo.com');
+    expect(details.formats.some((f) => f.url.includes('a140'))).toBe(true);
+    // Secondary-info description beats empty short_description; Piped
+    // proxied muxed merged by enrichment.
+    expect(details.description).toBe('Local secondary description');
+    expect(details.formats.some((f) => f.url.includes('piped-proxy'))).toBe(true);
+    expect(pipedCalls).toBe(1);
+    // Cache: second open does not re-run enrichment/ladder.
+    const again = await service.getVideo('abc');
+    expect(again).toBe(details);
+    expect(pipedCalls).toBe(1);
+    service.clearVideoCache();
+    await service.getVideo('abc');
+    expect(pipedCalls).toBe(2);
+  });
+
+  it('empty local comments fall through to Invidious; all-empty returns []', async () => {
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'], pipedInstances: [],
+      }),
+      fetchFn: (async (url: string) => {
+        expect(url).toContain('inv.example/api/v1/comments/abc');
+        return jsonRes({
+          comments: [{
+            commentId: 'c1', author: '@someone', content: 'Great video',
+            likeCount: 42, publishedText: '2 days ago', authorThumbnails: [],
+          }],
+        });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        getComments: async () => ({ contents: [] }),
+      })) as never,
+    });
+    const comments = await service.getComments('abc');
+    expect(comments).toHaveLength(1);
+    expect(comments[0]).toMatchObject({ author: '@someone', text: 'Great video' });
+
+    const emptyService = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'],
+        pipedInstances: ['https://piped.example'],
+      }),
+      fetchFn: (async () => jsonRes({ comments: [] })) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        getComments: async () => ({ contents: [] }),
+      })) as never,
+    });
+    expect(await emptyService.getComments('abc')).toEqual([]);
   });
 });

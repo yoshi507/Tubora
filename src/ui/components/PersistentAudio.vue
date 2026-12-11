@@ -11,16 +11,17 @@ const session = useSessionStore();
 const el = ref<HTMLAudioElement | null>(null);
 let loadedId = '';
 
-watch(() => [player.current?.id, player.musicMode] as const, async ([id, music]) => {
+async function loadCurrent(force = false) {
+  const id = player.current?.id; const music = player.musicMode;
   const audio = el.value;
   if (!audio) return;
   if (!music || !id) { audio.pause(); loadedId = ''; return; }
-  if (id === loadedId) return;
+  if (id === loadedId && !force) return;
   loadedId = id;
   try {
     const details = await svcVideo(id);
     if (loadedId !== id) return; // superseded
-    const attached = await attachPlayer(audio as unknown as HTMLVideoElement, details);
+    const attached = await attachPlayer(audio as unknown as HTMLVideoElement, details, { audioOnly: true });
     if (!attached) {
       const fmt = details.formats.find((f) => f.audioOnly || (f.hasAudio && !f.hasVideo))
         ?? details.formats.find((f) => f.hasAudio);
@@ -30,11 +31,13 @@ watch(() => [player.current?.id, player.musicMode] as const, async ([id, music])
     if (player.positionSec > 2) audio.currentTime = player.positionSec;
     if (player.playing) await audio.play().catch(() => undefined);
   } catch (e) {
+    player.setPlaybackStatus(e instanceof Error ? e.message : 'Audio failed to load');
     session.toast(e instanceof Error ? e.message : 'Audio failed to load', 'error');
     player.playing = false;
   }
-}, { immediate: true });
-
+}
+watch(() => [player.current?.id, player.musicMode] as const, () => { void loadCurrent(); }, { immediate: true });
+watch(() => player.retryNonce, () => { void loadCurrent(true); });
 watch(() => player.playing, (p) => {
   const audio = el.value;
   if (!audio || !player.musicMode || !loadedId) return;

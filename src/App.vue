@@ -66,14 +66,10 @@ function exportLogs() { downloadText('tubora-logs.txt', `${crash.value?.stack ??
   </div>
   <template v-else>
     <AppShell>
-      <RouterView v-slot="{ Component }">
-        <Transition
-          name="page"
-          mode="out-in"
-        >
-          <component :is="Component" />
-        </Transition>
-      </RouterView>
+      <!-- No out-in page transition: it delayed every navigation (incl.
+           tapping Search) by the leave animation before the new page
+           could even mount. Instant swap, like the regular client. -->
+      <RouterView />
     </AppShell>
     <PersistentAudio />
     <MiniPlayer />
@@ -87,7 +83,4 @@ function exportLogs() { downloadText('tubora-logs.txt', `${crash.value?.stack ??
 h1 { font-size: var(--text-xl); margin: var(--space-2) 0; }
 .detail { font-family: ui-monospace, monospace; font-size: var(--text-s); overflow-wrap: anywhere; }
 .actions { display: flex; gap: var(--space-3); justify-content: center; flex-wrap: wrap; margin-top: var(--space-4); }
-.page-enter-active, .page-leave-active { transition: opacity .18s var(--ease), transform .18s var(--ease); }
-.page-enter-from { opacity: 0; transform: translateY(8px); }
-.page-leave-to { opacity: 0; transform: translateY(-4px); }
 </style>

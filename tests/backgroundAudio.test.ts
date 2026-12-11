@@ -276,6 +276,8 @@ class FakeVideo {
   muted = false;
   src = '';
   error = null;
+  readyState = 4;
+  preload = '';
   textTracks: unknown[] = [];
   private listeners = new Map<string, Set<() => void>>();
 
@@ -297,6 +299,8 @@ class FakeVideo {
     if (!this.paused) { this.paused = true; this.dispatch('pause'); }
   }
   canPlayType(): string { return ''; }
+  load(): void { this.dispatch('loadeddata'); }
+  dispatchEvent(): boolean { return true; }
   querySelectorAll(): unknown[] { return []; }
   appendChild(): void { /* captions not under test */ }
   removeAttribute(): void { this.src = ''; }
@@ -336,13 +340,11 @@ describe('PlayerController background-audio wiring', () => {
 
     await controller.load(details(), { audioOnly: true });
     await flush();
-    // load() starts the service; the play event flips it to playing and
-    // requests notification permission once, then refreshes now-playing.
+    // load() starts the service; candidate attempt already pressed play,
+    // so now-playing is playing and notification permission was requested.
     expect(bridge.setNowPlaying).toHaveBeenCalledWith(expect.objectContaining({
-      title: 'A Video', artist: 'A Channel', playing: false, durationSec: 120,
+      title: 'A Video', artist: 'A Channel', playing: true, durationSec: 120,
     }));
-    expect(bridge.setPlaybackState).toHaveBeenCalledWith(
-      expect.objectContaining({ playing: true }));
     expect(bridge.requestNotificationPermission).toHaveBeenCalledOnce();
     expect(bridge.setNowPlaying).toHaveBeenLastCalledWith(
       expect.objectContaining({ playing: true }));

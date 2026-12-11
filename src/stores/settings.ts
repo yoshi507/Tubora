@@ -4,9 +4,42 @@ import { sanitiseInterests } from '@/core/homeFeed';
 import { resetExtraction } from './services';
 
 const KEY = 'tubora.settings.v1';
+/*
+ * Glass default (performance): backdrop blur is the main Android WebView
+ * cost, so first-run / no-saved-choice installs on native or small/touch
+ * screens start on Reduced instead of Full. A glass mode the user has
+ * actually saved is always respected, and the Settings switch can still
+ * pick Full anywhere (glass.css also caps blur radius on touch screens).
+ */
+export interface GlassEnv { native?: boolean; coarsePointer?: boolean; viewportWidth?: number }
+function detectGlassEnv(): GlassEnv {
+  try {
+    const w = globalThis as { Capacitor?: { isNativePlatform?: () => boolean }; innerWidth?: number };
+    return {
+      native: w.Capacitor?.isNativePlatform?.() === true,
+      coarsePointer: typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches,
+      viewportWidth: typeof w.innerWidth === 'number' ? w.innerWidth : undefined,
+    };
+  } catch { return {}; }
+}
+export function defaultGlassMode(env: GlassEnv = detectGlassEnv()): GlassMode {
+  return env.native || env.coarsePointer
+    || (env.viewportWidth !== undefined && env.viewportWidth < 820)
+    ? 'reduced' : 'full';
+}
+/** Saved choice wins; anything missing/invalid falls back to the performant default. */
+export function resolveGlassMode(stored: unknown, env?: GlassEnv): GlassMode {
+  return stored === 'full' || stored === 'reduced' || stored === 'off'
+    ? stored : defaultGlassMode(env);
+}
+function freshSettings(): AppSettings {
+  return { ...defaultSettings, glassMode: defaultGlassMode() };
+}
+
 /** Merge stored settings over defaults (old saves may lack newer fields). */
 function merge(stored: Partial<AppSettings>): AppSettings {
   const merged = { ...defaultSettings, ...stored };
+  merged.glassMode = resolveGlassMode(stored.glassMode);
   merged.interests = sanitiseInterests(merged.interests);
   merged.onboardingDone = merged.onboardingDone === true;
   return merged;
@@ -16,7 +49,7 @@ function load(): AppSettings {
     const raw = localStorage.getItem(KEY);
     if (raw) return merge(JSON.parse(raw) as Partial<AppSettings>);
   } catch { /* corrupted storage -> defaults */ }
-  return { ...defaultSettings };
+  return freshSettings();
 }
 
 export const useSettingsStore = defineStore('settings', {
@@ -59,7 +92,7 @@ export const useSettingsStore = defineStore('settings', {
       });
     },
     reset() {
-      this.settings = { ...defaultSettings };
+      this.settings = freshSettings();
       this.persist();
       this.apply();
       resetExtraction();

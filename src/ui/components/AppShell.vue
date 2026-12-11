@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { usePlayerStore } from '@/stores/player';
 import { useSessionStore } from '@/stores/session';
@@ -10,17 +10,27 @@ const router = useRouter();
 const route = useRoute();
 const player = usePlayerStore();
 const session = useSessionStore();
-const query = ref(typeof route.query.q === 'string' ? route.query.q : '');
 
-/* Phone bottom bar: EXACTLY these 4 destinations. Everything else is in More. */
+/*
+ * Phone bottom bar: exactly 5 destinations — Home, Shorts, Subscriptions,
+ * Library, More (rendered after this list). Shorts lives ON the bar, not
+ * buried in More.
+ * Label fit at 360px: bar inner width = 360 − 20 (margins) − 8 (padding)
+ * = 332px → ~66px/item. "Subscriptions" at a legible 11px/650 weight is
+ * ~72px and would clip/overflow, so the visible label is "Subs" while
+ * aria-label/title keep the full word. Every other label fits in full.
+ */
 const phoneNav = [
-  { name: 'home', label: 'Home', icon: '⌂', to: '/' },
-  { name: 'subscriptions', label: 'Subscriptions', icon: '▦', to: '/subscriptions' },
-  { name: 'library', label: 'Library', icon: '▤', to: '/library' },
+  { name: 'home', label: 'Home', ariaLabel: 'Home', icon: '⌂', to: '/' },
+  { name: 'shorts', label: 'Shorts', ariaLabel: 'Shorts', icon: '⚡', to: '/shorts' },
+  { name: 'subscriptions', label: 'Subs', ariaLabel: 'Subscriptions', icon: '▦', to: '/subscriptions' },
+  { name: 'library', label: 'Library', ariaLabel: 'Library', icon: '▤', to: '/library' },
 ] as const;
 const railNav = [
-  ...phoneNav,
+  { name: 'home', label: 'Home', icon: '⌂', to: '/' },
   { name: 'shorts', label: 'Shorts', icon: '⚡', to: '/shorts' },
+  { name: 'subscriptions', label: 'Subscriptions', icon: '▦', to: '/subscriptions' },
+  { name: 'library', label: 'Library', icon: '▤', to: '/library' },
   { name: 'music', label: 'Music', icon: '♪', to: '/music' },
   { name: 'downloads', label: 'Downloads', icon: '⬇', to: '/downloads' },
   { name: 'history', label: 'History', icon: '↺', to: '/library?tab=history' },
@@ -28,8 +38,8 @@ const railNav = [
   { name: 'sync', label: 'Sync', icon: '⇄', to: '/sync' },
   { name: 'settings', label: 'Settings', icon: '⚙', to: '/settings' },
 ] as const;
+/* No Shorts here any more — it is on the bottom bar / rail. */
 const moreItems = [
-  { label: 'Shorts', icon: '⚡', to: '/shorts' },
   { label: 'Settings', icon: '⚙', to: '/settings' },
   { label: 'Sync devices', icon: '⇄', to: '/sync' },
   { label: 'Downloads', icon: '⬇', to: '/downloads' },
@@ -38,17 +48,16 @@ const moreItems = [
   { label: 'Music mode', icon: '♪', to: '/music' },
 ];
 const isActive = (name: string) => route.name === name
-  || (name === 'library' && ['playlist'].includes(String(route.name)))
+  || (name === 'library' && route.name === 'playlist')
   || (name === 'music' && route.name === 'music-player');
+/* More lights up while the sheet is open or on a More-only destination. */
+const moreActive = computed(() => session.moreSheetOpen
+  || ['settings', 'sync', 'downloads', 'music', 'music-player'].includes(String(route.name)));
 
 function toggleMusic() {
   player.toggleMusicMode();
   session.toast(player.musicMode ? 'Music mode on — audio-first, tap Tubora again to leave' : 'Music mode off', 'ok');
   router.push(player.musicMode ? '/music' : '/');
-}
-function submitSearch() {
-  const q = query.value.trim();
-  if (q) router.push({ path: '/search', query: { q } });
 }
 function go(to: string) { session.moreSheetOpen = false; router.push(to); }
 </script>
@@ -70,27 +79,16 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
         class="music-tag"
       >MUSIC</span>
     </button>
-    <form
-      class="search"
-      role="search"
-      @submit.prevent="submitSearch"
+    <span class="spacer" />
+    <button
+      class="icon-btn search-btn"
+      :class="{ active: route.name === 'search' }"
+      aria-label="Search"
+      title="Search"
+      @click="router.push('/search')"
     >
-      <input
-        v-model="query"
-        class="field"
-        type="search"
-        placeholder="Search videos, channels…"
-        aria-label="Search"
-        enterkeyhint="search"
-      >
-      <button
-        class="icon-btn search-btn"
-        type="submit"
-        aria-label="Search"
-      >
-        ⌕
-      </button>
-    </form>
+      ⌕
+    </button>
     <button
       class="avatar"
       :style="{ background: session.profile.avatarColor }"
@@ -126,7 +124,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
     <slot />
   </main>
 
-  <!-- Phone: floating glass bottom bar, exactly 4 items with full labels. -->
+  <!-- Phone: floating glass bottom bar, exactly 5 items (Home, Shorts, Subs, Library, More). -->
   <nav
     class="bottombar glass glass-strong"
     aria-label="Primary"
@@ -137,6 +135,9 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       :to="item.to"
       class="tab"
       :class="{ active: isActive(item.name) }"
+      :aria-label="item.ariaLabel"
+      :title="item.ariaLabel"
+      :aria-current="isActive(item.name) ? 'page' : undefined"
     >
       <span
         class="ic"
@@ -146,7 +147,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
     </RouterLink>
     <button
       class="tab"
-      :class="{ active: session.moreSheetOpen }"
+      :class="{ active: moreActive }"
       aria-haspopup="dialog"
       @click="session.moreSheetOpen = true"
     >
@@ -191,9 +192,8 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
 .word { font-size: 1.22rem; font-weight: 800; letter-spacing: -.03em; }
 .music-tag { font-size: .62rem; font-weight: 800; letter-spacing: .12em; color: var(--accent); border: 1px solid var(--accent); padding: 2px 6px; border-radius: var(--radius-pill); }
 @media (max-width: 480px) { .word { font-size: 1.05rem; } .music-tag { display: none; } }
-.search { flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 620px; margin-inline: auto; }
-.search .field { min-width: 0; }
-.search-btn { font-size: 1.3rem; }
+.search-btn { font-size: 1.45rem; width: 44px; height: 44px; }
+.search-btn.active { background: var(--accent); color: var(--accent-ink); }
 .avatar { width: 40px; height: 40px; border-radius: 50%; color: #fff; font-weight: 800; flex: none; box-shadow: var(--glass-specular), var(--glass-shadow); }
 .content { min-height: 60dvh; }
 @media (min-width: 820px) { .content { margin-left: var(--rail-w); } }
@@ -208,15 +208,15 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
   .rail-item.active { background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 45%, transparent); }
   .rail-foot { margin-top: auto; padding: 0 14px; line-height: 1.5; }
 }
-.bottombar { position: fixed; z-index: 75; left: 12px; right: 12px; bottom: calc(10px + var(--safe-bottom));
-  height: var(--bottombar-h); border-radius: 26px; display: flex; padding: 6px; }
+.bottombar { position: fixed; z-index: 75; left: 10px; right: 10px; bottom: calc(10px + var(--safe-bottom));
+  height: var(--bottombar-h); border-radius: 26px; display: flex; padding: 4px; }
 @media (min-width: 820px) { .bottombar { display: none; } }
-/* 360px fit: bar inner width = 360 − 24 (margins) − 12 (padding) = 324px → 81px/item.
-   Longest label "Subscriptions" at 11px system-ui ≈ 72px, nowrap, so full labels fit. */
+/* 360px fit, 5 items: inner width 332px → ~66px/item. "Subs" (full word in
+   aria-label) is the only shortened label; see phoneNav comment. */
 .tab { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
   border-radius: 20px; color: var(--ink-2); font-weight: 650; }
-.tab .ic { font-size: 1.25rem; line-height: 1.1; }
-.tab-label { font-size: 11px; letter-spacing: -.02em; white-space: nowrap; }
+.tab .ic { font-size: 1.18rem; line-height: 1.1; }
+.tab-label { font-size: 11px; letter-spacing: -.02em; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .tab.active { background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 45%, transparent), inset 0 1px 0 rgba(255,255,255,.45); }
 .more-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 58px; padding: 6px 8px; border-radius: var(--radius-m); font-weight: 650; text-align: left; }
 .more-row:hover { background: var(--glass-tint); }
