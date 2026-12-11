@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Foreground service of type mediaPlayback (API 34+ also requires the
+         type-specific permission below). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Runtime permission on API 33+; requested via requestNotificationPermission(). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Artwork download. Already in the Capacitor app template; harmless to merge. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Deliberately no WAKE_LOCK: the WebView player owns playback; the
+         foreground service alone keeps the process alive. -->
+
+    <application>
+        <service
+            android:name="io.tubora.backgroundaudio.BackgroundAudioService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <!-- No media-button receiver needed: the platform MediaSession
+             receives headset/lock-screen keys while it is active. -->
+    </application>
+</manifest>

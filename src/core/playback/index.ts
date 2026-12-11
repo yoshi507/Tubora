@@ -7,8 +7,17 @@
 import type shaka from 'shaka-player';
 import type { StreamFormat, VideoDetails, VideoSummary } from '@/core/types';
 import type { SponsorSegment } from '@/core/extraction';
+import {
+  backgroundAudio, mediaActionToCommand, shouldSyncPosition,
+  toNowPlaying, toPlaybackState,
+} from './backgroundAudio';
+import type {
+  BackgroundAudioBridge, MediaActionEvent, PluginListenerHandle,
+  PositionSyncMark,
+} from './backgroundAudio';
 
 export type { SponsorSegment };
+export type { MediaActionEvent, NowPlayingInfo } from './backgroundAudio';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -258,8 +267,17 @@ export class PlayerController {
   private skipEnabled = true;
   private sleepInterval: ReturnType<typeof setInterval> | null = null;
   private detachFns: (() => void)[] = [];
+  // Background audio (native foreground service / web Media Session mirror).
+  private bgListener: PluginListenerHandle | null = null;
+  private bgSubscribed = false;
+  private bgActive = false;
+  private notificationPermissionRequested = false;
+  private lastPositionSync: PositionSyncMark | null = null;
 
-  constructor(private callbacks: PlayerCallbacks = {}) {}
+  constructor(
+    private callbacks: PlayerCallbacks = {},
+    private bg: BackgroundAudioBridge = backgroundAudio,
+  ) {}
 
   get current(): VideoDetails | null { return this.details; }
   get playing(): boolean { return Boolean(this.video && !this.video.paused); }
@@ -282,15 +300,127 @@ export class PlayerController {
       this.detachFns.push(() => videoEl.removeEventListener(type, fn));
     };
     on('timeupdate', () => this.handleTimeUpdate());
-    on('play', () => this.callbacks.onStateChange?.(true));
-    on('pause', () => this.callbacks.onStateChange?.(false));
+    on('play', () => this.handlePlayEvent());
+    on('pause', () => this.handlePauseEvent());
+    // External seeks (sponsor skip sets currentTime directly) land here;
+    // seek() itself syncs immediately, this catches the rest.
+    on('seeked', () => this.syncBackgroundPosition(true));
     on('ended', () => { void this.handleEnded(); });
     on('error', () => {
       const err = videoEl.error;
       if (err) this.callbacks.onError?.(new Error(`Media error ${err.code}: ${err.message}`));
     });
+    this.subscribeBackgroundAudio();
     await this.ensureShaka();
     this.startSleepWatcher();
+  }
+
+  /** Subscribe to lock-screen/notification actions, once per controller. */
+  private subscribeBackgroundAudio(): void {
+    if (this.bgSubscribed) return;
+    this.bgSubscribed = true;
+    void this.bg.addMediaActionListener((event) => this.handleMediaAction(event))
+      .then((handle) => {
+        // destroy() may have run while subscribing; don't leak the handle.
+        if (!this.bgSubscribed) { void handle.remove(); return; }
+        this.bgListener = handle;
+      })
+      .catch(() => undefined); // bridge never rejects; belt and braces
+  }
+
+  private handleMediaAction(event: MediaActionEvent): void {
+    const command = mediaActionToCommand(event);
+    if (!command) return;
+    switch (command.type) {
+      case 'play': void this.play().catch(() => undefined); break;
+      case 'pause': this.pause(); break;
+      case 'next': void this.playNext(); break;
+      case 'previous': void this.playPrev(); break;
+      case 'seek': this.seek(command.positionSec); break;
+      case 'stop':
+        this.pause();
+        void this.stopBackgroundAudio();
+        break;
+    }
+  }
+
+  private handlePlayEvent(): void {
+    this.callbacks.onStateChange?.(true);
+    if (this.details) {
+      if (this.bgActive) {
+        void this.bg.setPlaybackState(
+          toPlaybackState(true, this.positionSec, this.durationSec));
+      } else {
+        // First play, or resume after stop/ended tore the service down:
+        // setPlaybackState alone may not recreate the notification.
+        this.bgActive = true;
+        void this.bg.setNowPlaying(this.nowPlayingInfo(true));
+      }
+      this.markPositionSync(true);
+    }
+    this.requestNotificationPermissionOnce();
+  }
+
+  private handlePauseEvent(): void {
+    this.callbacks.onStateChange?.(false);
+    // bgActive guard: a pause event queued before a stop action / ended /
+    // destroy must not resurrect the service after stop().
+    if (this.details && this.bgActive) {
+      void this.bg.setPlaybackState(
+        toPlaybackState(false, this.positionSec, this.durationSec));
+      this.markPositionSync(false);
+    }
+  }
+
+  /** Ask once, on the first native play (never on web/desktop). */
+  private requestNotificationPermissionOnce(): void {
+    if (this.notificationPermissionRequested || !this.bg.isNativeAvailable()) return;
+    this.notificationPermissionRequested = true;
+    void this.bg.requestNotificationPermission().then(({ granted }) => {
+      // The now-playing notification may have been suppressed pre-grant;
+      // refresh it so it appears without waiting for the next track.
+      if (granted && this.details && this.bgActive) {
+        void this.bg.setNowPlaying(this.nowPlayingInfo(this.playing));
+      }
+    }).catch(() => undefined);
+  }
+
+  /** Now-playing payload, preferring the element's real duration. */
+  private nowPlayingInfo(playing: boolean, positionSec = this.positionSec) {
+    const details = this.details as VideoDetails;
+    return toNowPlaying(
+      { ...details, durationSec: this.durationSec || details.durationSec },
+      playing, positionSec);
+  }
+
+  private markPositionSync(playing: boolean): void {
+    this.lastPositionSync = {
+      positionSec: this.positionSec, atMs: Date.now(), playing,
+    };
+  }
+
+  /** Push position/play state out, throttled unless `force` (seek). */
+  private syncBackgroundPosition(force = false): void {
+    if (!this.details || !this.bgActive) return;
+    const playing = this.playing;
+    if (!force && !shouldSyncPosition(
+      this.lastPositionSync, this.positionSec, playing, Date.now(),
+      { playbackRate: this.video?.playbackRate },
+    )) return;
+    // A forced sync to the position we just synced (seek() then `seeked`)
+    // is a duplicate native call; skip it.
+    if (force && this.lastPositionSync
+      && Math.abs(this.positionSec - this.lastPositionSync.positionSec) < 0.5
+      && Date.now() - this.lastPositionSync.atMs < 1000) return;
+    void this.bg.setPlaybackState(
+      toPlaybackState(playing, this.positionSec, this.durationSec));
+    this.markPositionSync(playing);
+  }
+
+  private async stopBackgroundAudio(): Promise<void> {
+    this.bgActive = false;
+    this.lastPositionSync = null;
+    await this.bg.stop();
   }
 
   private async ensureShaka(): Promise<shaka.Player | null> {
@@ -345,6 +475,14 @@ export class PlayerController {
     }
     await this.installCaptions(details, player);
     this.updateMediaSession(details);
+    // Start/refresh the background service for the new track. Playing state
+    // is corrected by the play event (or stays paused if autoplay is off /
+    // blocked, leaving a paused notification the user can resume from).
+    this.bgActive = true;
+    this.lastPositionSync = {
+      positionSec: startAt, atMs: Date.now(), playing: this.playing,
+    };
+    void this.bg.setNowPlaying(this.nowPlayingInfo(this.playing, startAt));
     if (opts.autoplay !== false) await this.play().catch(() => undefined);
   }
 
@@ -406,6 +544,7 @@ export class PlayerController {
     if (!this.video) return;
     const dur = this.durationSec;
     this.video.currentTime = Math.min(Math.max(0, sec), dur > 0 ? dur : sec);
+    this.syncBackgroundPosition(true);
   }
   seekBy(deltaSec: number): void { this.seek(this.positionSec + deltaSec); }
   setRate(rate: number): void {
@@ -432,11 +571,16 @@ export class PlayerController {
     }
     this.callbacks.onPosition?.(t, this.durationSec);
     this.updatePositionState();
+    this.syncBackgroundPosition();
   }
 
   private async handleEnded(): Promise<void> {
     if (this.sleepTimer.check({ ended: true })) {
       this.pause();
+      // Playback is over: tear the service/notification down rather than
+      // leaving a paused notification for a finished track. A later play
+      // re-creates it via handlePlayEvent.
+      void this.stopBackgroundAudio();
       this.callbacks.onEnded?.();
       return;
     }
@@ -454,6 +598,10 @@ export class PlayerController {
       await this.play().catch(() => undefined);
       return;
     }
+    // Queue exhausted (or next track failed to load): stop the service.
+    // Auto-advance/repeat paths above return early and keep it running,
+    // with load()/seek() refreshing its state.
+    void this.stopBackgroundAudio();
     this.callbacks.onEnded?.();
   }
 
@@ -522,6 +670,13 @@ export class PlayerController {
     this.detachListeners();
     if (this.sleepInterval) clearInterval(this.sleepInterval);
     this.sleepInterval = null;
+    // Unsubscribe first (a superseded controller's remove() is a no-op for
+    // the current subscriber), then stop the service/notification.
+    this.bgSubscribed = false;
+    const listener = this.bgListener;
+    this.bgListener = null;
+    try { await listener?.remove(); } catch { /* ignore */ }
+    await this.stopBackgroundAudio();
     if (this.shakaPlayer) {
       try { await this.shakaPlayer.destroy(); } catch { /* ignore */ }
       this.shakaPlayer = null;
