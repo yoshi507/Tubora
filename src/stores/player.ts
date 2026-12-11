@@ -83,7 +83,13 @@ export const usePlayerStore = defineStore('player', {
       return this.current;
     },
     prev(): VideoSummary | null {
-      if (this.positionSec > 4) { this.positionSec = 0; return this.current; }
+      if (this.positionSec > 4) {
+        this.positionSec = 0;
+        // Same track: no id change for watchers to reload from, so ask
+        // the engine to seek (native controls / web element).
+        this.seekRequest = { sec: 0, nonce: Date.now() };
+        return this.current;
+      }
       if (this.index > 0) this.index--;
       this.positionSec = 0; this.playing = true;
       this.durationSec = this.current?.durationSec ?? 0; this.playbackError = null;

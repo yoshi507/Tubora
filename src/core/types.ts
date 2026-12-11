@@ -1,9 +1,9 @@
 export interface VideoSummary { id: string; title: string; channelId: string; channelName: string; thumbnail: string; durationSec?: number; viewCount?: number; publishedText?: string; isLive?: boolean; }
-export interface ChannelSummary { id: string; name: string; avatar: string; subscriberText?: string; description?: string; }
+export interface ChannelSummary { id: string; name: string; avatar: string; subscriberText?: string; subscriberCount?: number; description?: string; }
 export interface StreamFormat { url: string; mimeType: string; qualityLabel?: string; bitrate?: number; hasAudio: boolean; hasVideo: boolean; audioOnly?: boolean; }
 export interface VideoDetails extends VideoSummary { description: string; likeCount?: number; formats: StreamFormat[]; dashManifestUrl?: string; hlsManifestUrl?: string; captions: CaptionTrack[]; related: VideoSummary[]; }
 export interface CaptionTrack { languageCode: string; name: string; baseUrl: string; }
-export interface CommentItem { id: string; author: string; avatar: string; text: string; likeText?: string; publishedText?: string; }
+export interface CommentItem { id: string; author: string; avatar: string; text: string; likeText?: string; likeCount?: number; publishedText?: string; }
 export interface Playlist { id: string; title: string; videoIds: string[]; createdAt: number; updatedAt: number; }
 export interface HistoryEntry { videoId: string; title: string; channelName: string; thumbnail: string; positionSec: number; durationSec?: number; watchedAt: number; }
 export interface Profile { id: string; name: string; avatarColor: string; }

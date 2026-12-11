@@ -1537,6 +1537,7 @@ export class ExtractionService {
         return {
           id: str(c.authorId) || id, name: str(c.author),
           avatar: absUrl(str(thumbs.at(-1)?.url), base),
+          subscriberCount: num(c.subCount),
           subscriberText: num(c.subCount) !== undefined
             ? `${c.subCount} subscribers` : undefined,
           description: str(c.description) || undefined,
@@ -1546,6 +1547,7 @@ export class ExtractionService {
         const c = rec(await this.routeJson(`${base}/channel/${encodeURIComponent(id)}`));
         return {
           id, name: str(c.name), avatar: str(c.avatarUrl),
+          subscriberCount: num(c.subscriberCount),
           subscriberText: num(c.subscriberCount) !== undefined
             ? `${c.subscriberCount} subscribers` : undefined,
           description: str(c.description) || undefined,
@@ -1614,6 +1616,7 @@ export class ExtractionService {
             id: str(c.commentId), author: str(c.author),
             avatar: absUrl(str(thumbs.at(-1)?.url), base),
             text: str(c.content),
+            likeCount: num(c.likeCount),
             likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
             publishedText: str(c.publishedText) || undefined,
           };
@@ -1628,6 +1631,7 @@ export class ExtractionService {
           return {
             id: str(c.commentId), author: str(c.author),
             avatar: str(c.thumbnail), text: str(c.commentText),
+            likeCount: num(c.likeCount),
             likeText: num(c.likeCount) !== undefined ? String(c.likeCount) : undefined,
             publishedText: str(c.commentedTime) || undefined,
           };

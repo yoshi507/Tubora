@@ -1,8 +1,16 @@
 /**
  * Playback core for Tubora (original MIT code).
- * Shaka Player handles DASH/HLS where supported; a plain muxed/audio format
- * via `video.src` is the fallback (and the audio-only path). Shaka is loaded
- * dynamically so importing this module never touches `window` (tests, SSR).
+ *
+ * Two engines behind one PlayerController:
+ * - Android with the native plugin: Media3 ExoPlayer in a foreground
+ *   service (see ./nativePlayer) renders into a native overlay positioned
+ *   over the in-page placeholder element; the element itself never loads a
+ *   stream, and the background-audio bridge stays out of the way (the
+ *   native player owns the session/notification).
+ * - Web/desktop/iOS: Shaka Player handles DASH/HLS where supported; a plain
+ *   muxed/audio format via `video.src` is the fallback (and the audio-only
+ *   path). Shaka is loaded dynamically so importing this module never
+ *   touches `window` (tests, SSR).
  */
 import type shaka from 'shaka-player';
 import type { StreamFormat, VideoDetails, VideoSummary } from '@/core/types';
@@ -15,9 +23,23 @@ import type {
   BackgroundAudioBridge, MediaActionEvent, PluginListenerHandle,
   PositionSyncMark,
 } from './backgroundAudio';
+import {
+  TuboraNativePlayer, buildNativePlaybackCandidates,
+  isNativePlayerAvailable, toNativeLoadOptions,
+} from './nativePlayer';
+import type {
+  NativeBounds, NativeMediaActionEvent, NativePlaybackCandidate,
+  NativePlayerPlugin, NativePlayerState, NativePlayerStateEvent,
+} from './nativePlayer';
 
 export type { SponsorSegment };
 export type { MediaActionEvent, NowPlayingInfo } from './backgroundAudio';
+export type {
+  NativeBounds, NativePlaybackCandidate, NativePlayerStateEvent,
+} from './nativePlayer';
+export { isNativePlayerAvailable };
+/** Alias for pages/services: true when playback goes through ExoPlayer. */
+export const isNativePlaybackAvailable = isNativePlayerAvailable;
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -248,6 +270,118 @@ export function segmentAt(
     && timeSec >= s.startSec && timeSec < s.endSec - 0.25) ?? null;
 }
 
+/* ------------------------------------------------------- native pure helpers */
+
+export interface RectLike { x: number; y: number; width: number; height: number }
+export interface BoundsInsets { top?: number; right?: number; bottom?: number; left?: number }
+export interface NativeBoundsOptions {
+  /** Audio-only loads never show the overlay. */
+  audioOnly?: boolean;
+  /** Shrink the rect by these CSS px (action rail, bottom info, chrome). */
+  insets?: BoundsInsets;
+  /**
+   * Fixed app chrome the overlay must not cover when the placeholder
+   * scrolls underneath it: the rect is clamped to start below
+   * `occlusionTop` and end above `viewportHeight - occlusionBottom`.
+   */
+  occlusionTop?: number;
+  occlusionBottom?: number;
+}
+
+/**
+ * Overlay bounds for a placeholder rect: apply insets, clamp to the
+ * viewport (and fixed-chrome occlusion bands), and report invisible when
+ * nothing of the placeholder is on screen or playback is audio-only.
+ * Coordinates are CSS px, ready for the plugin's setBounds.
+ */
+export function nativeBoundsForRect(
+  rect: RectLike,
+  viewport: { width: number; height: number },
+  opts: NativeBoundsOptions = {},
+): NativeBounds {
+  const hidden: NativeBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+  if (opts.audioOnly) return hidden;
+  const insets = opts.insets ?? {};
+  let left = rect.x + (insets.left ?? 0);
+  let top = rect.y + (insets.top ?? 0);
+  let right = rect.x + rect.width - (insets.right ?? 0);
+  let bottom = rect.y + rect.height - (insets.bottom ?? 0);
+  if (![left, top, right, bottom].every(Number.isFinite)) return hidden;
+  const minTop = Math.max(0, opts.occlusionTop ?? 0);
+  const maxBottom = viewport.height - Math.max(0, opts.occlusionBottom ?? 0);
+  left = Math.max(left, 0);
+  top = Math.max(top, minTop);
+  right = Math.min(right, viewport.width);
+  bottom = Math.min(bottom, maxBottom);
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return hidden;
+  return { x: left, y: top, width, height, visible: true };
+}
+
+/**
+ * Insets that keep the Shorts overlay clear of the web UI drawn around the
+ * stage: the fixed top bar + feed chips, the right action rail, and the
+ * bottom info block above the bottom bar. The overlay is a native view
+ * above the WebView, so anything under it is unclickable.
+ */
+export function shortsOverlayInsets(viewportWidth: number): Required<BoundsInsets> {
+  const desktop = viewportWidth >= 820;
+  return {
+    top: desktop ? 132 : 124,
+    right: 76,
+    bottom: desktop ? 150 : 212,
+    left: 0,
+  };
+}
+
+/**
+ * Play intent implied by a native state, or null when the state says
+ * nothing about intent. `buffering` is the trap: ExoPlayer reports it
+ * whether playWhenReady is on or off, so it must never flip UI state to
+ * "paused" (that would feed back into a real pause).
+ */
+export function nativeStateIntent(state: NativePlayerState): boolean | null {
+  switch (state) {
+    case 'playing': return true;
+    case 'paused': case 'ended': case 'error': case 'idle': return false;
+    case 'buffering': return null;
+  }
+}
+
+/** Effective playing flag: buffering keeps the previous intent. */
+export function nativeStatePlaying(
+  state: NativePlayerState, intent: boolean,
+): boolean {
+  return nativeStateIntent(state) ?? intent;
+}
+
+/** Clamp a seek target into [0, duration] (duration 0 = unknown/live). */
+export function clampSeekSec(sec: number, durationSec: number): number {
+  if (!Number.isFinite(sec) || sec < 0) return 0;
+  return durationSec > 0 ? Math.min(sec, durationSec) : sec;
+}
+
+/*
+ * Native ownership: there is exactly one native player, but several
+ * PlayerControllers (Watch, PersistentAudio) plus Shorts can subscribe to
+ * its events. The most recent load() claims ownership; every other
+ * subscriber ignores events (and cleans itself up) instead of
+ * double-advancing queues or fighting over overlay bounds.
+ */
+let nativeOwnershipGeneration = 0;
+export function claimNativePlaybackOwnership(): number {
+  nativeOwnershipGeneration += 1;
+  return nativeOwnershipGeneration;
+}
+export function isNativePlaybackOwner(token: number): boolean {
+  return token > 0 && token === nativeOwnershipGeneration;
+}
+/** Invalidate `token` if it is current (owner stopped / left the page). */
+export function invalidateNativePlaybackOwnership(token: number): void {
+  if (isNativePlaybackOwner(token)) nativeOwnershipGeneration += 1;
+}
+
 /* ------------------------------------------------------------- sleep timer */
 
 export type SleepMode = 'off' | 'minutes' | 'end-of-video';
@@ -410,11 +544,17 @@ export interface LoadOptions {
   autoplay?: boolean;
   sponsorSegments?: SponsorSegment[];
   maxHeight?: number;
+  /** Loop the item natively (Shorts); web mode leaves looping to the page. */
+  loop?: boolean;
 }
 export interface PlayerCallbacks {
   onPosition?: (positionSec: number, durationSec: number) => void;
   onStateChange?: (playing: boolean) => void;
   onEnded?: () => void;
+  /** Notification/lock-screen next: the queue lives outside the controller
+   *  (player store), so services answers instead of the internal queue. */
+  onNext?: () => void;
+  onPrevious?: () => void;
   onSkip?: (segment: SponsorSegment) => void;
   /** Resolve the next queue summary into playable details. */
   loadNext?: (summary: VideoSummary) => Promise<VideoDetails>;
@@ -422,6 +562,15 @@ export interface PlayerCallbacks {
   /** A candidate stream started working (label for UI/diagnostics). */
   onCandidate?: (candidate: PlaybackCandidate, index: number, total: number) => void;
 }
+
+/** Injectable native bridge (tests); defaults to the real plugin. */
+export interface NativePlayerDeps {
+  plugin?: NativePlayerPlugin;
+  isAvailable?: () => boolean;
+}
+
+/** POST_NOTIFICATIONS is asked once per app run, not once per controller. */
+let nativeNotificationPermissionRequested = false;
 export const DEFAULT_SKIP_CATEGORIES = ['sponsor', 'selfpromo', 'interaction'] as const;
 
 export class PlayerController {
@@ -450,16 +599,65 @@ export class PlayerController {
   /** Candidates of the current load, for retry-next-stream UI. */
   private candidates: PlaybackCandidate[] = [];
   private candidateIndex = -1;
+  // Native engine state (Android). The placeholder element never loads a
+  // stream in this mode; these fields mirror the last plugin event.
+  private readonly nativePlugin: NativePlayerPlugin;
+  private readonly nativeAvailable: () => boolean;
+  private nativeListeners: PluginListenerHandle[] = [];
+  private nativeAttachGeneration = 0;
+  /** Ownership token from the last native load(); 0 = never loaded. */
+  private nativeToken = 0;
+  private nativeState: NativePlayerStateEvent | null = null;
+  private nativeIntent = false;
+  private nativeAudioOnly = false;
+  private nativeLoaded = false;
+  private nativeLoading = false;
+  private nativeStopped = false;
+  private nativeEndedHandled = false;
+  private nativeCandidates: NativePlaybackCandidate[] = [];
+  private nativeFailures: string[] = [];
+  private lastLoadOptions: LoadOptions = {};
+  private boundsInterval: ReturnType<typeof setInterval> | null = null;
+  private boundsDetachFns: (() => void)[] = [];
+  private lastBounds: NativeBounds | null = null;
+  private overlaySuppressed = false;
+  private boundsSyncQueued = false;
 
   constructor(
     private callbacks: PlayerCallbacks = {},
     private bg: BackgroundAudioBridge = backgroundAudio,
-  ) {}
+    nativeDeps: NativePlayerDeps = {},
+  ) {
+    this.nativePlugin = nativeDeps.plugin ?? TuboraNativePlayer;
+    this.nativeAvailable = nativeDeps.isAvailable ?? isNativePlayerAvailable;
+  }
 
+  /** True when playback runs through the native ExoPlayer engine. */
+  get isNativeMode(): boolean {
+    try { return this.nativeAvailable(); } catch { return false; }
+  }
+  /** True while this controller is the native player's current owner. */
+  get isNativeOwner(): boolean { return isNativePlaybackOwner(this.nativeToken); }
   get current(): VideoDetails | null { return this.details; }
-  get playing(): boolean { return Boolean(this.video && !this.video.paused); }
-  get positionSec(): number { return this.video?.currentTime ?? 0; }
+  get playing(): boolean {
+    if (this.isNativeMode) {
+      // Intent wins over a stale cached state (pause/stop land here
+      // before the next stateChanged); buffering keeps intent.
+      if (!this.nativeIntent) return false;
+      const state = this.nativeState?.state;
+      return !state || state === 'playing' || state === 'buffering';
+    }
+    return Boolean(this.video && !this.video.paused);
+  }
+  get positionSec(): number {
+    if (this.isNativeMode) return (this.nativeState?.positionMs ?? 0) / 1000;
+    return this.video?.currentTime ?? 0;
+  }
   get durationSec(): number {
+    if (this.isNativeMode) {
+      const d = (this.nativeState?.durationMs ?? 0) / 1000;
+      return d > 0 ? d : this.details?.durationSec ?? 0;
+    }
     const d = this.video?.duration;
     return d && Number.isFinite(d) ? d : this.details?.durationSec ?? 0;
   }
@@ -472,6 +670,19 @@ export class PlayerController {
   async attach(videoEl: HTMLVideoElement): Promise<void> {
     this.detachListeners();
     this.video = videoEl;
+    if (this.isNativeMode) {
+      // Native mode: the element is only a bounds placeholder (+ poster).
+      // Make sure no WebView stream fights the overlay, subscribe to the
+      // plugin, and skip Shaka + background-audio entirely — the native
+      // player owns the media session/notification.
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+      } catch { /* test doubles */ }
+      this.subscribeNative();
+      this.startSleepWatcher();
+      return;
+    }
     const on = (type: string, fn: () => void) => {
       videoEl.addEventListener(type, fn);
       this.detachFns.push(() => videoEl.removeEventListener(type, fn));
@@ -525,6 +736,244 @@ export class PlayerController {
         void this.stopBackgroundAudio();
         break;
     }
+  }
+
+  /* ------------------------------------------------------ native engine */
+
+  private subscribeNative(): void {
+    const generation = ++this.nativeAttachGeneration;
+    const keep = (handle: PluginListenerHandle) => {
+      // detach()/re-attach may have run while subscribing; don't leak.
+      if (generation !== this.nativeAttachGeneration) {
+        void handle.remove().catch(() => undefined);
+        return;
+      }
+      this.nativeListeners.push(handle);
+    };
+    const sub = (promise: Promise<PluginListenerHandle>) => {
+      void promise.then(keep).catch(() => undefined);
+    };
+    sub(this.nativePlugin.addListener('stateChanged',
+      (event) => this.handleNativeState(event)));
+    sub(this.nativePlugin.addListener('mediaAction',
+      (event) => this.handleNativeMediaAction(event)));
+    sub(this.nativePlugin.addListener('tap', () => {
+      if (!this.isNativeOwner || !this.nativeLoaded) return;
+      void this.toggle().catch(() => undefined);
+    }));
+    sub(this.nativePlugin.addListener('candidateFailed', (event) => {
+      if (!this.isNativeOwner) return;
+      this.nativeFailures.push(`${event.label}: ${event.error}`);
+      this.emitStatusEvent(null, `${event.label} failed — trying next stream`);
+    }));
+  }
+
+  private removeNativeListeners(): void {
+    this.nativeAttachGeneration += 1;
+    const listeners = this.nativeListeners;
+    this.nativeListeners = [];
+    for (const handle of listeners) {
+      void handle.remove().catch(() => undefined);
+    }
+  }
+
+  /**
+   * A superseded controller (another load claimed the native player)
+   * removes its listeners and bounds sync so it can never double-advance
+   * a queue or fight the new owner over the overlay.
+   */
+  private cleanupIfSuperseded(): boolean {
+    if (this.nativeToken === 0 || this.isNativeOwner) return false;
+    this.removeNativeListeners();
+    this.stopBoundsSync();
+    this.nativeLoaded = false;
+    return true;
+  }
+
+  private handleNativeState(event: NativePlayerStateEvent): void {
+    if (this.cleanupIfSuperseded() || !this.isNativeOwner) return;
+    this.nativeState = event;
+    const intent = nativeStateIntent(event.state);
+    if (intent !== null) this.nativeIntent = intent;
+    const positionSec = Math.max(0, event.positionMs / 1000);
+    const durationSec = event.durationMs > 0
+      ? event.durationMs / 1000 : this.details?.durationSec ?? 0;
+
+    if (event.state === 'ended') {
+      this.callbacks.onPosition?.(positionSec, durationSec);
+      this.callbacks.onStateChange?.(false);
+      if (!this.nativeEndedHandled) {
+        this.nativeEndedHandled = true;
+        void this.handleEnded();
+      }
+      return;
+    }
+    if (event.state === 'error') {
+      // During load() the rejection path reports with the candidate
+      // summary; this branch is for post-load total failure.
+      if (!this.nativeLoading) {
+        const error = new Error(event.error || 'Native playback failed.');
+        this.nativeLoaded = false;
+        this.hideNativeOverlay();
+        this.reportStatus(error.message, durationSec || undefined);
+        this.emitStatusEvent(error.message, null);
+        this.callbacks.onStateChange?.(false);
+        this.callbacks.onError?.(error);
+      }
+      return;
+    }
+    if (event.state !== 'idle') this.nativeEndedHandled = false;
+
+    // SponsorBlock: same rule as the WebView timeupdate handler.
+    if (this.skipEnabled && this.segments.length
+      && (event.state === 'playing' || event.state === 'buffering')) {
+      const segment = segmentAt(this.segments, positionSec, this.skipCategories);
+      if (segment && segment.endSec < durationSec) {
+        this.seek(segment.endSec);
+        this.callbacks.onSkip?.(segment);
+        this.callbacks.onPosition?.(segment.endSec, durationSec);
+        return;
+      }
+    }
+    this.callbacks.onPosition?.(positionSec, durationSec);
+    if (intent !== null) this.callbacks.onStateChange?.(intent);
+  }
+
+  private handleNativeMediaAction(event: NativeMediaActionEvent): void {
+    if (this.cleanupIfSuperseded() || !this.isNativeOwner) return;
+    switch (event.action) {
+      // Play/pause/seek already acted natively; these events only keep JS
+      // state in sync. Next/previous cannot act natively (single item) —
+      // the queue answer comes from callbacks / the internal queue.
+      case 'play':
+        this.nativeIntent = true;
+        this.callbacks.onStateChange?.(true);
+        break;
+      case 'pause':
+        this.nativeIntent = false;
+        this.callbacks.onStateChange?.(false);
+        break;
+      case 'seek':
+        if (event.positionMs !== undefined) {
+          this.callbacks.onPosition?.(
+            event.positionMs / 1000, this.durationSec);
+        }
+        break;
+      case 'next':
+        if (this.callbacks.onNext) this.callbacks.onNext();
+        else void this.playNext();
+        break;
+      case 'previous':
+        if (this.callbacks.onPrevious) this.callbacks.onPrevious();
+        else void this.playPrev();
+        break;
+      case 'stop':
+        // Native already tore down overlay + service. Keep details so a
+        // later play() reloads instead of poking a dead service.
+        this.nativeIntent = false;
+        this.nativeLoaded = false;
+        this.nativeStopped = true;
+        this.stopBoundsSync();
+        this.callbacks.onStateChange?.(false);
+        break;
+    }
+  }
+
+  /** Position the overlay over the placeholder; hide it when offscreen. */
+  private syncNativeBounds(force = false): void {
+    if (!this.isNativeOwner) { this.stopBoundsSync(); return; }
+    let bounds: NativeBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+    if (!this.overlaySuppressed && this.video
+      && typeof window !== 'undefined') {
+      try {
+        const rect = this.video.getBoundingClientRect();
+        bounds = nativeBoundsForRect(
+          { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          { width: window.innerWidth, height: window.innerHeight },
+          {
+            audioOnly: this.nativeAudioOnly,
+            // Fixed top bar / bottom bar must stay clickable when the
+            // stage scrolls underneath them.
+            occlusionTop: 76,
+            occlusionBottom: window.innerWidth < 820 ? 88 : 0,
+          });
+      } catch { /* placeholder gone: hide */ }
+    }
+    const last = this.lastBounds;
+    if (!force && last
+      && last.visible === bounds.visible
+      && Math.abs(last.x - bounds.x) < 1
+      && Math.abs(last.y - bounds.y) < 1
+      && Math.abs(last.width - bounds.width) < 1
+      && Math.abs(last.height - bounds.height) < 1) return;
+    this.lastBounds = bounds;
+    void this.nativePlugin.setBounds(bounds).catch(() => undefined);
+  }
+
+  private startBoundsSync(): void {
+    this.stopBoundsSync();
+    if (typeof window === 'undefined') return;
+    const queueSync = () => {
+      if (this.boundsSyncQueued) return;
+      this.boundsSyncQueued = true;
+      const run = () => { this.boundsSyncQueued = false; this.syncNativeBounds(); };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
+      else run();
+    };
+    const onScroll = () => queueSync();
+    const onResize = () => queueSync();
+    // Capture: the page scrolls inside nested containers, not just window.
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    window.addEventListener('resize', onResize);
+    this.boundsDetachFns = [
+      () => window.removeEventListener('scroll', onScroll, { capture: true }),
+      () => window.removeEventListener('resize', onResize),
+    ];
+    // Layout shifts (images loading, sheets) move the placeholder without
+    // a scroll/resize; a light poll keeps the overlay glued to it.
+    this.boundsInterval = setInterval(() => this.syncNativeBounds(), 300);
+    this.syncNativeBounds(true);
+  }
+
+  private stopBoundsSync(): void {
+    for (const fn of this.boundsDetachFns) fn();
+    this.boundsDetachFns = [];
+    if (this.boundsInterval) clearInterval(this.boundsInterval);
+    this.boundsInterval = null;
+  }
+
+  /**
+   * Hide the overlay and stop tracking the placeholder, without stopping
+   * playback or dropping state/media listeners (Watch page unmount:
+   * audio keeps playing behind the mini-player, overlay must not stick
+   * over other pages). No-op for a superseded controller.
+   */
+  hideNativeOverlay(): void {
+    if (!this.isNativeMode) return;
+    this.overlaySuppressed = true;
+    this.stopBoundsSync();
+    if (this.isNativeOwner) {
+      this.lastBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+      void this.nativePlugin.setBounds(this.lastBounds)
+        .catch(() => undefined);
+    }
+  }
+
+  /**
+   * Detach from the placeholder element: removes every listener and hides
+   * the overlay (owner only), but does not stop native playback. Web mode
+   * pauses the element so a superseded controller can't double-play.
+   */
+  detach(): void {
+    this.detachListeners();
+    this.stopBoundsSync();
+    if (this.isNativeMode) {
+      this.hideNativeOverlay();
+      this.removeNativeListeners();
+    } else if (this.video) {
+      try { this.video.pause(); } catch { /* ignore */ }
+    }
+    this.video = null;
   }
 
   private handlePlayEvent(): void {
@@ -645,12 +1094,17 @@ export class PlayerController {
     const generation = ++this.loadGeneration;
     this.details = details;
     this.segments = opts.sponsorSegments ?? [];
+    this.lastLoadOptions = { ...opts };
     const startAt = Math.max(0, opts.startAtSec ?? 0);
     const audioOnly = opts.audioOnly ?? false;
     // Duration is known from metadata right away; don't wait for the
     // element (music UI showed --:-- until/unless a stream loaded).
     this.reportStatus(null, details.durationSec);
     this.callbacks.onPosition?.(startAt, details.durationSec ?? 0);
+    if (this.isNativeMode) {
+      await this.loadNative(details, opts, generation);
+      return;
+    }
 
     const nativeHls = Boolean(details.hlsManifestUrl)
       && this.video.canPlayType('application/vnd.apple.mpegurl') !== '';
@@ -706,6 +1160,110 @@ export class PlayerController {
     };
     void this.bg.setNowPlaying(this.nowPlayingInfo(this.playing, startAt));
     if (opts.autoplay !== false) await this.play().catch(() => undefined);
+  }
+
+  /**
+   * Native load: claim ownership (last load wins across Watch / music /
+   * Shorts), hand the ordered candidates to ExoPlayer, and let the native
+   * fallthrough walk them. Resolves once a candidate is ready/playing;
+   * rejects with every candidate named when all fail. Video-only formats
+   * are never candidates (the builder excludes them).
+   */
+  private async loadNative(
+    details: VideoDetails, opts: LoadOptions, generation: number,
+  ): Promise<void> {
+    const audioOnly = opts.audioOnly ?? false;
+    const startAt = Math.max(0, opts.startAtSec ?? 0);
+    this.nativeToken = claimNativePlaybackOwnership();
+    this.nativeAudioOnly = audioOnly;
+    this.nativeIntent = opts.autoplay !== false;
+    this.nativeLoaded = false;
+    this.nativeStopped = false;
+    this.nativeEndedHandled = false;
+    this.nativeFailures = [];
+    this.overlaySuppressed = false;
+    this.nativeState = {
+      state: 'buffering', positionMs: startAt * 1000,
+      durationMs: (details.durationSec ?? 0) * 1000, candidateIndex: -1,
+    };
+    this.nativeCandidates = buildNativePlaybackCandidates(details, {
+      audioOnly, maxHeight: opts.maxHeight,
+    });
+    // Mirror into the web candidate shape for retry/diagnostics UI.
+    this.candidates = this.nativeCandidates.map((c) => ({
+      kind: c.kind === 'progressive' ? 'muxed' : c.kind,
+      url: c.url, label: c.label, origin: c.origin, viaShaka: false,
+    }));
+    this.candidateIndex = -1;
+    if (!this.nativeCandidates.length) {
+      const error = new Error(
+        `No playable stream was returned for this ${audioOnly ? 'track' : 'video'} `
+        + '(no muxed/audio format or manifest the native player can use).');
+      this.hideNativeOverlay();
+      this.reportStatus(error.message, details.durationSec);
+      this.emitStatusEvent(error.message, null);
+      this.callbacks.onError?.(error);
+      throw error;
+    }
+    // Bounds first: the plugin stores them and attaches the overlay as
+    // soon as the service has media, so video appears in the right rect
+    // (and audio-only hides any overlay left by a previous video).
+    this.startBoundsSync();
+    if (!nativeNotificationPermissionRequested) {
+      nativeNotificationPermissionRequested = true;
+      try {
+        await this.nativePlugin.requestNotificationPermission();
+      } catch { /* playback works without the notification */ }
+    }
+    if (generation !== this.loadGeneration || !this.isNativeOwner) return;
+    this.nativeLoading = true;
+    try {
+      const result = await this.nativePlugin.load(toNativeLoadOptions(details, {
+        audioOnly,
+        maxHeight: opts.maxHeight,
+        startPositionMs: startAt * 1000,
+        autoplay: opts.autoplay !== false,
+        loop: opts.loop ?? false,
+      }));
+      if (generation !== this.loadGeneration || !this.isNativeOwner) return;
+      this.nativeLoaded = true;
+      this.nativeState = result;
+      const index = result.candidateIndex >= 0
+        ? result.candidateIndex : 0;
+      this.candidateIndex = index;
+      const candidate = this.candidates[index];
+      if (candidate) {
+        this.callbacks.onCandidate?.(candidate, index, this.candidates.length);
+      }
+      this.emitStatusEvent(null, candidate ?? null);
+      this.reportStatus(null, this.durationSec || details.durationSec);
+      const intent = nativeStateIntent(result.state);
+      if (intent !== null) {
+        this.nativeIntent = intent;
+        this.callbacks.onStateChange?.(intent);
+      } else if (opts.autoplay !== false) {
+        this.callbacks.onStateChange?.(true);
+      }
+      this.syncNativeBounds(true);
+    } catch (err) {
+      if (generation !== this.loadGeneration || !this.isNativeOwner) return;
+      const summary = this.nativeFailures.length
+        ? ` Tried: ${this.nativeFailures.join('; ')}`
+        : ` Tried: ${this.nativeCandidates.map((c) => c.label).join(', ')}`;
+      const message = err instanceof Error ? err.message : String(err);
+      const error = new Error(
+        `Couldn't play this ${audioOnly ? 'track' : 'video'} — ${message}.${summary}`);
+      this.nativeLoaded = false;
+      this.nativeIntent = false;
+      this.hideNativeOverlay();
+      this.reportStatus(error.message, details.durationSec);
+      this.emitStatusEvent(error.message, null);
+      this.callbacks.onStateChange?.(false);
+      this.callbacks.onError?.(error);
+      throw error;
+    } finally {
+      if (generation === this.loadGeneration) this.nativeLoading = false;
+    }
   }
 
   /** Candidates from the last load() and which one is playing (retry UI). */
@@ -811,10 +1369,17 @@ export class PlayerController {
     });
   }
 
-  private emitStatusEvent(error: string | null, candidate: PlaybackCandidate | null): void {
+  private emitStatusEvent(
+    error: string | null,
+    candidate: PlaybackCandidate | string | null,
+  ): void {
     try {
       this.video?.dispatchEvent(new CustomEvent('tubora:playback-status', {
-        detail: { error, candidateLabel: candidate?.label ?? null },
+        detail: {
+          error,
+          candidateLabel: typeof candidate === 'string'
+            ? candidate : candidate?.label ?? null,
+        },
       }));
     } catch { /* non-DOM test doubles */ }
   }
@@ -865,8 +1430,10 @@ export class PlayerController {
     }
   }
 
-  /** Select a caption language, or `null` to turn captions off. */
+  /** Select a caption language, or `null` to turn captions off.
+   *  Native mode has no caption rendering yet — a documented gap. */
   selectCaption(languageCode: string | null): void {
+    if (this.isNativeMode) return;
     if (this.shakaPlayer) {
       try {
         if (languageCode === null) { this.shakaPlayer.setTextTrackVisibility(false); return; }
@@ -886,28 +1453,98 @@ export class PlayerController {
     }
   }
 
-  play(): Promise<void> { return this.video?.play() ?? Promise.resolve(); }
-  pause(): void { this.video?.pause(); }
+  play(): Promise<void> {
+    if (this.isNativeMode) {
+      if (!this.isNativeOwner) return Promise.resolve();
+      this.nativeIntent = true;
+      this.callbacks.onStateChange?.(true);
+      // After a notification stop the service is gone; reload the item
+      // instead of poking a dead player.
+      if ((this.nativeStopped || !this.nativeLoaded) && this.details
+        && !this.nativeLoading) {
+        return this.load(this.details, {
+          ...this.lastLoadOptions, autoplay: true,
+          startAtSec: this.positionSec,
+        });
+      }
+      return this.nativePlugin.play().catch(() => undefined);
+    }
+    return this.video?.play() ?? Promise.resolve();
+  }
+  pause(): void {
+    if (this.isNativeMode) {
+      if (!this.isNativeOwner) return;
+      this.nativeIntent = false;
+      this.callbacks.onStateChange?.(false);
+      void this.nativePlugin.pause().catch(() => undefined);
+      return;
+    }
+    this.video?.pause();
+  }
   toggle(): Promise<void> {
     if (this.playing) { this.pause(); return Promise.resolve(); }
     return this.play();
   }
   seek(sec: number): void {
+    const target = clampSeekSec(sec, this.durationSec);
+    if (this.isNativeMode) {
+      if (!this.isNativeOwner) return;
+      if (this.nativeState) {
+        this.nativeState = { ...this.nativeState, positionMs: target * 1000 };
+      }
+      this.callbacks.onPosition?.(target, this.durationSec);
+      void this.nativePlugin.seekTo({ positionMs: Math.round(target * 1000) })
+        .catch(() => undefined);
+      return;
+    }
     if (!this.video) return;
-    const dur = this.durationSec;
-    this.video.currentTime = Math.min(Math.max(0, sec), dur > 0 ? dur : sec);
+    this.video.currentTime = target;
     this.syncBackgroundPosition(true);
   }
   seekBy(deltaSec: number): void { this.seek(this.positionSec + deltaSec); }
   setRate(rate: number): void {
-    if (this.video) this.video.playbackRate = Math.min(3, Math.max(0.25, rate));
+    const clamped = Math.min(3, Math.max(0.25, rate));
+    if (this.isNativeMode) {
+      void this.nativePlugin.setRate({ rate: clamped }).catch(() => undefined);
+      return;
+    }
+    if (this.video) this.video.playbackRate = clamped;
   }
   setVolume(volume: number): void {
+    const clamped = Math.min(1, Math.max(0, volume));
+    if (this.isNativeMode) {
+      void this.nativePlugin.setVolume({ volume: clamped })
+        .catch(() => undefined);
+      void this.nativePlugin.setMuted({ muted: clamped === 0 })
+        .catch(() => undefined);
+      return;
+    }
     if (!this.video) return;
-    this.video.volume = Math.min(1, Math.max(0, volume));
-    this.video.muted = volume === 0;
+    this.video.volume = clamped;
+    this.video.muted = clamped === 0;
   }
-  setMuted(muted: boolean): void { if (this.video) this.video.muted = muted; }
+  setMuted(muted: boolean): void {
+    if (this.isNativeMode) {
+      void this.nativePlugin.setMuted({ muted }).catch(() => undefined);
+      return;
+    }
+    if (this.video) this.video.muted = muted;
+  }
+  /** Stop native playback entirely (owner only); web mode just pauses. */
+  async stop(): Promise<void> {
+    if (this.isNativeMode) {
+      if (!this.isNativeOwner) return;
+      this.nativeIntent = false;
+      this.nativeLoaded = false;
+      this.nativeStopped = true;
+      this.stopBoundsSync();
+      this.callbacks.onStateChange?.(false);
+      try { await this.nativePlugin.stop(); } catch { /* already gone */ }
+      return;
+    }
+    this.pause();
+    await this.stopBackgroundAudio();
+  }
 
   setSponsorSegments(segments: SponsorSegment[]): void { this.segments = segments; }
 
@@ -931,8 +1568,9 @@ export class PlayerController {
       this.pause();
       // Playback is over: tear the service/notification down rather than
       // leaving a paused notification for a finished track. A later play
-      // re-creates it via handlePlayEvent.
-      void this.stopBackgroundAudio();
+      // re-creates it via handlePlayEvent (web) or reloads (native).
+      if (this.isNativeMode) void this.stop();
+      else void this.stopBackgroundAudio();
       this.callbacks.onEnded?.();
       return;
     }
@@ -950,16 +1588,23 @@ export class PlayerController {
       await this.play().catch(() => undefined);
       return;
     }
-    // Queue exhausted (or next track failed to load): stop the service.
-    // Auto-advance/repeat paths above return early and keep it running,
-    // with load()/seek() refreshing its state.
-    void this.stopBackgroundAudio();
+    // Queue exhausted (or next track failed to load): stop the web
+    // background service. Native keeps its service up — onEnded (services)
+    // usually loads the next queue item straight away, and starting a
+    // fresh foreground service from the background is restricted; if
+    // nothing follows, services stops it. Auto-advance/repeat paths above
+    // return early and keep it running either way.
+    if (!this.isNativeMode) void this.stopBackgroundAudio();
     this.callbacks.onEnded?.();
   }
 
-  /** Manual next/prev through the queue (needs the loadNext callback). */
-  async playNext(): Promise<boolean> { return this.playQueueItem(this.queue.next(true)); }
+  /** Manual next/prev: external queue callbacks win over the internal one. */
+  async playNext(): Promise<boolean> {
+    if (this.callbacks.onNext) { this.callbacks.onNext(); return true; }
+    return this.playQueueItem(this.queue.next(true));
+  }
   async playPrev(): Promise<boolean> {
+    if (this.callbacks.onPrevious) { this.callbacks.onPrevious(); return true; }
     if (this.positionSec > 3) { this.seek(0); return true; }
     return this.playQueueItem(this.queue.prev());
   }
@@ -1022,8 +1667,27 @@ export class PlayerController {
     this.loadGeneration += 1;
     this.loadingCandidate = false;
     this.detachListeners();
+    this.stopBoundsSync();
     if (this.sleepInterval) clearInterval(this.sleepInterval);
     this.sleepInterval = null;
+    if (this.isNativeMode) {
+      // Stop the native player only if this controller loaded it and still
+      // owns it — destroying a superseded Watch controller must not kill
+      // the music that replaced it. Hiding the overlay is likewise
+      // owner-only (see hideNativeOverlay).
+      const wasOwner = this.isNativeOwner;
+      const hadLoaded = this.nativeLoaded || this.nativeLoading;
+      this.hideNativeOverlay();
+      this.removeNativeListeners();
+      if (wasOwner && hadLoaded) {
+        try { await this.nativePlugin.stop(); } catch { /* already gone */ }
+      }
+      if (wasOwner) invalidateNativePlaybackOwnership(this.nativeToken);
+      this.nativeLoaded = false;
+      this.video = null;
+      this.details = null;
+      return;
+    }
     // Unsubscribe first (a superseded controller's remove() is a no-op for
     // the current subscriber), then stop the service/notification.
     this.bgSubscribed = false;
