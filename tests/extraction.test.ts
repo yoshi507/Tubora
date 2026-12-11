@@ -1,9 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BlockedError, ExtractionService, applyProxy, backoffDelay, detectBlock,
-  fetchDeArrow, fetchSponsorSegments, healthScore, parseCountText,
-  parseDurationText, parseInvidiousVideo, parsePipedVideo,
+  BUILTIN_INVIDIOUS_INSTANCES, BUILTIN_PIPED_INSTANCES, BlockedError,
+  ExtractionError, ExtractionService, applyProxy, backoffDelay,
+  createNativeFetch, dashManifestDataUrl, detectBlock, fetchDeArrow,
+  fetchSponsorSegments, formatRouteAttempt, healthScore, mergeInstances,
+  parseCountText, parseDurationText, parseInvidiousInstances,
+  parseInvidiousVideo, parsePipedVideo, resolveExtractionFetch,
+  type NativeHttpClient,
 } from '../src/core/extraction';
+import { routesTriedOf } from '../src/stores/services';
 import { defaultSettings, type AppSettings } from '../src/core/types';
 
 const settings = (patch: Partial<AppSettings> = {}): AppSettings =>
@@ -168,7 +173,7 @@ describe('ExtractionService ladder', () => {
     const seen: string[] = [];
     const fetchFn = vi.fn(async (url: string) => {
       seen.push(url);
-      return jsonRes([]);
+      return jsonRes([{ videoId: 'abc', title: 'T', author: 'C', authorId: 'UC1' }]);
     }) as unknown as typeof fetch;
     const service = new ExtractionService({
       getSettings: () => settings({
@@ -177,6 +182,8 @@ describe('ExtractionService ladder', () => {
       }),
       fetchFn,
       sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
       poTokenProvider: { name: 'null', getToken: async () => null },
       createInnertube: async () => { throw new Error('offline'); },
     });
@@ -184,5 +191,316 @@ describe('ExtractionService ladder', () => {
     expect(seen[0]).toContain('https://proxy.example/?url=');
     expect(decodeURIComponent(seen[0].split('?url=')[1]))
       .toContain('inv.example/api/v1/trending');
+  });
+});
+
+describe('instance defaults, discovery parsing, route formatting', () => {
+  it('falls back to built-in defaults when stored lists are empty', () => {
+    expect(mergeInstances([], BUILTIN_INVIDIOUS_INSTANCES))
+      .toEqual([...BUILTIN_INVIDIOUS_INSTANCES]);
+    expect(mergeInstances(undefined, BUILTIN_PIPED_INSTANCES))
+      .toEqual([...BUILTIN_PIPED_INSTANCES]);
+    expect(BUILTIN_INVIDIOUS_INSTANCES[0]).toBe('https://yt.chocolatemoo53.com');
+    expect(BUILTIN_PIPED_INSTANCES[0]).toBe('https://pipedapi.ducks.party');
+  });
+  it('keeps user instances first and de-duplicates defaults', () => {
+    expect(mergeInstances(
+      ['https://inv.example/', 'https://yt.chocolatemoo53.com'],
+      BUILTIN_INVIDIOUS_INSTANCES,
+    )).toEqual([
+      'https://inv.example',
+      'https://yt.chocolatemoo53.com',
+      'https://inv.nadeko.net',
+      'https://invidious.nerdvpn.de',
+    ]);
+    expect(mergeInstances(['not a url', ''], BUILTIN_PIPED_INSTANCES))
+      .toEqual([...BUILTIN_PIPED_INSTANCES]);
+  });
+  it('parses api.invidious.io tuples, https + api only, CORS first', () => {
+    const parsed = parseInvidiousInstances([
+      ['a.example', { type: 'https', api: true, cors: false, uri: 'https://a.example' }],
+      ['b.example', { type: 'https', api: true, cors: true, uri: 'https://b.example' }],
+      ['c.example', { type: 'https', api: false, cors: true, uri: 'https://c.example' }],
+      ['d.example', { type: 'onion', api: true, cors: true, uri: 'http://d.onion' }],
+      'garbage',
+    ]);
+    expect(parsed).toEqual(['https://b.example', 'https://a.example']);
+    expect(parseInvidiousInstances(null)).toEqual([]);
+  });
+  it('formats route attempts for humans, never [object Object]', () => {
+    expect(formatRouteAttempt({
+      route: 'local', target: 'WEB', ok: false, error: 'HTTP 400 from www.youtube.com: bad',
+    })).toBe('Local (WEB) — HTTP 400 — bad');
+    expect(formatRouteAttempt({
+      route: 'invidious', target: 'https://yt.chocolatemoo53.com', ok: false,
+      error: 'HTTP 403 from yt.chocolatemoo53.com: Endpoint disabled',
+    })).toBe('Invidious yt.chocolatemoo53.com — Endpoint disabled');
+    expect(formatRouteAttempt({
+      route: 'piped', target: 'https://pipedapi.ducks.party', ok: false,
+      skipped: true, error: 'circuit open',
+    })).toBe('Piped pipedapi.ducks.party (cooling down, skipped)');
+    expect(formatRouteAttempt({
+      route: 'local', target: 'TVHTML5', ok: false, empty: true,
+      error: 'returned no results',
+    })).toBe('Local (TVHTML5) — returned no results');
+    const lines = routesTriedOf({
+      routesTried: [
+        { route: 'local', target: 'WEB', ok: false, error: 'HTTP 400' },
+        { route: 'local', target: 'WEB', ok: false, error: 'HTTP 400' },
+      ],
+    });
+    expect(lines).toEqual(['Local (WEB) — HTTP 400']);
+    expect(lines.join(' ')).not.toContain('[object Object]');
+  });
+  it('wraps a DASH manifest as a base64 data URL', () => {
+    const url = dashManifestDataUrl('<MPD>café</MPD>');
+    expect(url.startsWith('data:application/dash+xml;base64,')).toBe(true);
+    const decoded = Buffer.from(url.split(',')[1], 'base64').toString('utf8');
+    expect(decoded).toBe('<MPD>café</MPD>');
+  });
+});
+
+describe('native fetch adapter (CapacitorHttp)', () => {
+  it('maps Request method/headers/body and builds a real Response', async () => {
+    const seen: Parameters<NativeHttpClient['request']>[0][] = [];
+    const http: NativeHttpClient = {
+      request: async (options) => {
+        seen.push(options);
+        return {
+          data: { ok: true }, status: 201,
+          headers: { 'x-reply': 'yes' }, url: 'https://www.youtube.com/final',
+        };
+      },
+    };
+    const nativeFetch = createNativeFetch(http);
+    const res = await nativeFetch(new Request('https://www.youtube.com/youtubei/v1/search', {
+      method: 'POST',
+      headers: { 'x-client': 'WEB', 'content-type': 'application/json' },
+      body: JSON.stringify({ query: 'cats' }),
+    }), { headers: { 'x-extra': '1' } });
+    expect(seen[0].method).toBe('POST');
+    expect(seen[0].url).toBe('https://www.youtube.com/youtubei/v1/search');
+    expect(seen[0].data).toBe(JSON.stringify({ query: 'cats' }));
+    expect(seen[0].headers).toMatchObject({
+      'x-client': 'WEB', 'content-type': 'application/json', 'x-extra': '1',
+    });
+    expect(res.status).toBe(201);
+    expect(res.ok).toBe(true);
+    expect(res.headers.get('x-reply')).toBe('yes');
+    expect(res.url).toBe('https://www.youtube.com/final');
+    expect(await res.json()).toEqual({ ok: true });
+  });
+  it('passes string bodies/data through and preserves error status', async () => {
+    const http: NativeHttpClient = {
+      request: async () => ({
+        data: 'Endpoint disabled', status: 403, headers: {},
+        url: 'https://inv.example/api/v1/search',
+      }),
+    };
+    const res = await createNativeFetch(http)('https://inv.example/api/v1/search?q=x');
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe('Endpoint disabled');
+  });
+  it('rejects promptly on abort', async () => {
+    const http: NativeHttpClient = {
+      request: () => new Promise(() => undefined), // native call hangs
+    };
+    const ctrl = new AbortController();
+    const pending = createNativeFetch(http)('https://inv.example/', { signal: ctrl.signal });
+    ctrl.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+  it('resolveExtractionFetch prefers injected fetch, then native, then platform', async () => {
+    const injected = (async () => new Response('x')) as typeof fetch;
+    expect(resolveExtractionFetch({ fetchFn: injected, isNativePlatform: () => true }))
+      .toBe(injected);
+    const http: NativeHttpClient = {
+      request: async () => ({ data: 'native', status: 200, headers: {}, url: 'https://a.b/' }),
+    };
+    const nativeFetch = resolveExtractionFetch({
+      nativeHttp: http, isNativePlatform: () => true,
+    });
+    expect(await (await nativeFetch('https://a.b/')).text()).toBe('native');
+    expect(resolveExtractionFetch({ isNativePlatform: () => false })).toBe(fetch);
+  });
+});
+
+describe('ExtractionService ladder recovery', () => {
+  const noToken = { name: 'null', getToken: async () => null };
+  const invItem = [{ videoId: 'abc', title: 'T', author: 'C', authorId: 'UC1' }];
+
+  it('empty local search falls through to Invidious', async () => {
+    let localSearches = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'], pipedInstances: [],
+      }),
+      fetchFn: (async () => jsonRes(invItem)) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        search: async () => { localSearches += 1; return { videos: [], results: [] }; },
+      })) as never,
+    });
+    const videos = await service.search('cats');
+    expect(videos.map((v) => v.id)).toEqual(['abc']);
+    expect(localSearches).toBe(2); // two local clients tried, both empty
+  });
+
+  it('returns [] when every route answers empty, errors when routes hard-fail', async () => {
+    const emptyService = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'],
+        pipedInstances: ['https://piped.example'],
+      }),
+      fetchFn: (async (url: string) => jsonRes(
+        url.includes('piped') ? { items: [] } : [])) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        search: async () => ({ videos: [], results: [] }),
+      })) as never,
+    });
+    expect(await emptyService.search('nothingmatches')).toEqual([]);
+
+    const failingService = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'], pipedInstances: [],
+      }),
+      fetchFn: (async () => jsonRes([])) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: async () => { throw new Error('HTTP 400 from www.youtube.com'); },
+    });
+    const err = await failingService.search('cats').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ExtractionError);
+    expect((err as Error).message).toContain('Local (WEB)');
+    expect((err as Error).message).toContain('returned no results');
+    expect((err as Error).message).not.toContain('no routes');
+  });
+
+  it('uses built-in defaults when stored instance lists are empty', async () => {
+    const seen: string[] = [];
+    const service = new ExtractionService({
+      getSettings: () => settings({ invidiousInstances: [], pipedInstances: [] }),
+      fetchFn: (async (url: string) => {
+        seen.push(url);
+        return url.includes('yt.chocolatemoo53.com')
+          ? jsonRes(invItem) : new Response('down', { status: 500 });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: async () => { throw new Error('offline'); },
+    });
+    expect((await service.search('cats')).map((v) => v.id)).toEqual(['abc']);
+    expect(seen[0]).toContain('yt.chocolatemoo53.com/api/v1/search');
+  });
+
+  it('discovers Invidious instances after configured ones fail', async () => {
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://dead.example'], pipedInstances: [],
+      }),
+      fetchFn: (async (url: string) => {
+        if (url.includes('api.invidious.io')) {
+          return jsonRes([
+            ['good.example', {
+              type: 'https', api: true, cors: true, uri: 'https://good.example',
+            }],
+            ['noapi.example', {
+              type: 'https', api: false, cors: true, uri: 'https://noapi.example',
+            }],
+          ]);
+        }
+        if (url.includes('good.example')) return jsonRes(invItem);
+        return new Response('down', { status: 500 });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      poTokenProvider: noToken,
+      createInnertube: async () => { throw new Error('offline'); },
+    });
+    expect((await service.search('cats')).map((v) => v.id)).toEqual(['abc']);
+  });
+
+  it('half-opens when every route circuit is open instead of "no routes"', async () => {
+    let fetchCalls = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: ['https://inv.example'],
+        pipedInstances: ['https://piped.example'],
+      }),
+      fetchFn: (async () => {
+        fetchCalls += 1;
+        return new Response('down', { status: 500 });
+      }) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      now: () => 1_000_000, // frozen clock: cooldowns never expire
+      circuitThreshold: 1,
+      circuitCooldownMs: 60_000,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: async () => { throw new Error('offline'); },
+    });
+    // Drive every local client + instance into circuit-open state.
+    for (let i = 0; i < 3; i += 1) {
+      await service.search('cats').catch(() => undefined);
+    }
+    const callsBefore = fetchCalls;
+    const err = await service.search('cats').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ExtractionError);
+    // Half-open: instance routes were actually attempted again, not skipped.
+    expect(fetchCalls).toBeGreaterThan(callsBefore);
+    const attempts = (err as ExtractionError).routesTried;
+    expect(attempts.some((a) => a.route === 'invidious' && !a.skipped)).toBe(true);
+    expect(attempts.some((a) => a.route === 'local' && !a.skipped)).toBe(true);
+    expect((err as Error).message).not.toContain('no routes');
+    expect((err as Error).message).toContain('Invidious inv.example');
+  });
+
+  it('generates a DASH manifest for adaptive-only local formats', async () => {
+    const service = new ExtractionService({
+      getSettings: () => settings({ invidiousInstances: [], pipedInstances: [] }),
+      fetchFn: (async () => new Response('down', { status: 500 })) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: { id: 'abc', title: 'T', channel_id: 'UC1', author: 'C' },
+          streaming_data: {
+            formats: [],
+            adaptive_formats: [
+              {
+                url: 'https://x/v', mime_type: 'video/mp4', quality_label: '720p',
+                bitrate: 1_000_000, has_audio: false, has_video: true,
+              },
+              {
+                url: 'https://x/a', mime_type: 'audio/mp4',
+                bitrate: 128_000, has_audio: true, has_video: false,
+              },
+            ],
+          },
+          captions: { caption_tracks: [] },
+          watch_next_feed: [],
+          toDash: async () => '<MPD>manifest</MPD>',
+        }),
+      })) as never,
+    });
+    const details = await service.getVideo('abc');
+    expect(details.formats).toHaveLength(2);
+    expect(details.dashManifestUrl).toBe(dashManifestDataUrl('<MPD>manifest</MPD>'));
   });
 });

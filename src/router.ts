@@ -5,6 +5,7 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 const routes: RouteRecordRaw[] = [
   { path: '/', name: 'home', component: () => import('@/ui/pages/HomePage.vue') },
   { path: '/subscriptions', name: 'subscriptions', component: () => import('@/ui/pages/SubscriptionsPage.vue') },
+  { path: '/shorts', name: 'shorts', component: () => import('@/ui/pages/ShortsPage.vue') },
   { path: '/channel/:id', name: 'channel', component: () => import('@/ui/pages/ChannelPage.vue') },
   { path: '/watch/:id', name: 'watch', component: () => import('@/ui/pages/WatchPage.vue') },
   { path: '/library', name: 'library', component: () => import('@/ui/pages/LibraryPage.vue') },

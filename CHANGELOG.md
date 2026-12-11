@@ -4,6 +4,36 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-11
+
+### Fixed
+
+- Search/trending/music no longer die with "no routes": local InnerTube
+  session generation fixed (locally generated sessions made search return
+  HTTP 400), dead default Invidious/Piped instances replaced and merged
+  with built-in fallbacks, live Invidious instance discovery, native
+  CapacitorHttp fetch on Android/iOS to bypass WebView CORS, circuit
+  breaker half-open recovery so routes can never all be skipped, and
+  empty results fall through to the next route.
+- Error cards now list routes tried by name with the failure reason
+  instead of "[object Object]".
+- Adaptive-only videos get a generated DASH manifest so playback has
+  audio+video instead of silent video-only.
+
+### Added
+
+- Interest-based homepage: first run asks "What do you want to see?"
+  (category chips + your own topics), then Home builds per-interest
+  sections plus continue watching, subscriptions and trending, each
+  loading independently. Editable via Customise on Home or Settings.
+- Music home uses your interests too, with per-section errors instead
+  of a full-page failure.
+- Shorts: first-open interest picker, then a full-screen vertical
+  snap-scrolling feed built from those interests — autoplay/pause on
+  scroll, like/dislike/save/share/mute, progress, channel info,
+  swipe + desktop keyboard navigation. Entry in More / desktop rail;
+  phone bottom bar stays four items.
+
 ## [0.1.2] - 2026-12-11
 
 ### Fixed

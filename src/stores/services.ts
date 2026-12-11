@@ -11,6 +11,9 @@
  *  - '@/core/downloads':  DownloadManager
  */
 import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type VideoDetails, type VideoSummary } from '@/core/types';
+import { formatRouteAttempt, formatRouteAttempts } from '@/core/extraction/routeFormat';
+
+export { formatRouteAttempt, formatRouteAttempts };
 
 /* main.ts registers the live settings getter (avoids a store import cycle). */
 let settingsProvider: () => AppSettings = () => defaultSettings;
@@ -28,11 +31,17 @@ export class ServiceUnavailableError extends Error {
     this.routesTried = routesTried;
   }
 }
+/**
+ * Human-readable route attempts for ErrorSurface chips and exported logs,
+ * e.g. "Local (WEB) — HTTP 400", "Invidious yt.chocolatemoo53.com —
+ * Endpoint disabled", "Piped pipedapi.ducks.party (cooling down, skipped)".
+ * RouteAttempt objects must never be String()-ed ("[object Object]").
+ */
 export function routesTriedOf(err: unknown): string[] {
-  if (err instanceof ServiceUnavailableError) return err.routesTried;
+  if (err instanceof ServiceUnavailableError) return formatRouteAttempts(err.routesTried);
   const e = err as { routesTried?: unknown; attempts?: unknown } | null;
-  if (Array.isArray(e?.routesTried)) return e.routesTried.map(String);
-  if (Array.isArray(e?.attempts)) return e.attempts.map(String);
+  if (Array.isArray(e?.routesTried)) return formatRouteAttempts(e.routesTried);
+  if (Array.isArray(e?.attempts)) return formatRouteAttempts(e.attempts);
   return [];
 }
 export function isBlockedError(err: unknown): boolean {

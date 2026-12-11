@@ -6,6 +6,7 @@ import { useLibraryStore } from '@/stores/library';
 import { useSessionStore, downloadText } from '@/stores/session';
 import { fmtBytes } from '../format';
 import EmptyState from '../components/EmptyState.vue';
+import InterestPicker from '../components/InterestPicker.vue';
 
 const settings = useSettingsStore();
 const library = useLibraryStore();
@@ -13,6 +14,7 @@ const session = useSessionStore();
 const s = computed(() => settings.settings);
 const filter = ref('');
 const importInput = ref<HTMLInputElement | null>(null);
+const editingInterests = ref(false);
 const accents = ['#2f7bff', '#7c3aed', '#0ea5b7', '#22c55e', '#f59e0b', '#ef4444', '#ec4899'];
 const glassModes: { value: GlassMode; label: string; blurb: string }[] = [
   { value: 'full', label: 'Full glass', blurb: 'Deep blur, saturated colour, specular edges' },
@@ -20,6 +22,7 @@ const glassModes: { value: GlassMode; label: string; blurb: string }[] = [
   { value: 'off', label: 'Off', blurb: 'Solid surfaces, no blur at all' },
 ];
 const groups = [
+  { id: 'interests', title: 'Homepage interests', keywords: 'interests homepage home feed customise customize personalise personalize topics onboarding' },
   { id: 'appearance', title: 'Appearance', keywords: 'glass theme dark light accent colour color larger text motion transparency' },
   { id: 'playback', title: 'Playback', keywords: 'audio only sponsorblock dearrow captions quality' },
   { id: 'network', title: 'Network & instances', keywords: 'proxy invidious piped instance route blocked' },
@@ -63,6 +66,50 @@ function wipe() {
       title="No matching settings"
       :body="`Nothing matches “${filter}”.`"
     />
+
+    <section
+      v-if="show('interests')"
+      class="glass glass-card group"
+    >
+      <h2>Homepage interests</h2>
+      <p class="muted small">
+        Tubora builds homepage and music sections around these. Stored only on this device.
+      </p>
+      <div
+        v-if="s.interests.length"
+        class="row wrap"
+      >
+        <span
+          v-for="interest in s.interests"
+          :key="interest"
+          class="chip"
+          aria-pressed="true"
+        >{{ interest }}</span>
+      </div>
+      <p
+        v-else
+        class="muted small"
+      >
+        No interests picked yet — your homepage is just subscriptions and trending.
+      </p>
+      <div class="row wrap">
+        <button
+          class="btn btn-primary"
+          @click="editingInterests = !editingInterests"
+        >
+          {{ editingInterests ? 'Close editor' : (s.interests.length ? 'Edit interests' : 'Pick interests') }}
+        </button>
+      </div>
+      <InterestPicker
+        v-if="editingInterests"
+        :initial="s.interests"
+        heading="What do you want to see?"
+        save-label="Save interests"
+        skip-label="Cancel"
+        @save="(picked) => { settings.update({ interests: picked, onboardingDone: true }); editingInterests = false; session.toast('Interests saved', 'ok'); }"
+        @skip="editingInterests = false"
+      />
+    </section>
 
     <section
       v-if="show('appearance')"

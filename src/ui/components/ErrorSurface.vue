@@ -9,7 +9,7 @@ const session = useSessionStore();
 const message = computed(() => (props.error instanceof Error ? props.error.message : String(props.error ?? 'Something went wrong.')));
 const routes = computed(() => routesTriedOf(props.error));
 const blocked = computed(() => isBlockedError(props.error));
-function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoutes tried: ${routes.value.join(', ') || 'n/a'}\n\n${session.exportLogs()}`); }
+function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoutes tried:\n${routes.value.map((r) => `- ${r}`).join('\n') || '- n/a'}\n\n${session.exportLogs()}`); }
 </script>
 <template>
   <div

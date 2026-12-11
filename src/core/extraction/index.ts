@@ -5,6 +5,17 @@
  * Invidious instances -> Piped instances, with health scoring, per-route
  * timeouts, backoff+jitter between routes and a circuit breaker per route.
  *
+ * Route list hygiene: the user's configured instances are tried first, then
+ * built-in known-good defaults are appended (de-duplicated) so a stored list
+ * full of dead instances cannot rot the ladder; empty stored lists therefore
+ * still fall back to the defaults. Invidious candidates can also be topped
+ * up from api.invidious.io discovery (fail-soft, cached) after the built-ins.
+ *
+ * Circuit breaker: a route that keeps failing cools down briefly, but if
+ * *every* candidate route is cooling down the ladder half-opens — it ignores
+ * the circuits and attempts the routes anyway (best-first) instead of
+ * reporting "no routes".
+ *
  * PO-token reality check (mobile): a full BotGuard mint needs the attestation
  * challenge interpreter JS executed in a real browser context bound to a
  * YouTube origin. Electron can do this in a hidden BrowserWindow and hand the
@@ -15,6 +26,14 @@
  * mobile safety net. Do not promise users PO tokens on mobile.
  */
 import { Innertube, ClientType } from 'youtubei.js';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import {
+  formatRouteAttempt, formatRouteAttempts, summariseRouteAttempts,
+} from './routeFormat';
+import type { RouteAttempt, RouteKind } from './routeFormat';
+
+export { formatRouteAttempt, formatRouteAttempts, summariseRouteAttempts };
+export type { RouteAttempt, RouteKind };
 import type {
   AppSettings, CaptionTrack, ChannelSummary, CommentItem,
   StreamFormat, VideoDetails, VideoSummary,
@@ -22,11 +41,6 @@ import type {
 
 /* ------------------------------------------------------------------ types */
 
-export type RouteKind = 'local' | 'invidious' | 'piped';
-export interface RouteAttempt {
-  route: RouteKind; target: string; ok: boolean;
-  error?: string; blocked?: boolean; latencyMs?: number; skipped?: boolean;
-}
 export interface RouteHealthStats {
   successes: number; failures: number; consecutiveFailures: number;
   avgLatencyMs?: number; lastFailureAt?: number;
@@ -56,7 +70,10 @@ export class BlockedError extends Error {
       'and every fallback route failed too. Try again in a few minutes, switch ' +
       'network or VPN endpoint, set a proxy in Settings, or add different ' +
       'Invidious/Piped instances in Settings.';
-    super(`Blocked on all routes${cause ? `: ${cause}` : ''}. ${guidance}`);
+    const summary = routesTried.length
+      ? summariseRouteAttempts(routesTried)
+      : cause;
+    super(`Blocked on all routes${summary ? `: ${summary}` : ''}. ${guidance}`);
     this.name = 'BlockedError';
     this.routesTried = routesTried;
     this.guidance = guidance;
@@ -138,6 +155,249 @@ export function parseCountText(text: string | undefined): number | undefined {
   if (!m) return undefined;
   const mult = { k: 1e3, m: 1e6, b: 1e9 }[(m[2] ?? '').toLowerCase()] ?? 1;
   return Math.round(parseFloat(m[1]) * mult);
+}
+
+/* ------------------------------------- built-in instances / discovery */
+
+/**
+ * Known-good fallbacks appended after the user's instances (verified live
+ * 2026-12-11: yt.chocolatemoo53.com has API+CORS enabled and answers
+ * search/trending; pipedapi.ducks.party answers search, while the previous
+ * defaults inv.nadeko.net / invidious.nerdvpn.de have their APIs disabled
+ * and pipedapi.kavin.rocks was down). The older instances stay in the list
+ * after the working ones in case they recover. These live here, not in
+ * settings defaults, so already-stored settings benefit too.
+ */
+export const BUILTIN_INVIDIOUS_INSTANCES = [
+  'https://yt.chocolatemoo53.com',
+  'https://inv.nadeko.net',
+  'https://invidious.nerdvpn.de',
+] as const;
+export const BUILTIN_PIPED_INSTANCES = [
+  'https://pipedapi.ducks.party',
+  'https://pipedapi.kavin.rocks',
+] as const;
+
+function normaliseInstance(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return '';
+    return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * User instances first, then built-in defaults (then any discovered
+ * instances) that are not already present. An empty user list therefore
+ * falls back to the defaults instead of leaving the ladder with no
+ * instance routes at all.
+ */
+export function mergeInstances(
+  userInstances: readonly string[] | undefined,
+  builtinInstances: readonly string[],
+  discoveredInstances: readonly string[] = [],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [...(userInstances ?? []), ...builtinInstances, ...discoveredInstances]) {
+    const instance = normaliseInstance(raw ?? '');
+    const key = instance.toLowerCase();
+    if (!instance || seen.has(key)) continue;
+    seen.add(key);
+    out.push(instance);
+  }
+  return out;
+}
+
+export const INVIDIOUS_DISCOVERY_URL = 'https://api.invidious.io/instances.json';
+
+/**
+ * Parse api.invidious.io/instances.json: `[name, info]` tuples. Keeps
+ * https instances with the API enabled, CORS-capable ones first (web
+ * builds need CORS; native builds bypass it), capped so a huge directory
+ * cannot turn one search into dozens of requests.
+ */
+export function parseInvidiousInstances(data: unknown, cap = 8): string[] {
+  if (!Array.isArray(data)) return [];
+  const candidates: { uri: string; cors: boolean }[] = [];
+  for (const entry of data) {
+    if (!Array.isArray(entry)) continue;
+    const info = rec(entry[1]);
+    if (info.type !== 'https' || info.api !== true) continue;
+    const uri = normaliseInstance(str(info.uri));
+    if (uri) candidates.push({ uri, cors: info.cors === true });
+  }
+  return mergeInstances(
+    candidates.filter((c) => c.cors).map((c) => c.uri),
+    candidates.filter((c) => !c.cors).map((c) => c.uri),
+  ).slice(0, cap);
+}
+
+/* ------------------------------------------------------ native fetch shim */
+
+/** Structural view of CapacitorHttp (injectable for tests). */
+export interface NativeHttpClient {
+  request(options: {
+    url: string; method?: string; data?: unknown;
+    headers?: Record<string, string>;
+    connectTimeout?: number; readTimeout?: number;
+  }): Promise<{
+    data: unknown; status: number;
+    headers: Record<string, string>; url: string;
+  }>;
+}
+
+function headersToRecord(headers: HeadersInit | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  new Headers(headers).forEach((value, key) => { out[key] = value; });
+  return out;
+}
+
+async function bodyToNativeData(
+  body: BodyInit | null | undefined,
+  headers: Record<string, string>,
+): Promise<unknown> {
+  if (body === null || body === undefined) return undefined;
+  if (typeof body === 'string') return body;
+  if (body instanceof URLSearchParams) {
+    headers['content-type'] ??= 'application/x-www-form-urlencoded;charset=UTF-8';
+    return body.toString();
+  }
+  if (typeof FormData !== 'undefined' && body instanceof FormData) {
+    // Native CapacitorHttp cannot take FormData on Android/iOS; extraction
+    // traffic is JSON, so serialise fields rather than failing outright.
+    const fields: Record<string, string> = {};
+    body.forEach((value, key) => { fields[key] = typeof value === 'string' ? value : value.name; });
+    headers['content-type'] ??= 'application/json';
+    return JSON.stringify(fields);
+  }
+  if (typeof Blob !== 'undefined' && body instanceof Blob) return body.text();
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+    const bytes = body instanceof ArrayBuffer
+      ? new Uint8Array(body)
+      : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    return new TextDecoder().decode(bytes);
+  }
+  return String(body);
+}
+
+/**
+ * A `fetch` implementation backed by CapacitorHttp. On Android/iOS the
+ * WebView's own fetch is CORS-blocked from youtube.com and most instances
+ * (the app runs from a non-YouTube origin); CapacitorHttp performs the
+ * request in native code, bypassing CORS entirely. Builds a real
+ * `Response` so callers (youtubei.js included) can use text()/json()/
+ * arrayBuffer() as usual. Aborts reject promptly even though the native
+ * request itself cannot be cancelled.
+ */
+export function createNativeFetch(http: NativeHttpClient): typeof fetch {
+  return async (input: RequestInfo | URL, init: RequestInit = {}) => {
+    const request = typeof Request !== 'undefined' && input instanceof Request
+      ? input : null;
+    const url = typeof input === 'string' ? input
+      : input instanceof URL ? input.href : input.url;
+    const method = (init.method ?? request?.method ?? 'GET').toUpperCase();
+    const headers = {
+      ...headersToRecord(request?.headers),
+      ...headersToRecord(init.headers),
+    };
+    let body: BodyInit | null | undefined = init.body;
+    if ((body === null || body === undefined) && request
+      && method !== 'GET' && method !== 'HEAD') {
+      body = await request.clone().text().catch(() => undefined);
+    }
+    const data = await bodyToNativeData(body, headers);
+    const signal = init.signal ?? request?.signal;
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+    const nativeRequest = http.request({
+      url, method, headers,
+      ...(data !== undefined ? { data } : {}),
+    });
+    const result = signal
+      ? await Promise.race([
+        nativeRequest,
+        new Promise<never>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(
+            new DOMException('The operation was aborted.', 'AbortError'),
+          ), { once: true });
+        }),
+      ])
+      : await nativeRequest;
+    if (!result || typeof result.status !== 'number' || result.status === 0) {
+      throw new TypeError(`Native request to ${new URL(url).host} failed`);
+    }
+    const responseHeaders = new Headers();
+    for (const [key, value] of Object.entries(result.headers ?? {})) {
+      try { responseHeaders.set(key, String(value)); } catch { /* skip bad header */ }
+    }
+    const payload = result.data;
+    const text = payload === null || payload === undefined ? ''
+      : typeof payload === 'string' ? payload
+        : typeof payload === 'object' ? JSON.stringify(payload)
+          : String(payload);
+    if (!responseHeaders.has('content-type') && typeof payload === 'object' && payload !== null) {
+      responseHeaders.set('content-type', 'application/json');
+    }
+    const nullBody = result.status === 204 || result.status === 205
+      || result.status === 304;
+    const response = new Response(nullBody ? null : text, {
+      status: result.status, headers: responseHeaders,
+    });
+    // Response.url is read-only and empty for constructed responses; some
+    // clients inspect it (redirects), so restore the native final URL.
+    try {
+      Object.defineProperty(response, 'url', { value: result.url || url });
+    } catch { /* non-fatal */ }
+    return response;
+  };
+}
+
+/** True on a Capacitor native platform (Android/iOS), guarded for web/tests. */
+export function isNativePlatform(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pick the fetch implementation for extraction: an explicitly injected
+ * fetch always wins (tests, Electron, web); otherwise native platforms get
+ * the CORS-bypassing CapacitorHttp adapter and everywhere else the
+ * platform fetch.
+ */
+export function resolveExtractionFetch(opts: {
+  fetchFn?: typeof fetch;
+  nativeHttp?: NativeHttpClient;
+  isNativePlatform?: () => boolean;
+} = {}): typeof fetch {
+  if (opts.fetchFn) return opts.fetchFn;
+  const native = opts.isNativePlatform
+    ? (() => { try { return opts.isNativePlatform(); } catch { return false; } })()
+    : isNativePlatform();
+  if (native) {
+    return createNativeFetch(opts.nativeHttp ?? (CapacitorHttp as NativeHttpClient));
+  }
+  return fetch;
+}
+
+/** Wrap a generated DASH manifest as a data URL Shaka can load directly. */
+export function dashManifestDataUrl(manifestXml: string): string {
+  const bytes = new TextEncoder().encode(manifestXml);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:application/dash+xml;base64,${btoa(binary)}`;
 }
 
 /* ------------------------------------------------------- PO token providers */
@@ -488,7 +748,22 @@ function summariesFrom(nodes: unknown): VideoSummary[] {
 
 export interface ExtractionOptions {
   getSettings: () => AppSettings;
+  /** Injected fetch (tests/Electron/web). Wins over the native adapter. */
   fetchFn?: typeof fetch;
+  /** CapacitorHttp seam for tests; only used on native platforms. */
+  nativeHttp?: NativeHttpClient;
+  /** Native-platform detection seam for tests. */
+  isNativePlatform?: () => boolean;
+  /**
+   * Append built-in known-good instances after the user's (default true).
+   * Exists as a test seam; turning it off re-exposes dead-instance rot.
+   */
+  includeBuiltinInstances?: boolean;
+  /**
+   * Top up Invidious candidates from api.invidious.io after the configured
+   * + built-in instances fail (default true, cached, fail-soft).
+   */
+  discoverInvidious?: boolean;
   poTokenProvider?: PoTokenProvider;
   timeoutMs?: number;
   /** Consecutive failures before a route's circuit opens. Default 3. */
@@ -515,12 +790,14 @@ export class ExtractionService {
   private sessions = new Map<ClientType, Promise<Innertube>>();
   private clientIndex = 0;
   private health = new Map<string, RouteState>();
+  private discoveredInvidious: { at: number; instances: string[] } | null = null;
+  private discoveryPromise: Promise<string[]> | null = null;
   private readonly fetchFn: typeof fetch;
   private readonly poTokens: PoTokenProvider;
   private readonly timeoutMs: number;
 
   constructor(private opts: ExtractionOptions) {
-    this.fetchFn = opts.fetchFn ?? fetch;
+    this.fetchFn = resolveExtractionFetch(opts);
     this.poTokens = opts.poTokenProvider ?? defaultPoTokenProvider(this.fetchFn);
     this.timeoutMs = opts.timeoutMs ?? 12_000;
   }
@@ -556,19 +833,52 @@ export class ExtractionService {
     else {
       s.failures += 1; s.consecutiveFailures += 1; s.lastFailureAt = this.now();
       if (s.consecutiveFailures >= (this.opts.circuitThreshold ?? 3)) {
-        s.openUntil = this.now() + (this.opts.circuitCooldownMs ?? 60_000);
+        // Short cooldown: routes recover quickly, and the half-open rule in
+        // ladder() means an open circuit can never lock the user out anyway.
+        s.openUntil = this.now() + (this.opts.circuitCooldownMs ?? 20_000);
       }
     }
   }
 
-  /** fetch with timeout + the per-route proxy setting applied. */
-  private async routeFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  /**
+   * fetch with timeout + the per-route proxy setting applied. Accepts a
+   * Request object too (youtubei.js passes those) and preserves its
+   * method/headers/body instead of silently downgrading to a bare GET.
+   */
+  private async routeFetch(
+    input: string | URL | Request, init: RequestInit = {},
+  ): Promise<Response> {
+    const request = typeof Request !== 'undefined' && input instanceof Request
+      ? input : null;
+    const url = typeof input === 'string' ? input
+      : input instanceof URL ? input.href : input.url;
     const proxied = applyProxy(url, this.settings().proxyUrl);
+    const method = (init.method ?? request?.method ?? 'GET').toUpperCase();
+    const headers = {
+      ...headersToRecord(request?.headers),
+      ...headersToRecord(init.headers),
+    };
+    let body: BodyInit | null | undefined = init.body;
+    if ((body === null || body === undefined) && request
+      && method !== 'GET' && method !== 'HEAD') {
+      body = await request.clone().text().catch(() => undefined);
+    }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    const callerSignal = init.signal ?? request?.signal;
+    const onCallerAbort = () => ctrl.abort();
+    if (callerSignal?.aborted) ctrl.abort();
+    else callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
     try {
-      return await this.fetchFn(proxied, { ...init, signal: ctrl.signal });
-    } finally { clearTimeout(timer); }
+      return await this.fetchFn(proxied, {
+        ...init, method, headers,
+        ...(body !== undefined && body !== null ? { body } : {}),
+        signal: ctrl.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
   }
   private async routeJson(url: string): Promise<unknown> {
     const res = await this.routeFetch(url, { headers: { accept: 'application/json' } });
@@ -587,11 +897,8 @@ export class ExtractionService {
     if (!pending) {
       pending = (async () => {
         const token = await this.poTokens.getToken({ videoId }).catch(() => null);
-        const fetchFn: typeof fetch = (input, init) => {
-          const url = typeof input === 'string' ? input
-            : input instanceof URL ? input.href : input.url;
-          return this.routeFetch(url, init);
-        };
+        const fetchFn: typeof fetch = (input, init) =>
+          this.routeFetch(input as string | URL | Request, init);
         if (this.opts.createInnertube) {
           return this.opts.createInnertube(client, token, fetchFn);
         }
@@ -599,7 +906,10 @@ export class ExtractionService {
           client_type: client,
           po_token: token ?? undefined,
           fetch: fetchFn,
-          generate_session_locally: true,
+          // Verified live 2026-12-11: generate_session_locally:true makes
+          // search fail with HTTP 400 (WEB and ANDROID); a real session
+          // fetched from YouTube works. Do not re-enable.
+          generate_session_locally: false,
         });
       })();
       pending.catch(() => this.sessions.delete(client));
@@ -609,92 +919,220 @@ export class ExtractionService {
   }
 
   /**
+   * Best-effort Invidious discovery from api.invidious.io. Cached (30 min
+   * on success, 5 min on failure), short timeout, and every failure mode
+   * resolves to [] — discovery must never break or noticeably delay the
+   * ladder, so it only runs after configured + built-in instances fail.
+   */
+  private discoverInvidiousInstances(): Promise<string[]> {
+    if (this.opts.discoverInvidious === false) return Promise.resolve([]);
+    const cached = this.discoveredInvidious;
+    if (cached) {
+      const ttl = cached.instances.length ? 30 * 60_000 : 5 * 60_000;
+      if (this.now() - cached.at < ttl) return Promise.resolve(cached.instances);
+    }
+    this.discoveryPromise ??= (async () => {
+      let instances: string[] = [];
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 3_000);
+        try {
+          const res = await this.fetchFn(
+            applyProxy(INVIDIOUS_DISCOVERY_URL, this.settings().proxyUrl),
+            { headers: { accept: 'application/json' }, signal: ctrl.signal });
+          if (res.ok) instances = parseInvidiousInstances(await res.json());
+        } finally { clearTimeout(timer); }
+      } catch { instances = []; }
+      this.discoveredInvidious = { at: this.now(), instances };
+      this.discoveryPromise = null;
+      return instances;
+    })();
+    return this.discoveryPromise;
+  }
+
+  /**
    * Run `local` with client rotation + session/token regeneration on block,
-   * then each instance route (healthiest first). Throws BlockedError when
-   * everything failed and at least one failure looked like a block.
+   * then each instance route (user instances first, built-in defaults and
+   * discovered instances appended; healthier routes first within that
+   * order). Throws BlockedError when everything failed and at least one
+   * failure looked like a block.
+   *
+   * Circuit breaker: cooling-down routes are skipped, unless *every*
+   * candidate is cooling down — then circuits are ignored (half-open) and
+   * the routes are attempted anyway, best-first, so the ladder can never
+   * lock itself out with a bare "no routes".
+   *
+   * `isEmpty`: an empty result (e.g. a client returning 0 videos) counts
+   * as a miss and falls through to the next route instead of being
+   * accepted. If every route that answered was empty and none hard-failed,
+   * the empty result is returned (a genuinely empty search/channel).
    */
   private async ladder<T>(
     op: string,
     local: (yt: Innertube, infoClient: typeof CLIENT_ROTATION[number]['info']) => Promise<T>,
     invidious: ((base: string) => Promise<T>) | null,
     piped: ((base: string) => Promise<T>) | null,
+    opts: { isEmpty?: (value: T) => boolean } = {},
   ): Promise<T> {
     const attempts: RouteAttempt[] = [];
     let sawBlock = false;
     let routeNumber = 0;
+    const emptyHolder: { current: { value: T } | null } = { current: null };
 
+    interface Candidate {
+      kind: RouteKind; target: string; fn: () => Promise<T>;
+      localClient?: typeof CLIENT_ROTATION[number];
+      rotationIndex?: number;
+    }
+    type Outcome = { found: true; value: T } | { found: false };
+
+    const settings = this.settings();
+    const includeBuiltins = this.opts.includeBuiltinInstances !== false;
+    // Stable health sort: equal health keeps user -> built-in order, while
+    // a repeatedly failing instance sinks below working fallbacks.
+    const byHealth = (kind: RouteKind, instances: string[]) => [...instances]
+      .sort((a, b) => healthScore(this.stateFor(`${kind}:${b}`))
+        - healthScore(this.stateFor(`${kind}:${a}`)));
+
+    const localCandidates: Candidate[] = CLIENT_ROTATION.map((client, i) => {
+      const rotationIndex = (this.clientIndex + i) % CLIENT_ROTATION.length;
+      const rotated = CLIENT_ROTATION[rotationIndex];
+      return {
+        kind: 'local' as const, target: rotated.session,
+        localClient: rotated, rotationIndex,
+        fn: async () => local(await this.session(rotated.session), rotated.info),
+      };
+    });
+    const invidiousInstances = invidious
+      ? byHealth('invidious', mergeInstances(
+        settings.invidiousInstances,
+        includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []))
+      : [];
+    const pipedInstances = piped
+      ? byHealth('piped', mergeInstances(
+        settings.pipedInstances,
+        includeBuiltins ? BUILTIN_PIPED_INSTANCES : []))
+      : [];
+    const invidiousCandidates: Candidate[] = invidious
+      ? invidiousInstances.map((base) => ({
+        kind: 'invidious' as const, target: base, fn: () => invidious(base),
+      }))
+      : [];
+    const pipedCandidates: Candidate[] = piped
+      ? pipedInstances.map((base) => ({
+        kind: 'piped' as const, target: base, fn: () => piped(base),
+      }))
+      : [];
+
+    const allCandidates = [
+      ...localCandidates, ...invidiousCandidates, ...pipedCandidates,
+    ];
+    const ignoreCircuits = allCandidates.length > 0 && allCandidates.every(
+      (c) => this.stateFor(`${c.kind}:${c.target}`).openUntil > this.now());
+
+    // Holder so tryRoute can hand its value back through runCandidates.
+    let lastValue: T | undefined;
     const tryRoute = async (
-      kind: RouteKind, target: string, fn: () => Promise<T>,
-    ): Promise<{ value: T } | null> => {
-      const key = `${kind}:${target}`;
+      candidate: Candidate,
+    ): Promise<'ok' | 'empty' | 'failed' | 'skipped'> => {
+      const key = `${candidate.kind}:${candidate.target}`;
       const state = this.stateFor(key);
-      if (state.openUntil > this.now()) {
-        attempts.push({ route: kind, target, ok: false, skipped: true, error: 'circuit open' });
-        return null;
+      if (!ignoreCircuits && state.openUntil > this.now()) {
+        attempts.push({
+          route: candidate.kind, target: candidate.target,
+          ok: false, skipped: true, error: 'circuit open',
+        });
+        return 'skipped';
       }
       if (routeNumber > 0) await this.sleep(backoffDelay(routeNumber - 1));
       routeNumber += 1;
       const started = this.now();
       try {
-        const value = await fn();
+        const value = await candidate.fn();
         const latencyMs = this.now() - started;
+        if (opts.isEmpty?.(value)) {
+          // Answered but empty: a miss, not a success — and not a health
+          // failure either, since a search can legitimately have no hits.
+          attempts.push({
+            route: candidate.kind, target: candidate.target, ok: false,
+            empty: true, latencyMs, error: 'returned no results',
+          });
+          emptyHolder.current = { value };
+          return 'empty';
+        }
+        lastValue = value;
         this.record(key, true, latencyMs);
-        attempts.push({ route: kind, target, ok: true, latencyMs });
-        return { value };
+        attempts.push({
+          route: candidate.kind, target: candidate.target, ok: true, latencyMs,
+        });
+        if (candidate.rotationIndex !== undefined) {
+          this.clientIndex = candidate.rotationIndex;
+        }
+        return 'ok';
       } catch (err) {
         const latencyMs = this.now() - started;
         const blocked = isBlockError(err);
         sawBlock = sawBlock || blocked;
         this.record(key, false, latencyMs);
         attempts.push({
-          route: kind, target, ok: false, blocked, latencyMs,
+          route: candidate.kind, target: candidate.target, ok: false,
+          blocked, latencyMs,
           error: err instanceof Error ? err.message : String(err),
         });
-        return null;
+        return 'failed';
       }
     };
 
-    // Local: rotate through clients; a block regenerates session + token.
-    for (let i = 0; i < CLIENT_ROTATION.length; i += 1) {
-      const client = CLIENT_ROTATION[(this.clientIndex + i) % CLIENT_ROTATION.length];
-      const result = await tryRoute('local', client.session, async () => {
-        const yt = await this.session(client.session);
-        return local(yt, client.info);
-      });
-      if (result) {
-        this.clientIndex = (this.clientIndex + i) % CLIENT_ROTATION.length;
-        return result.value;
+    const runCandidates = async (
+      candidates: Candidate[], localRules = false,
+    ): Promise<Outcome> => {
+      let localAttempts = 0;
+      for (const candidate of candidates) {
+        const status = await tryRoute(candidate);
+        if (status === 'ok') return { found: true, value: lastValue as T };
+        if (status === 'skipped') continue;
+        if (localRules && candidate.localClient) {
+          localAttempts += 1;
+          this.sessions.delete(candidate.localClient.session);
+          const last = attempts[attempts.length - 1];
+          if (last?.blocked) {
+            this.poTokens.invalidate?.();
+            continue; // regenerate session + token with the next client
+          }
+          // Non-block local failure/empty: one retry, then fail over.
+          if (localAttempts >= 2) break;
+        }
       }
-      const last = attempts[attempts.length - 1];
-      this.sessions.delete(client.session);
-      if (last?.blocked) {
-        this.poTokens.invalidate?.();
-        continue; // regenerate with the next client
-      }
-      if (i >= 1) break; // non-block local failure: one retry, then fail over
+      return { found: false };
+    };
+
+    const phases: { candidates: Candidate[]; localRules?: boolean }[] = [
+      { candidates: localCandidates, localRules: true },
+      { candidates: invidiousCandidates },
+    ];
+    for (const phase of phases) {
+      const outcome = await runCandidates(phase.candidates, phase.localRules);
+      if (outcome.found) return outcome.value;
     }
-
-    const settings = this.settings();
-    const byHealth = (kind: RouteKind, instances: string[]) => [...instances]
-      .map((b) => b.replace(/\/$/, '')).filter(Boolean)
-      .sort((a, b) => healthScore(this.stateFor(`${kind}:${b}`))
-        - healthScore(this.stateFor(`${kind}:${a}`)));
-
     if (invidious) {
-      for (const base of byHealth('invidious', settings.invidiousInstances)) {
-        const r = await tryRoute('invidious', base, () => invidious(base));
-        if (r) return r.value;
+      const discovered = (await this.discoverInvidiousInstances())
+        .filter((base) => !invidiousInstances.includes(base));
+      if (discovered.length) {
+        const outcome = await runCandidates(
+          byHealth('invidious', discovered).map((base) => ({
+            kind: 'invidious' as const, target: base, fn: () => invidious(base),
+          })));
+        if (outcome.found) return outcome.value;
       }
     }
-    if (piped) {
-      for (const base of byHealth('piped', settings.pipedInstances)) {
-        const r = await tryRoute('piped', base, () => piped(base));
-        if (r) return r.value;
-      }
-    }
-    const lastError = attempts.filter((a) => !a.skipped).at(-1)?.error;
-    if (sawBlock) throw new BlockedError(attempts, lastError);
-    throw new ExtractionError(`${op} failed on all routes: ${lastError ?? 'no routes'}`, attempts);
+    const pipedOutcome = await runCandidates(pipedCandidates);
+    if (pipedOutcome.found) return pipedOutcome.value;
+
+    const hardFailures = attempts.filter((a) => !a.ok && !a.skipped && !a.empty);
+    if (emptyHolder.current && hardFailures.length === 0) return emptyHolder.current.value;
+    if (sawBlock) throw new BlockedError(attempts);
+    throw new ExtractionError(
+      `${op} failed on all routes — ${summariseRouteAttempts(attempts)}`, attempts);
   }
 
   /* -------------------------------------------------------------- public */
@@ -723,7 +1161,9 @@ export class ExtractionService {
         const items = Array.isArray(data.items) ? data.items : [];
         return items.map((i) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
-      });
+      },
+      // 0 videos from one route (e.g. the TV client) is a miss, not an answer.
+      { isEmpty: (videos) => videos.length === 0 });
   }
 
   /** Video details with resolved stream formats included. */
@@ -764,6 +1204,18 @@ export class ExtractionService {
         if (!formats.length && !streaming.hls_manifest_url) {
           throw new Error('No playable formats returned (possible bot check)');
         }
+        // Adaptive-only results (no muxed format, no manifest) would leave
+        // the player with a silent video-only stream: generate a DASH
+        // manifest from the adaptive formats so Shaka can pair audio+video.
+        let dashManifestUrl = str(streaming.dash_manifest_url) || undefined;
+        const hasMuxed = formats.some((f) => f.hasAudio && f.hasVideo);
+        if (!dashManifestUrl && !streaming.hls_manifest_url && !hasMuxed
+          && formats.length && typeof rec(info).toDash === 'function') {
+          try {
+            const manifest = await (rec(info).toDash as () => Promise<string>)();
+            if (manifest) dashManifestUrl = dashManifestDataUrl(manifest);
+          } catch { /* player falls back to the best single format */ }
+        }
         const channel = rec(basic.channel);
         const captions: CaptionTrack[] = (info.captions?.caption_tracks ?? [])
           .map((c) => ({
@@ -780,7 +1232,7 @@ export class ExtractionService {
           description: str(basic.short_description),
           likeCount: num(basic.like_count),
           formats,
-          dashManifestUrl: str(streaming.dash_manifest_url) || undefined,
+          dashManifestUrl,
           hlsManifestUrl: str(streaming.hls_manifest_url) || undefined,
           captions,
           related: summariesFrom(info.watch_next_feed ?? []),
@@ -869,7 +1321,8 @@ export class ExtractionService {
         const items = Array.isArray(c.relatedStreams) ? c.relatedStreams : [];
         return items.map((i: unknown) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
-      });
+      },
+      { isEmpty: (videos) => videos.length === 0 });
   }
 
   async getComments(videoId: string): Promise<CommentItem[]> {
@@ -938,7 +1391,8 @@ export class ExtractionService {
         return (Array.isArray(data) ? data : [])
           .map((i) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
-      });
+      },
+      { isEmpty: (videos) => videos.length === 0 });
   }
 
   /**

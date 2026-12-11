@@ -1,12 +1,20 @@
 import { defineStore } from 'pinia';
 import { defaultSettings, type AppSettings, type GlassMode } from '@/core/types';
+import { sanitiseInterests } from '@/core/homeFeed';
 import { resetExtraction } from './services';
 
 const KEY = 'tubora.settings.v1';
+/** Merge stored settings over defaults (old saves may lack newer fields). */
+function merge(stored: Partial<AppSettings>): AppSettings {
+  const merged = { ...defaultSettings, ...stored };
+  merged.interests = sanitiseInterests(merged.interests);
+  merged.onboardingDone = merged.onboardingDone === true;
+  return merged;
+}
 function load(): AppSettings {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) return { ...defaultSettings, ...(JSON.parse(raw) as Partial<AppSettings>) };
+    if (raw) return merge(JSON.parse(raw) as Partial<AppSettings>);
   } catch { /* corrupted storage -> defaults */ }
   return { ...defaultSettings };
 }
@@ -36,6 +44,7 @@ export const useSettingsStore = defineStore('settings', {
       try { localStorage.setItem(KEY, JSON.stringify(this.settings)); } catch { /* storage full/blocked */ }
     },
     update(patch: Partial<AppSettings>) {
+      if (patch.interests) patch = { ...patch, interests: sanitiseInterests(patch.interests) };
       Object.assign(this.settings, patch);
       this.persist();
       this.apply();
@@ -59,7 +68,7 @@ export const useSettingsStore = defineStore('settings', {
     importJson(text: string): boolean {
       try {
         const parsed = JSON.parse(text) as Partial<AppSettings>;
-        this.settings = { ...defaultSettings, ...parsed };
+        this.settings = merge(parsed);
         this.persist(); this.apply(); resetExtraction();
         return true;
       } catch { return false; }

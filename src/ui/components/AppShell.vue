@@ -20,6 +20,7 @@ const phoneNav = [
 ] as const;
 const railNav = [
   ...phoneNav,
+  { name: 'shorts', label: 'Shorts', icon: '⚡', to: '/shorts' },
   { name: 'music', label: 'Music', icon: '♪', to: '/music' },
   { name: 'downloads', label: 'Downloads', icon: '⬇', to: '/downloads' },
   { name: 'history', label: 'History', icon: '↺', to: '/library?tab=history' },
@@ -28,6 +29,7 @@ const railNav = [
   { name: 'settings', label: 'Settings', icon: '⚙', to: '/settings' },
 ] as const;
 const moreItems = [
+  { label: 'Shorts', icon: '⚡', to: '/shorts' },
   { label: 'Settings', icon: '⚙', to: '/settings' },
   { label: 'Sync devices', icon: '⇄', to: '/sync' },
   { label: 'Downloads', icon: '⬇', to: '/downloads' },
