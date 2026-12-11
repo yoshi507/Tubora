@@ -23,6 +23,9 @@ importers:
       '@tubora/background-audio':
         specifier: file:plugins/background-audio
         version: file:plugins/background-audio(@capacitor/core@7.6.11)
+      '@tubora/native-player':
+        specifier: file:plugins/native-player
+        version: file:plugins/native-player(@capacitor/core@7.6.11)
       bgutils-js:
         specifier: ^3.2.0
         version: 3.2.0
@@ -623,6 +626,11 @@ packages:
 
   '@tubora/background-audio@file:plugins/background-audio':
     resolution: {directory: plugins/background-audio, type: directory}
+    peerDependencies:
+      '@capacitor/core': ^7.0.0
+
+  '@tubora/native-player@file:plugins/native-player':
+    resolution: {directory: plugins/native-player, type: directory}
     peerDependencies:
       '@capacitor/core': ^7.0.0
 
@@ -2852,6 +2860,10 @@ snapshots:
       defer-to-connect: 2.0.1
 
   '@tubora/background-audio@file:plugins/background-audio(@capacitor/core@7.6.11)':
+    dependencies:
+      '@capacitor/core': 7.6.11
+
+  '@tubora/native-player@file:plugins/native-player(@capacitor/core@7.6.11)':
     dependencies:
       '@capacitor/core': 7.6.11
 

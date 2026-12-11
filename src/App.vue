@@ -6,6 +6,7 @@ import AppShell from '@/ui/components/AppShell.vue';
 import MiniPlayer from '@/ui/components/MiniPlayer.vue';
 import PersistentAudio from '@/ui/components/PersistentAudio.vue';
 import Toasts from '@/ui/components/Toasts.vue';
+import AppIcon from '@/ui/components/AppIcon.vue';
 
 const settings = useSettingsStore();
 const session = useSessionStore();
@@ -33,7 +34,7 @@ function exportLogs() { downloadText('tubora-logs.txt', `${crash.value?.stack ??
         class="glyph"
         aria-hidden="true"
       >
-        ⚠
+        <AppIcon name="warning" :size="38" />
       </div>
       <h1>Tubora hit a snag</h1>
       <p class="muted">
@@ -79,7 +80,7 @@ function exportLogs() { downloadText('tubora-logs.txt', `${crash.value?.stack ??
 <style scoped>
 .crash { min-height: 100dvh; display: grid; place-items: center; padding: var(--space-4); }
 .crash-card { max-width: 540px; text-align: center; padding: var(--space-6) var(--space-5); }
-.glyph { font-size: 2.2rem; color: var(--warn); }
+.glyph { color: var(--warn); display: grid; place-items: center; }
 h1 { font-size: var(--text-xl); margin: var(--space-2) 0; }
 .detail { font-family: ui-monospace, monospace; font-size: var(--text-s); overflow-wrap: anywhere; }
 .actions { display: flex; gap: var(--space-3); justify-content: center; flex-wrap: wrap; margin-top: var(--space-4); }
