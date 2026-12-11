@@ -1,0 +1,336 @@
+/**
+ * Single concentration point for core-service usage (workstreams A/B/C/E).
+ * Imports are dynamic + guarded: if a core module is absent or its export
+ * names differ, callers get a typed ServiceUnavailableError / null instead
+ * of a crashed shell, and integration fixes land in this file only.
+ * Expected exports:
+ *  - '@/core/extraction': ExtractionService, BlockedError
+ *  - '@/core/playback':   PlayerController, Queue
+ *  - '@/core/library':    LibraryService, createStore, import parsers, NotificationPoller
+ *  - '@/core/sync':       SyncEngine, encodePairingPayload, decodePairingPayload
+ *  - '@/core/downloads':  DownloadManager
+ */
+import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type VideoDetails, type VideoSummary } from '@/core/types';
+
+/* main.ts registers the live settings getter (avoids a store import cycle). */
+let settingsProvider: () => AppSettings = () => defaultSettings;
+export function registerSettingsProvider(fn: () => AppSettings): void { settingsProvider = fn; }
+const kvStore = {
+  async get(key: string) { try { return localStorage.getItem(key); } catch { return null; } },
+  async set(key: string, value: string) { try { localStorage.setItem(key, value); } catch { /* ignore */ } },
+};
+
+export class ServiceUnavailableError extends Error {
+  readonly routesTried: string[];
+  constructor(what: string, routesTried: string[] = []) {
+    super(`${what} is unavailable right now.`);
+    this.name = 'ServiceUnavailableError';
+    this.routesTried = routesTried;
+  }
+}
+export function routesTriedOf(err: unknown): string[] {
+  if (err instanceof ServiceUnavailableError) return err.routesTried;
+  const e = err as { routesTried?: unknown; attempts?: unknown } | null;
+  if (Array.isArray(e?.routesTried)) return e.routesTried.map(String);
+  if (Array.isArray(e?.attempts)) return e.attempts.map(String);
+  return [];
+}
+export function isBlockedError(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'BlockedError' || /blocked|sign in to confirm|bot/i.test(err.message));
+}
+
+/* Structural views of the expected core APIs (integration may widen these). */
+export interface ExtractionLike {
+  search(query: string, filters?: SearchFilters): Promise<unknown>;
+  getVideo(id: string): Promise<unknown>;
+  getChannel(id: string): Promise<unknown>;
+  getChannelVideos(id: string): Promise<unknown>;
+  getComments(videoId: string): Promise<unknown>;
+  getTrending(): Promise<unknown>;
+  getSubscriptionFeed(channelIds: string[]): Promise<unknown>;
+}
+export interface SearchFilters { type?: 'all' | 'video' | 'channel' | 'playlist'; sort?: 'relevance' | 'date' | 'views'; duration?: 'any' | 'short' | 'medium' | 'long'; }
+export interface SearchResult { videos: VideoSummary[]; channels: ChannelSummary[]; }
+export interface ChannelPage { channel: ChannelSummary; videos: VideoSummary[]; live: VideoSummary[]; posts: { id: string; text: string; publishedText?: string }[]; }
+
+type AnyRecord = Record<string, unknown>;
+const asRecord = (v: unknown): AnyRecord => (v && typeof v === 'object' ? (v as AnyRecord) : {});
+
+async function loadModule(spec: string): Promise<AnyRecord | null> {
+  try {
+    // Literal specifiers below keep Vite bundling working once core lands;
+    // ts-ignore covers the parallel-build window where modules don't exist.
+    switch (spec) {
+      // @ts-ignore core workstream in progress
+      case 'extraction': return asRecord(await import('@/core/extraction'));
+      // @ts-ignore core workstream in progress
+      case 'playback': return asRecord(await import('@/core/playback'));
+      // @ts-ignore core workstream in progress
+      case 'library': return asRecord(await import('@/core/library'));
+      // @ts-ignore core workstream in progress
+      case 'sync': return asRecord(await import('@/core/sync'));
+      // @ts-ignore core workstream in progress
+      case 'downloads': return asRecord(await import('@/core/downloads'));
+      default: return null;
+    }
+  } catch { return null; }
+}
+function instantiate(mod: AnyRecord | null, names: string[], args: unknown[] = []): AnyRecord | null {
+  if (!mod) return null;
+  for (const name of names) {
+    const exp = mod[name] ?? mod.default;
+    if (typeof exp === 'function') {
+      try { return asRecord(new (exp as new (...a: unknown[]) => unknown)(...args)); } catch { /* try factory */ }
+      try { return asRecord((exp as (...a: unknown[]) => unknown)(...args)); } catch { /* next */ }
+    } else if (exp && typeof exp === 'object') return asRecord(exp);
+  }
+  return null;
+}
+async function call(obj: AnyRecord | null, names: string[], args: unknown[]): Promise<unknown> {
+  if (!obj) throw new ServiceUnavailableError('That service');
+  for (const name of names) {
+    const fn = obj[name];
+    if (typeof fn === 'function') return await (fn as (...a: unknown[]) => Promise<unknown>).apply(obj, args);
+  }
+  throw new ServiceUnavailableError(`Service method (${names.join(' / ')})`);
+}
+
+/* ---- normalisers: tolerate arrays or {items|results|videos|channels} ---- */
+function listOf(v: unknown, keys: string[]): unknown[] {
+  if (Array.isArray(v)) return v;
+  const r = asRecord(v);
+  for (const k of keys) if (Array.isArray(r[k])) return r[k] as unknown[];
+  return [];
+}
+export function toVideo(v: unknown): VideoSummary | null {
+  const r = asRecord(v);
+  const id = String(r.id ?? r.videoId ?? '');
+  if (!id) return null;
+  return {
+    id, title: String(r.title ?? 'Untitled'),
+    channelId: String(r.channelId ?? asRecord(r.channel).id ?? ''),
+    channelName: String(r.channelName ?? asRecord(r.channel).name ?? ''),
+    thumbnail: String(r.thumbnail ?? r.thumbnailUrl ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`),
+    durationSec: typeof r.durationSec === 'number' ? r.durationSec : undefined,
+    viewCount: typeof r.viewCount === 'number' ? r.viewCount : undefined,
+    publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined,
+    isLive: r.isLive === true,
+  };
+}
+export const toVideos = (v: unknown): VideoSummary[] =>
+  listOf(v, ['videos', 'items', 'results']).map(toVideo).filter((x): x is VideoSummary => x !== null);
+export function toChannel(v: unknown): ChannelSummary | null {
+  const r = asRecord(v);
+  const id = String(r.id ?? r.channelId ?? '');
+  if (!id) return null;
+  return { id, name: String(r.name ?? r.title ?? 'Channel'), avatar: String(r.avatar ?? r.avatarUrl ?? ''),
+    subscriberText: typeof r.subscriberText === 'string' ? r.subscriberText : undefined,
+    description: typeof r.description === 'string' ? r.description : undefined };
+}
+export const toChannels = (v: unknown): ChannelSummary[] =>
+  listOf(v, ['channels', 'items', 'results']).map(toChannel).filter((x): x is ChannelSummary => x !== null);
+
+/* ---- extraction ---- */
+let extractionPromise: Promise<AnyRecord | null> | null = null;
+export function extraction(): Promise<AnyRecord | null> {
+  extractionPromise ??= loadModule('extraction').then((m) =>
+    instantiate(m, ['ExtractionService', 'createExtractionService'], [{ getSettings: () => settingsProvider() }]));
+  return extractionPromise;
+}
+export function resetExtraction(): void { extractionPromise = null; }
+
+export async function svcSearch(query: string, filters?: SearchFilters): Promise<SearchResult> {
+  const coreFilter = filters ? { type: filters.type,
+    sortBy: filters.sort === 'date' ? 'upload_date' : filters.sort === 'views' ? 'view_count' : 'relevance',
+    duration: filters.duration === 'any' ? 'all' : filters.duration } : {};
+  const raw = await call(await extraction(), ['search'], [query, coreFilter]);
+  const r = asRecord(raw);
+  const videos = toVideos(raw);
+  const channels = Array.isArray(r.channels) ? toChannels(r.channels) : [];
+  return { videos, channels };
+}
+export async function svcVideo(id: string): Promise<VideoDetails> {
+  const raw = asRecord(await call(await extraction(), ['getVideo', 'video'], [id]));
+  const base = toVideo(raw);
+  if (!base) throw new ServiceUnavailableError('Video details');
+  return { ...base, description: String(raw.description ?? ''),
+    likeCount: typeof raw.likeCount === 'number' ? raw.likeCount : undefined,
+    formats: Array.isArray(raw.formats) ? (raw.formats as VideoDetails['formats']) : [],
+    dashManifestUrl: typeof raw.dashManifestUrl === 'string' ? raw.dashManifestUrl : undefined,
+    hlsManifestUrl: typeof raw.hlsManifestUrl === 'string' ? raw.hlsManifestUrl : undefined,
+    captions: Array.isArray(raw.captions) ? (raw.captions as VideoDetails['captions']) : [],
+    related: toVideos(raw.related ?? raw.relatedVideos ?? []) };
+}
+export async function svcChannel(id: string): Promise<ChannelPage> {
+  const svc = await extraction();
+  const raw = asRecord(await call(svc, ['getChannel', 'channel'], [id]));
+  const channel = toChannel(raw.channel ?? raw) ?? { id, name: 'Channel', avatar: '' };
+  let videos = toVideos(raw.videos ?? []);
+  if (!videos.length) {
+    try { videos = toVideos(await call(svc, ['getChannelVideos'], [id])); } catch { /* keep empty */ }
+  }
+  const posts = listOf(raw.posts, ['posts', 'items']).map((p) => { const r = asRecord(p);
+    return { id: String(r.id ?? Math.random()), text: String(r.text ?? ''), publishedText: typeof r.publishedText === 'string' ? r.publishedText : undefined }; });
+  return { channel, videos: videos.filter((v) => !v.isLive), live: videos.filter((v) => v.isLive), posts };
+}
+export async function svcComments(videoId: string): Promise<CommentItem[]> {
+  const raw = await call(await extraction(), ['getComments', 'comments'], [videoId]);
+  return listOf(raw, ['comments', 'items']).map((c) => { const r = asRecord(c);
+    return { id: String(r.id ?? Math.random()), author: String(r.author ?? 'Someone'), avatar: String(r.avatar ?? ''),
+      text: String(r.text ?? ''), likeText: typeof r.likeText === 'string' ? r.likeText : undefined,
+      publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined }; });
+}
+export async function svcTrending(): Promise<VideoSummary[]> {
+  return toVideos(await call(await extraction(), ['getTrending', 'trending'], []));
+}
+export async function svcSubscriptionFeed(channelIds: string[]): Promise<VideoSummary[]> {
+  if (!channelIds.length) return [];
+  return toVideos(await call(await extraction(), ['getSubscriptionFeed', 'subscriptionFeed'], [channelIds]));
+}
+
+/* ---- playback: hand the <video> element + details to PlayerController if present ---- */
+export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails): Promise<boolean> {
+  const mod = await loadModule('playback');
+  const controller = instantiate(mod, ['PlayerController', 'createPlayerController'], [{}]);
+  if (!controller) return false;
+  try {
+    if (typeof controller.attach === 'function') await call(controller, ['attach'], [el]);
+    const settings = settingsProvider();
+    if (typeof controller.setSkipCategories === 'function')
+      await call(controller, ['setSkipCategories'], [['sponsor','selfpromo','interaction','intro','outro','preview','music_offtopic'], settings.sponsorBlock]);
+    let sponsorSegments: unknown;
+    if (settings.sponsorBlock) {
+      const ex = await extraction();
+      if (ex && typeof ex.getSponsorSegments === 'function') {
+        try { sponsorSegments = await call(ex, ['getSponsorSegments'], [details.id]); } catch { sponsorSegments = undefined; }
+      }
+    }
+    await call(controller, ['load', 'setVideo'], [details, { audioOnly: settings.audioOnlyDefault, sponsorSegments }]);
+    return true;
+  } catch { return false; }
+}
+
+/* ---- downloads ---- */
+let downloadMgr: Promise<AnyRecord | null> | null = null;
+export function downloads(): Promise<AnyRecord | null> {
+  downloadMgr ??= loadModule('downloads').then(async (m) => {
+    if (!m) return null;
+    let storage: unknown;
+    if (typeof m.createDefaultDownloadStorage === 'function') {
+      try { storage = await (m.createDefaultDownloadStorage as () => Promise<unknown>)(); } catch { storage = undefined; }
+    }
+    if (!storage) {
+      const Storage = (m.MemoryDownloadStorage) as (new () => unknown) | undefined;
+      storage = Storage ? new Storage() : undefined;
+    }
+    const mgr = instantiate(m, ['DownloadManager', 'createDownloadManager'],
+      [{ storage, store: kvStore }]);
+    if (mgr && typeof mgr.init === 'function') void (mgr.init as () => Promise<unknown>)().catch(() => undefined);
+    return mgr;
+  });
+  return downloadMgr;
+}
+export interface DownloadRequest { videoId: string; title: string; audioOnly: boolean;
+  onProgress: (fraction: number, state: string) => void; }
+/** Returns the manager's record id, or null when unavailable/failed. */
+export async function svcDownloadEnqueue(req: DownloadRequest): Promise<string | null> {
+  const mgr = await downloads();
+  if (!mgr) return null;
+  try {
+    const details = await svcVideo(req.videoId);
+    const fmt = req.audioOnly
+      ? details.formats.find((f) => f.audioOnly || (f.hasAudio && !f.hasVideo)) ?? details.formats.find((f) => f.hasAudio)
+      : details.formats.find((f) => f.hasAudio && f.hasVideo) ?? details.formats[0];
+    if (!fmt) return null;
+    if (typeof mgr.on === 'function')
+      (mgr.on as (fn: (e: AnyRecord) => void) => void)((e) => {
+        const rec = asRecord(e.record);
+        if (rec.videoId === req.videoId)
+          req.onProgress(typeof e.fraction === 'number' ? e.fraction : 0, String(rec.state ?? ''));
+      });
+    const rec = asRecord(await call(mgr, ['enqueue', 'download', 'add'],
+      [{ videoId: req.videoId, title: req.title, url: fmt.url, format: fmt.qualityLabel ?? (req.audioOnly ? 'audio' : 'video'), mimeType: fmt.mimeType }]));
+    return typeof rec.id === 'string' ? rec.id : req.videoId;
+  } catch { return null; }
+}
+export async function svcDownloadAction(action: 'pause' | 'resume' | 'cancel', managerId: string): Promise<boolean> {
+  const mgr = await downloads();
+  if (!mgr) return false;
+  try { await call(mgr, [action], [managerId]); return true; } catch { return false; }
+}
+
+/* ---- sync pairing payloads (fallback: local base64url JSON) ---- */
+export interface PairingPayload { deviceId: string; deviceName: string; code: string; expiresAt: number; }
+const b64url = (s: string) => btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const unb64url = (s: string) => decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/'))));
+export async function encodePairing(p: PairingPayload): Promise<string> {
+  const mod = await loadModule('sync');
+  const fn = mod?.encodePairingPayload;
+  if (typeof fn === 'function') { try { return String(await (fn as (x: PairingPayload) => unknown)(p)); } catch { /* fallback */ } }
+  return `tubora-pair:${b64url(JSON.stringify(p))}`;
+}
+export async function decodePairing(text: string): Promise<PairingPayload | null> {
+  const mod = await loadModule('sync');
+  const fn = mod?.decodePairingPayload;
+  if (typeof fn === 'function') {
+    try { const r = asRecord(await (fn as (x: string) => unknown)(text.trim()));
+      if (r.deviceId) return { deviceId: String(r.deviceId),
+        deviceName: String(r.name ?? r.deviceName ?? 'Device'),
+        code: String(r.nonce ?? r.code ?? ''), expiresAt: Number(r.expiresAt ?? 0) }; } catch { /* fallback */ }
+  }
+  try {
+    const raw = text.trim().replace(/^tubora-pair:/, '');
+    const r = asRecord(JSON.parse(unb64url(raw)));
+    if (typeof r.deviceId === 'string' && typeof r.code === 'string')
+      return { deviceId: r.deviceId, deviceName: String(r.deviceName ?? 'Device'), code: r.code, expiresAt: Number(r.expiresAt ?? 0) };
+  } catch { /* invalid */ }
+  return null;
+}
+let syncEnginePromise: Promise<AnyRecord | null> | null = null;
+export function syncEngine(): Promise<AnyRecord | null> {
+  syncEnginePromise ??= loadModule('sync').then((m) => instantiate(m, ['SyncEngine', 'createSyncEngine'],
+    [{ store: kvStore, getSettings: () => settingsProvider(),
+       applyRecords: (records: unknown) => projectSyncRecords(records) }]));
+  return syncEnginePromise;
+}
+/** Best-effort import parsing via core/library parsers; null if unavailable. */
+export async function svcParseImport(text: string, filename: string): Promise<unknown> {
+  const mod = await loadModule('library');
+  if (!mod) return null;
+  const detect = mod.detectAndParseSubscriptions;
+  if (typeof detect === 'function') {
+    try {
+      const r = asRecord((detect as (t: string) => unknown)(text));
+      const subs = listOf(r.subscriptions, []).map((x) => { const s = asRecord(x);
+        return { id: String(s.channelId ?? s.id ?? ''), name: String(s.name ?? 'Channel'), avatar: String(s.avatar ?? '') }; })
+        .filter((c) => c.id);
+      if (subs.length) return { subscriptions: subs };
+    } catch { /* fall through to own JSON */ }
+  }
+  void filename;
+  return null;
+}
+
+/** Project merged sync records into the library store's persisted state. */
+export function projectSyncRecords(records: unknown): void {
+  if (!Array.isArray(records)) return;
+  try {
+    const KEY = 'tubora.library.v1';
+    const state = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Record<string, unknown>;
+    const subs = new Map<string, unknown>(((state.subscriptions as { id: string }[] | undefined) ?? []).map((c) => [c.id, c]));
+    const playlists = new Map<string, unknown>(((state.playlists as { id: string }[] | undefined) ?? []).map((p) => [p.id, p]));
+    const history = new Map<string, unknown>(((state.history as { videoId: string }[] | undefined) ?? []).map((h) => [h.videoId, h]));
+    for (const raw of records) {
+      const r = asRecord(raw); const data = asRecord(r.data); const id = String(r.id ?? data.id ?? '');
+      if (!id) continue;
+      const target = r.kind === 'subscription' ? subs : r.kind === 'playlist' ? playlists : r.kind === 'history' ? history : null;
+      if (!target) continue;
+      if (r.deleted) target.delete(id); else target.set(id, data);
+    }
+    state.subscriptions = [...subs.values()];
+    state.playlists = [...playlists.values()];
+    state.history = [...history.values()];
+    localStorage.setItem(KEY, JSON.stringify(state));
+    window.dispatchEvent(new CustomEvent('tubora:sync-applied'));
+  } catch { /* projection is best-effort; sync log retains records */ }
+}
