@@ -4,6 +4,16 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-11
+
+### Fixed
+
+- Android release APK is now signed with a proper release keystore
+  (GitHub Actions secrets), so it installs as a normal signed app and
+  future updates install over the top. Note: because the signing key
+  differs from the old Tubora fork, existing installs must be uninstalled
+  once before installing 0.1.2.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
