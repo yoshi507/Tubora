@@ -78,5 +78,10 @@
       "category": "public.app-category.entertainment"
     }
   },
-  "packageManager": "pnpm@10.15.0"
+  "packageManager": "pnpm@10.15.0",
+  "author": {
+    "name": "Oliver (yoshi507)",
+    "email": "yoshi507@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/yoshi507/Tubora"
 }
