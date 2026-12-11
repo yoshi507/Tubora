@@ -1,0 +1,208 @@
+name: Release
+
+# One dispatch builds everything and publishes a GitHub release with all
+# assets attached. There is deliberately no releaseId input: the release is
+# created (or updated in place, if the tag already exists) by the publish job.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, without the v prefix (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set version
+        run: npm pkg set version="${{ inputs.version }}"
+
+      - name: Build web app
+        run: pnpm build:web
+
+      - name: Generate + sync Android project
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+          # Stamp the release version into the generated gradle file.
+          sed -i -E 's/versionName "[^"]*"/versionName "${{ inputs.version }}"/' android/app/build.gradle || true
+
+      - name: Configure release signing (only if secrets are set)
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        env:
+          TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$TUBORA_KEYSTORE_PATH"
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("android/app/build.gradle")
+          text = p.read_text()
+          if "tuboraRelease" not in text:
+              signing = '''
+              signingConfigs {
+                  tuboraRelease {
+                      storeFile file(System.getenv("TUBORA_KEYSTORE_PATH"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+          '''
+              text, n = re.subn(r"(\n\s*buildTypes\s*\{)", signing + r"\1", text, count=1)
+              if n == 0:
+                  raise SystemExit("could not find buildTypes in android/app/build.gradle")
+              text, n = re.subn(r"(release\s*\{)", r"\1\n            signingConfig signingConfigs.tuboraRelease", text, count=1)
+              if n == 0:
+                  raise SystemExit("could not find release buildType")
+              p.write_text(text)
+          print("signing config patched in")
+          PY
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
+        run: ./gradlew assembleRelease --stacktrace
+
+      - name: Stage APK with a versioned name
+        run: |
+          mkdir -p release-assets
+          apk="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          test -n "$apk"
+          cp "$apk" "release-assets/Tubora-${{ inputs.version }}-android.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-assets/
+          if-no-files-found: error
+
+  desktop:
+    name: Desktop (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux
+            flag: --linux
+          - os: windows-latest
+            label: windows
+            flag: --win
+          - os: macos-14
+            label: macos
+            flag: --mac
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set version
+        run: npm pkg set version="${{ inputs.version }}"
+
+      - name: Build web app
+        run: pnpm build:web
+
+      - name: Package with electron-builder
+        run: pnpm exec electron-builder --publish never ${{ matrix.flag }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.label }}
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release v${{ inputs.version }}
+    needs: [android, desktop]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lah release-assets
+
+      - name: Create or update the release with every asset
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes="Tubora ${tag}
+
+          Android APK plus desktop builds for Linux (AppImage/.deb), Windows (installer/portable) and macOS (.dmg/.zip). See CHANGELOG.md for what changed. Desktop builds are unsigned; Android is signed only if release signing secrets are configured (see docs/RELEASE.md)."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag exists; uploading assets with --clobber"
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* \
+              --title "Tubora ${tag}" \
+              --notes "$notes" \
+              --target "$GITHUB_SHA"
+          fi
+          gh release view "$tag"

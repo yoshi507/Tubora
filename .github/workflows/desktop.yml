@@ -1,0 +1,59 @@
+name: Desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux
+            flag: --linux
+          - os: windows-latest
+            label: windows
+            flag: --win
+          - os: macos-14
+            label: macos
+            flag: --mac
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web app
+        run: pnpm build:web
+
+      - name: Package with electron-builder
+        run: pnpm exec electron-builder --publish never ${{ matrix.flag }}
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: tubora-desktop-${{ matrix.label }}
+          path: |
+            release/*.AppImage
+            release/*.deb
+            release/*.exe
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+          retention-days: 30

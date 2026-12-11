@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output
+dist/
+release/
+out/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Generated native projects (created by `npx cap add android|ios` in CI;
+# see docs/ANDROID.md). Never commit these.
+android/
+ios/
+
+# Electron / packaging leftovers
+*.AppImage
+*.deb
+*.dmg
+*.exe
+*.msi
+*.blockmap
+latest*.yml
+
+# Signing material — NEVER commit keys or keystores (see docs/RELEASE.md)
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+local.properties
+google-services.json
+GoogleService-Info.plist
+*.mobileprovision
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp

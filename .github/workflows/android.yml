@@ -1,0 +1,140 @@
+name: Android
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Optional signing secrets; when absent the release APK is unsigned.
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web app
+        run: pnpm build:web
+
+      # Native projects are generated, never committed (see docs/ANDROID.md).
+      - name: Generate + sync Android project
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+
+      - name: Configure release signing (only if secrets are set)
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tubora-release.keystore"
+          python3 - <<'PY'
+          import os, re, pathlib
+          p = pathlib.Path("android/app/build.gradle")
+          text = p.read_text()
+          if "tuboraRelease" not in text:
+              signing = '''
+              signingConfigs {
+                  tuboraRelease {
+                      storeFile file(System.getenv("TUBORA_KEYSTORE_PATH"))
+                      storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+          '''
+              # Insert before buildTypes and point the release build at it.
+              text, n = re.subn(r"(\n\s*buildTypes\s*\{)", signing + r"\1", text, count=1)
+              if n == 0:
+                  raise SystemExit("could not find buildTypes in android/app/build.gradle")
+              text, n = re.subn(r"(release\s*\{)", r"\1\n            signingConfig signingConfigs.tuboraRelease", text, count=1)
+              if n == 0:
+                  raise SystemExit("could not find release buildType")
+              p.write_text(text)
+          print("signing config patched in")
+          PY
+        env:
+          TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
+
+      - name: Build APKs (debug + release)
+        working-directory: android
+        env:
+          TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
+        run: ./gradlew assembleDebug assembleRelease --stacktrace
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tubora-android
+          path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  ios:
+    name: Build iOS (simulator, unsigned, non-blocking)
+    runs-on: macos-14
+    timeout-minutes: 40
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web app
+        run: pnpm build:web
+
+      - name: Generate + sync iOS project
+        run: |
+          if [ ! -d ios ]; then npx cap add ios; fi
+          npx cap sync ios
+
+      - name: Build for simulator (unsigned)
+        run: |
+          xcodebuild \
+            -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
