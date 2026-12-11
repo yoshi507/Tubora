@@ -909,3 +909,142 @@ describe('stream source tagging / diversity (v0.1.6 playback)', () => {
     expect(fresh.formats[0].url).toContain('mint=2');
   });
 });
+
+describe('pot provenance at extraction (v0.1.7)', () => {
+  const noToken = { name: 'null', getToken: async () => null };
+
+  it('tags pot-bearing Invidious formats and propagates pot to its HLS', () => {
+    const d = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: 'd',
+      formatStreams: [{
+        url: 'https://rr.googlevideo.com/v?itag=18&c=VISIONOS&pot=TOKEN',
+        type: 'video/mp4', qualityLabel: '360p', itag: '18',
+      }],
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/v?itag=251&c=VISIONOS&pot=TOKEN',
+        type: 'audio/webm; codecs="opus"', bitrate: '160000', itag: '251',
+      }, {
+        url: 'https://rr.googlevideo.com/v?itag=140&c=IOS',
+        type: 'audio/mp4', bitrate: '131000', itag: '140',
+      }],
+      hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+    }, 'https://yt.chocolatemoo53.com');
+    expect(d.formats.map((f) => f.hasPotToken)).toEqual([true, true, undefined]);
+    expect(d.manifests?.[0]).toMatchObject({
+      kind: 'hls', source: 'invidious', hasPotToken: true,
+    });
+  });
+
+  it('tags pot-bearing Piped formats; pot-less routes stay untagged', () => {
+    const d = parsePipedVideo({
+      title: 'T', description: 'd', duration: 61,
+      videoStreams: [{
+        url: 'https://piped-proxy.example/v?itag=18&pot=TOKEN',
+        mimeType: 'video/mp4', quality: '360p', videoOnly: false,
+      }],
+      audioStreams: [{
+        url: 'https://piped-proxy.example/a?itag=140',
+        mimeType: 'audio/mp4', quality: '128kbps',
+      }],
+      hls: 'https://piped-proxy.example/hls.m3u8',
+    }, 'abc');
+    expect(d.formats[0].hasPotToken).toBe(true);
+    expect(d.formats[1].hasPotToken).toBeUndefined();
+    expect(d.manifests?.[0].hasPotToken).toBe(true);
+  });
+
+  it('merge upgrades a duplicate itag+route to the pot-bearing copy', () => {
+    const base = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: 'd',
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/a?itag=140&c=IOS',
+        type: 'audio/mp4', itag: 140,
+      }],
+      hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+    }, 'https://inv.example');
+    const extra = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', description: 'd',
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/a?itag=140&c=VISIONOS&pot=TOKEN',
+        type: 'audio/mp4', itag: 140,
+      }],
+      hlsUrl: '/api/manifest/hls_variant/id/abc/index.m3u8',
+    }, 'https://yt.chocolatemoo53.com');
+    const merged = mergeVideoDetails(base, extra);
+    expect(merged.formats).toHaveLength(1);
+    expect(merged.formats[0].hasPotToken).toBe(true);
+    expect(merged.formats[0].url).toContain('pot=TOKEN');
+    // Legacy HLS field points at the pot-bearing Invidious HLS.
+    expect(merged.hlsManifestUrl).toContain('yt.chocolatemoo53.com');
+    expect(merged.manifests?.find(
+      (m) => m.kind === 'hls' && m.url.includes('chocolatemoo'))?.hasPotToken)
+      .toBe(true);
+  });
+
+  it('generated DASH uses iOS info toDash when WEB toDash throws', async () => {
+    let webToDashCalls = 0;
+    const service = new ExtractionService({
+      getSettings: () => settings({ invidiousInstances: [], pipedInstances: [] }),
+      fetchFn: (async () => new Response('down', { status: 500 })) as unknown as typeof fetch,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      enrichVideo: false,
+      poTokenProvider: noToken,
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: {
+            id: 'abc', title: 'T', channel_id: 'UC1', author: 'C',
+            duration: 61, short_description: 'd',
+          },
+          streaming_data: {
+            // WEB adaptive formats carry no usable URL (the live case):
+            // no muxed, no HLS, and its toDash throws.
+            formats: [],
+            adaptive_formats: [{
+              mime_type: 'video/mp4', quality_label: '720p',
+              has_audio: false, has_video: true,
+            }],
+          },
+          captions: { caption_tracks: [] },
+          watch_next_feed: [],
+          toDash: async () => {
+            webToDashCalls += 1;
+            throw new Error('format has no URL');
+          },
+        }),
+        getBasicInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: { id: 'abc', title: 'T', duration: 61 },
+          streaming_data: {
+            formats: [],
+            adaptive_formats: [
+              {
+                url: 'https://rr.googlevideo.com/v?itag=136',
+                mime_type: 'video/mp4', quality_label: '720p',
+                bitrate: 1_000_000, has_audio: false, has_video: true,
+              },
+              {
+                url: 'https://rr.googlevideo.com/a?itag=140',
+                mime_type: 'audio/mp4', bitrate: 131_000,
+                has_audio: true, has_video: false,
+              },
+            ],
+            // No iOS HLS/muxed: adaptive-only, generated DASH is the hatch.
+          },
+          captions: { caption_tracks: [] },
+          toDash: async () => '<MPD>ios-manifest</MPD>',
+        }),
+      })) as never,
+    });
+    const details = await service.getVideo('abc');
+    expect(details.dashManifestUrl)
+      .toBe(dashManifestDataUrl('<MPD>ios-manifest</MPD>'));
+    expect(details.manifests?.find((m) => m.kind === 'dash'))
+      .toMatchObject({ source: 'ios' });
+    // iOS was tried first and succeeded; WEB toDash never ran.
+    expect(webToDashCalls).toBe(0);
+  });
+});

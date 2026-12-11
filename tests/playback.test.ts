@@ -192,3 +192,46 @@ describe('buildPlaybackCandidates / candidateVerdict', () => {
     expect(picked?.url).toContain('piped-proxy');
   });
 });
+
+describe('pot ordering (web builder)', () => {
+  it('pot audio/HLS lead over pot-less iOS routes', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const details = {
+      id: 'abc', title: 'T', channelId: 'UC1', channelName: 'C',
+      thumbnail: '', durationSec: 213, description: 'd',
+      captions: [], related: [],
+      manifests: [
+        {
+          url: 'https://manifest.googlevideo.com/hls/index.m3u8',
+          kind: 'hls' as const, source: 'ios' as const,
+        },
+        {
+          url: 'https://yt.chocolatemoo53.com/api/manifest/hls_variant/id/abc/index.m3u8',
+          kind: 'hls' as const, source: 'invidious' as const,
+        },
+      ],
+      formats: [
+        fmt({
+          url: 'https://rr.googlevideo.com/v?itag=140&c=IOS',
+          hasVideo: false, audioOnly: true, source: 'ios', itag: 140,
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 131_000,
+        }),
+        fmt({
+          url: 'https://rr.googlevideo.com/v?itag=251&c=VISIONOS&pot=TOKEN',
+          hasVideo: false, audioOnly: true, source: 'invidious', itag: 251,
+          mimeType: 'audio/webm; codecs="opus"', bitrate: 160_000,
+          hasPotToken: true,
+        }),
+      ],
+    };
+    const audio = buildPlaybackCandidates(details, { audioOnly: true });
+    expect(audio[0].url).toContain('itag=251');
+    expect(audio[0].hasPotToken).toBe(true);
+    expect(audio[0].label).toContain('(Invidious, pot)');
+    const video = buildPlaybackCandidates(details, { nativeHls: true });
+    expect(video[0].label).toBe('HLS (Invidious, pot)');
+    expect(video[1].label).toBe('HLS (iOS)');
+    // chooseFormat agrees.
+    expect(chooseFormat(details.formats, true)?.url).toContain('itag=251');
+  });
+});

@@ -7,9 +7,32 @@ export interface ChannelSummary { id: string; name: string; avatar: string; subs
 export type StreamSource =
   | 'ios' | 'web' | 'android' | 'tv' | 'web-embedded'
   | 'invidious' | 'piped' | 'local' | 'unknown';
+/**
+ * True when a stream/manifest URL carries a PO token (`pot=` query param
+ * or a `/pot/<token>/` path segment, as in HLS manifest URLs).
+ *
+ * Why it matters (verified live 2026-12-11): pot-bearing Invidious
+ * (VISIONOS-client) googlevideo URLs serve open-ended/no Range requests,
+ * while pot-less iOS-client URLs 403 on open-ended or large ranges and
+ * only serve bounded ranges (<= ~1MiB). Playback therefore orders
+ * pot-bearing routes first and the native player bounds every
+ * progressive/audio request to <=512KiB ranges regardless.
+ */
+export function urlHasPotToken(url: string): boolean {
+  if (!url) return false;
+  // Query form: ?pot=TOKEN / &pot=TOKEN (non-empty value only).
+  if (/[?&]pot=[^&#]+/.test(url)) return true;
+  // Path form used by manifest URLs: .../pot/TOKEN/...
+  if (/\/pot\/[^/?#]+/.test(url)) return true;
+  return false;
+}
 export interface StreamFormat {
   url: string; mimeType: string; qualityLabel?: string; bitrate?: number;
   hasAudio: boolean; hasVideo: boolean; audioOnly?: boolean;
+  /** URL carries a PO token (see urlHasPotToken). Set at extraction for
+   *  every route; absent = not detected (candidate builders re-check the
+   *  URL, so older/cached details still order correctly). */
+  hasPotToken?: boolean;
   /** Route/client that minted `url` (see StreamSource). */
   source?: StreamSource;
   /** Per-stream request headers (e.g. iOS YouTube UA for iOS-minted URLs). */
@@ -26,6 +49,9 @@ export interface StreamManifest {
   kind: 'hls' | 'dash';
   source?: StreamSource;
   headers?: Record<string, string>;
+  /** Manifest URL carries a PO token, or the route's formats do (its
+   *  segments are then pot-bearing even when the manifest URL is not). */
+  hasPotToken?: boolean;
 }
 export interface VideoDetails extends VideoSummary {
   description: string; likeCount?: number; formats: StreamFormat[];

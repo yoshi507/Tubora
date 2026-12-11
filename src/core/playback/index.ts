@@ -27,8 +27,9 @@ import type {
 } from './backgroundAudio';
 import {
   TuboraNativePlayer, buildAdaptiveDashManifest,
-  buildNativePlaybackCandidates, collectManifests,
-  isNativePlayerAvailable, streamSourceLabel, toNativeLoadOptions,
+  buildNativePlaybackCandidates, collectManifests, formatHasPotToken,
+  isNativePlayerAvailable, manifestHasPotToken, streamSourceLabel,
+  toNativeLoadOptions,
 } from './nativePlayer';
 import {
   concisePlaybackError, formatPlaybackDiagnostics,
@@ -77,7 +78,8 @@ export function chooseFormat(
     (b.bitrate ?? 0) - (a.bitrate ?? 0);
   if (audioOnly) {
     const audio = usable.filter((f) => f.hasAudio && !f.hasVideo)
-      .sort((a, b) => originRank(a.url) - originRank(b.url)
+      .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+        || originRank(a.url) - originRank(b.url)
         || codecRank(a) - codecRank(b) || byBitrate(a, b));
     if (audio.length) return audio[0];
     return usable.filter((f) => f.hasAudio).sort(byBitrate)[0] ?? usable[0];
@@ -86,9 +88,10 @@ export function chooseFormat(
   if (muxed.length) {
     const withinCap = muxed.filter((f) => heightOf(f) === 0 || heightOf(f) <= maxHeight);
     const pool = withinCap.length ? withinCap : muxed;
-    // Proxied muxed first (CORS/range, no PO-token 403), then height.
+    // Pot-bearing first, then proxied (CORS/range), then height.
     return [...pool].sort((a, b) =>
-      originRank(a.url) - originRank(b.url)
+      potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || originRank(a.url) - originRank(b.url)
       || heightOf(b) - heightOf(a) || byBitrate(a, b))[0];
   }
   const videoOnly = usable.filter((f) => f.hasVideo);
@@ -136,15 +139,21 @@ export interface PlaybackCandidate {
   format?: StreamFormat;
   /** Route/client that minted the URL (diagnostics + diversity). */
   source?: StreamSource;
+  /** Stream/manifest is pot-bearing (diagnostics; pot routes lead). */
+  hasPotToken?: boolean;
   headers?: Record<string, string>;
   /** True when this candidate needs Shaka (MSE) rather than plain src. */
   viaShaka: boolean;
 }
 
-function labelled(label: string, source: StreamSource | undefined): string {
+function labelled(
+  label: string, source: StreamSource | undefined, hasPot = false,
+): string {
   const name = streamSourceLabel(source);
-  return name && !label.includes(`(${name})`) ? `${label} (${name})` : label;
+  const tag = [name, hasPot ? 'pot' : ''].filter(Boolean).join(', ');
+  return tag && !label.includes(`(${tag})`) ? `${label} (${tag})` : label;
 }
+const potRank = (hasPot: boolean): number => (hasPot ? 0 : 1);
 
 function codecRank(format: StreamFormat): number {
   // Android WebViews reliably decode AVC+AAC; VP9 varies, AV1 rarely.
@@ -168,8 +177,9 @@ function originRank(url: string): number {
  * real quality) -> proxied muxed -> direct muxed -> Shaka manifest (only
  * proxied manifests first; googlevideo/data manifests are CORS-suspect and
  * go later) -> LBRY muxed -> silent video-only (AVC, capped height).
- * Audio: proxied audio -> direct audio (mp4/AAC first) -> proxied muxed ->
- * direct muxed -> native HLS -> LBRY.
+ * Audio: pot-bearing audio first, then proxied -> direct (mp4/AAC
+ * first) -> proxied muxed -> direct muxed -> native HLS -> LBRY.
+ * Pot-bearing HLS likewise leads the native-HLS group.
  */
 export function buildPlaybackCandidates(
   details: VideoDetails,
@@ -186,14 +196,16 @@ export function buildPlaybackCandidates(
   };
   const fmtCandidate = (kind: CandidateKind, f: StreamFormat, label: string) =>
     push({
-      kind, url: f.url, label: labelled(label, f.source),
+      kind, url: f.url, label: labelled(label, f.source, formatHasPotToken(f)),
       origin: classifyStreamUrl(f.url), format: f, viaShaka: false,
       ...(f.source ? { source: f.source } : {}),
+      ...(formatHasPotToken(f) ? { hasPotToken: true } : {}),
       ...(f.headers ? { headers: f.headers } : {}),
     });
 
   const muxed = formats.filter((f) => f.hasAudio && f.hasVideo)
-    .sort((a, b) => originRank(a.url) - originRank(b.url)
+    .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || originRank(a.url) - originRank(b.url)
       || codecRank(a) - codecRank(b)
       || Math.min(heightOf(b) || 360, maxHeight) - Math.min(heightOf(a) || 360, maxHeight)
       || (b.bitrate ?? 0) - (a.bitrate ?? 0));
@@ -202,16 +214,24 @@ export function buildPlaybackCandidates(
     .includes(classifyStreamUrl(f.url)));
   const lbryMuxed = muxed.filter((f) => classifyStreamUrl(f.url) === 'lbry');
   const audio = formats.filter((f) => f.hasAudio && !f.hasVideo)
-    .sort((a, b) => originRank(a.url) - originRank(b.url)
+    .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || originRank(a.url) - originRank(b.url)
       || codecRank(a) - codecRank(b)
       || (b.bitrate ?? 0) - (a.bitrate ?? 0));
   const manifests = collectManifests(details);
+  const potSources = new Set(
+    formats.filter(formatHasPotToken).map((f) => f.source));
+  const manifestPot = (m: StreamManifest): boolean =>
+    manifestHasPotToken(m)
+    || (m.source !== undefined && potSources.has(m.source));
   const manifestCandidate = (m: StreamManifest, viaShaka: boolean) => {
     push({
       kind: m.kind, url: m.url, viaShaka, origin: classifyStreamUrl(m.url),
-      label: labelled(m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source)
+      label: labelled(
+        m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source, manifestPot(m))
         .replace('HLS stream (', 'HLS (').replace('DASH stream (', 'DASH ('),
       ...(m.source ? { source: m.source } : {}),
+      ...(manifestPot(m) ? { hasPotToken: true } : {}),
       ...(m.headers ? { headers: m.headers } : {}),
     });
   };
@@ -229,10 +249,12 @@ export function buildPlaybackCandidates(
   }
 
   if (opts.nativeHls) {
-    // Every route's HLS, iOS then Invidious first (diversity order is
-    // the order collectManifests/merge preserved, best HLS first).
-    const rank = (m: StreamManifest) => m.source === 'ios' ? 0
-      : m.source === 'invidious' ? 1 : 2;
+    // Every route's HLS: pot-bearing first (Invidious pot before
+    // pot-less iOS), then iOS, then Invidious (diversity order).
+    const rank = (m: StreamManifest) => potRank(manifestPot(m)) * 10
+      + (manifestPot(m)
+        ? (m.source === 'invidious' ? 0 : 1)
+        : (m.source === 'ios' ? 0 : m.source === 'invidious' ? 1 : 2));
     for (const m of [...hlsManifests].sort((a, b) => rank(a) - rank(b))) {
       manifestCandidate(m, false);
     }
@@ -243,7 +265,8 @@ export function buildPlaybackCandidates(
   // manifests (Invidious/Piped) first, CORS-suspect googlevideo/data
   // manifests after. Every route's manifest is a candidate.
   const shakaManifests = [...manifests]
-    .sort((a, b) => originRank(a.url) - originRank(b.url));
+    .sort((a, b) => potRank(manifestPot(a)) - potRank(manifestPot(b))
+      || originRank(a.url) - originRank(b.url));
   for (const m of shakaManifests) {
     if (m.kind === 'hls' && opts.nativeHls) continue; // native candidate
     manifestCandidate(m, true);
@@ -257,8 +280,9 @@ export function buildPlaybackCandidates(
     if (generated) {
       push({
         kind: 'dash', url: generated.url, viaShaka: true, origin: 'data',
-        label: labelled('DASH adaptive', generated.source),
+        label: labelled('DASH adaptive', generated.source, generated.hasPotToken),
         ...(generated.source ? { source: generated.source } : {}),
+        ...(generated.hasPotToken ? { hasPotToken: true } : {}),
         ...(generated.headers ? { headers: generated.headers } : {}),
       });
     }
@@ -1063,11 +1087,11 @@ export class PlayerController {
     const pool = this.nativeCandidates.length
       ? this.nativeCandidates.map((c) => ({
         label: c.label, source: c.source, kind: c.kind,
-        origin: c.origin, url: c.url,
+        origin: c.origin, url: c.url, hasPotToken: c.hasPotToken,
       }))
       : this.candidates.map((c) => ({
         label: c.label, source: c.source, kind: c.kind,
-        origin: c.origin, url: c.url,
+        origin: c.origin, url: c.url, hasPotToken: c.hasPotToken,
       }));
     if (!pool.length) return this.nativeFailures;
     return pool.map((c) => {
@@ -1270,6 +1294,7 @@ export class PlayerController {
           failures.push({
             label: candidate.label, source: candidate.source,
             kind: candidate.kind, origin: candidate.origin, url: candidate.url,
+            hasPotToken: candidate.hasPotToken,
             error: err instanceof Error ? err.message : String(err),
           });
           if (i === this.candidates.length - 1) {
@@ -1342,6 +1367,7 @@ export class PlayerController {
       kind: c.kind === 'progressive' ? 'muxed' : c.kind,
       url: c.url, label: c.label, origin: c.origin, viaShaka: false,
       ...(c.source ? { source: c.source } : {}),
+      ...(c.hasPotToken ? { hasPotToken: true } : {}),
       ...(c.headers ? { headers: c.headers } : {}),
     }));
     this.candidateIndex = -1;

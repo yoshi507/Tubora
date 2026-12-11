@@ -120,3 +120,28 @@ describe('copyTextToClipboard', () => {
     })).resolves.toBe(false);
   });
 });
+
+describe('pot in diagnostics', () => {
+  it('prints pot=yes/no per attempt when known', async () => {
+    const { formatPlaybackDiagnostics } =
+      await import('../src/core/playback/diagnostics');
+    const text = formatPlaybackDiagnostics({
+      videoId: 'abc',
+      attempts: [
+        {
+          label: 'Opus 160kbps (Invidious, pot)', source: 'invidious',
+          kind: 'audio', origin: 'googlevideo', hasPotToken: true,
+          url: 'https://rr.googlevideo.com/v?pot=SECRET', error: 'HTTP 403',
+        },
+        {
+          label: 'AAC 131kbps (iOS)', source: 'ios', kind: 'audio',
+          origin: 'googlevideo', hasPotToken: false,
+          url: 'https://rr.googlevideo.com/v', error: 'HTTP 403',
+        },
+      ],
+    });
+    expect(text).toContain('pot=yes');
+    expect(text).toContain('pot=no');
+    expect(text).not.toContain('SECRET'); // signed URL never printed
+  });
+});

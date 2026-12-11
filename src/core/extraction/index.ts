@@ -39,6 +39,9 @@ import type {
   CommentSort, StreamFormat, StreamManifest, StreamSource, VideoDetails,
   VideoSummary,
 } from '@/core/types';
+import { urlHasPotToken } from '@/core/types';
+
+export { urlHasPotToken };
 import { dedupeComments } from '@/core/comments';
 
 /* ------------------------------------------------------------------ types */
@@ -423,7 +426,11 @@ function headersForSource(
 }
 
 function manifestList(
-  entries: { url?: string; kind: 'hls' | 'dash'; source: StreamSource }[],
+  entries: {
+    url?: string; kind: 'hls' | 'dash'; source: StreamSource;
+    /** Route's formats are pot-bearing, so its segments are too. */
+    hasPotToken?: boolean;
+  }[],
 ): StreamManifest[] {
   const out: StreamManifest[] = [];
   for (const e of entries) {
@@ -432,9 +439,15 @@ function manifestList(
     out.push({
       url: e.url, kind: e.kind, source: e.source,
       ...(headers ? { headers } : {}),
+      ...(e.hasPotToken || urlHasPotToken(e.url) ? { hasPotToken: true } : {}),
     });
   }
   return out;
+}
+
+/** Spread helper: tag a format only when its URL really carries a pot. */
+function potTag(url: string): { hasPotToken: true } | Record<string, never> {
+  return urlHasPotToken(url) ? { hasPotToken: true } : {};
 }
 
 /** itag from a route field or the URL's itag query param. */
@@ -621,15 +634,24 @@ export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): Vide
   // by URL. This stops a pile of WEB duplicates crowding out the
   // iOS/Invidious routes playback actually needs to fall through to.
   const formats: StreamFormat[] = [];
-  const seenFormats = new Set<string>();
+  const seenFormats = new Map<string, number>();
   for (const f of [...base.formats, ...extra.formats]) {
     if (!f.url) continue;
     const key = f.itag !== undefined
       ? `itag:${f.source ?? 'unknown'}:${f.itag}:${f.hasAudio ? 'a' : ''}${f.hasVideo ? 'v' : ''}`
       : `url:${f.url}`;
-    if (seenFormats.has(key) || seenFormats.has(`url:${f.url}`)) continue;
-    seenFormats.add(key);
-    seenFormats.add(`url:${f.url}`);
+    const existingIdx = seenFormats.get(key) ?? seenFormats.get(`url:${f.url}`);
+    if (existingIdx !== undefined) {
+      // Same itag+route, but the later copy is pot-bearing and the kept
+      // one is not: swap it in — pot provenance decides playability.
+      const kept = formats[existingIdx];
+      const keptPot = kept.hasPotToken ?? urlHasPotToken(kept.url);
+      const newPot = f.hasPotToken ?? urlHasPotToken(f.url);
+      if (newPot && !keptPot) formats[existingIdx] = f;
+      continue;
+    }
+    seenFormats.set(key, formats.length);
+    seenFormats.set(`url:${f.url}`, formats.length);
     formats.push(f);
   }
   const captions = [...base.captions];
@@ -638,13 +660,21 @@ export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): Vide
     if (!seenLangs.has(c.languageCode)) { seenLangs.add(c.languageCode); captions.push(c); }
   }
   // Manifests: union by URL, route tags preserved. Legacy fields point
-  // at the most trustworthy route (iOS HLS, then Invidious HLS — the
-  // instance HLS route verified live — then Piped, then the rest).
+  // at the most trustworthy route: pot-bearing HLS first (pot-less iOS
+  // HLS segments 403 on large ranges), then iOS, Invidious, Piped.
   const manifests: StreamManifest[] = [];
-  const seenManifests = new Set<string>();
+  const seenManifests = new Map<string, number>();
   const addManifest = (m: StreamManifest) => {
-    if (!m.url || seenManifests.has(m.url)) return;
-    seenManifests.add(m.url);
+    if (!m.url) return;
+    const existingIdx = seenManifests.get(m.url);
+    if (existingIdx !== undefined) {
+      // Same manifest seen again with pot provenance: keep the flag.
+      if (m.hasPotToken && !manifests[existingIdx].hasPotToken) {
+        manifests[existingIdx] = { ...manifests[existingIdx], hasPotToken: true };
+      }
+      return;
+    }
+    seenManifests.set(m.url, manifests.length);
     manifests.push(m);
   };
   for (const d of [base, extra]) {
@@ -652,8 +682,12 @@ export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): Vide
     if (d.hlsManifestUrl) addManifest({ url: d.hlsManifestUrl, kind: 'hls' });
     if (d.dashManifestUrl) addManifest({ url: d.dashManifestUrl, kind: 'dash' });
   }
-  const hlsRank = (m: StreamManifest) => m.source === 'ios' ? 0
-    : m.source === 'invidious' ? 1 : m.source === 'piped' ? 2 : 3;
+  const manifestPot = (m: StreamManifest) =>
+    (m.hasPotToken ?? urlHasPotToken(m.url)) ? 0 : 1;
+  const hlsRank = (m: StreamManifest) => manifestPot(m) * 10
+    + (m.source === 'invidious' && manifestPot(m) === 0 ? 0
+      : m.source === 'ios' ? 1
+        : m.source === 'invidious' ? 2 : m.source === 'piped' ? 3 : 4);
   const bestHls = manifests.filter((m) => m.kind === 'hls')
     .sort((a, b) => hlsRank(a) - hlsRank(b))[0];
   const firstDash = manifests.find((m) => m.kind === 'dash');
@@ -702,7 +736,7 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
       url, mimeType: str(f.type),
       qualityLabel: str(f.qualityLabel) || undefined,
       bitrate: num(Number(f.bitrate)) || undefined, hasAudio: true, hasVideo: true,
-      source: 'invidious', itag: itagOf(f.itag, url),
+      source: 'invidious', itag: itagOf(f.itag, url), ...potTag(url),
     });
   }
   for (const f of Array.isArray(v.adaptiveFormats) ? v.adaptiveFormats : []) {
@@ -716,7 +750,7 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
       bitrate: num(Number(f.bitrate)) || undefined,
       hasAudio: mime.startsWith('audio'), hasVideo: mime.startsWith('video'),
       audioOnly: mime.startsWith('audio'),
-      source: 'invidious', itag: itagOf(f.itag, url),
+      source: 'invidious', itag: itagOf(f.itag, url), ...potTag(url),
       width: num(Number(f.width)) || (size ? Number(size[1]) : undefined),
       height: num(Number(f.height)) || (size ? Number(size[2]) : undefined),
     });
@@ -740,9 +774,11 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
     // Invidious HLS (instance /api/manifest/hls_variant/...) is a
     // genuinely different route from iOS HLS and is tagged as such;
     // its DASH (companion) route is kept but ordered after HLS.
+    // Invidious (VISIONOS) formats are pot-bearing; its HLS/DASH
+    // segments inherit that even though the manifest URL itself is not.
     manifests: manifestList([
-      { url: str(v.hlsUrl) ? absUrl(str(v.hlsUrl), base) : undefined, kind: 'hls', source: 'invidious' },
-      { url: str(v.dashUrl) ? absUrl(str(v.dashUrl), base) : undefined, kind: 'dash', source: 'invidious' },
+      { url: str(v.hlsUrl) ? absUrl(str(v.hlsUrl), base) : undefined, kind: 'hls', source: 'invidious', hasPotToken: formats.some((f) => f.hasPotToken) },
+      { url: str(v.dashUrl) ? absUrl(str(v.dashUrl), base) : undefined, kind: 'dash', source: 'invidious', hasPotToken: formats.some((f) => f.hasPotToken) },
     ]),
     captions,
     related: (Array.isArray(v.recommendedVideos) ? v.recommendedVideos : [])
@@ -780,7 +816,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       url: str(f.url), mimeType: str(f.mimeType) || str(f.format),
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: true, hasAudio: !videoOnly,
-      source: 'piped', itag: itagOf(f.itag, str(f.url)),
+      source: 'piped', itag: itagOf(f.itag, str(f.url)), ...potTag(str(f.url)),
       width: num(f.width), height: num(f.height),
     });
   }
@@ -790,7 +826,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       url: str(f.url), mimeType: str(f.mimeType) || str(f.format),
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: false, hasAudio: true, audioOnly: true,
-      source: 'piped', itag: itagOf(f.itag, str(f.url)),
+      source: 'piped', itag: itagOf(f.itag, str(f.url)), ...potTag(str(f.url)),
     });
   }
   return {
@@ -806,8 +842,8 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
     dashManifestUrl: str(v.dash) || undefined,
     hlsManifestUrl: str(v.hls) || undefined,
     manifests: manifestList([
-      { url: str(v.hls) || undefined, kind: 'hls', source: 'piped' },
-      { url: str(v.dash) || undefined, kind: 'dash', source: 'piped' },
+      { url: str(v.hls) || undefined, kind: 'hls', source: 'piped', hasPotToken: formats.some((f) => f.hasPotToken) },
+      { url: str(v.dash) || undefined, kind: 'dash', source: 'piped', hasPotToken: formats.some((f) => f.hasPotToken) },
     ]),
     captions: (Array.isArray(v.subtitles) ? v.subtitles : [])
       .filter((s: AnyRec) => s?.url)
@@ -1605,26 +1641,40 @@ export class ExtractionService {
       throw new Error('No playable formats returned (possible bot check)');
     }
     // Adaptive-only with both audio+video: a generated DASH manifest lets
-    // Shaka pair them where segment CORS allows. (toDash throws when any
-    // format lacks a URL, hence the audio+video URL check first.)
+    // Shaka/ExoPlayer pair them. Try the iOS info FIRST: WEB adaptive
+    // formats often lack URLs, so WEB toDash throws, while the iOS info
+    // carries direct-URL adaptive formats (the v0.1.6 hatch called
+    // toDash on the WEB info and silently never produced a manifest).
+    // (toDash throws when any format lacks a URL, hence the audio+video
+    // URL check first. The native builder also generates its own DASH
+    // candidate from the formats, so adaptive-only still yields one
+    // even if both toDash calls fail.)
     const hasMuxed = merged.formats.some((f) => f.hasAudio && f.hasVideo);
     const hasAudio = merged.formats.some((f) => f.hasAudio && !f.hasVideo);
     const hasVideoOnly = merged.formats.some((f) => f.hasVideo && !f.hasAudio);
     if (!merged.dashManifestUrl && !merged.hlsManifestUrl && !hasMuxed
-      && hasAudio && hasVideoOnly && info
-      && typeof rec(info).toDash === 'function') {
-      try {
-        const manifest = await (rec(info).toDash as () => Promise<string>)();
-        if (manifest) {
+      && hasAudio && hasVideoOnly) {
+      const dashSources: { info: unknown; source: StreamSource }[] = [];
+      if (ios) dashSources.push({ info: ios, source: 'ios' });
+      if (info && info !== ios) {
+        dashSources.push({ info, source: primarySource });
+      }
+      for (const { info: dashInfo, source: dashSource } of dashSources) {
+        if (typeof rec(dashInfo).toDash !== 'function') continue;
+        try {
+          const manifest = await (rec(dashInfo).toDash as () => Promise<string>)();
+          if (!manifest) continue;
           merged.dashManifestUrl = dashManifestDataUrl(manifest);
           merged.manifests = [...(merged.manifests ?? []), {
             url: merged.dashManifestUrl, kind: 'dash' as const,
-            source: primarySource,
-            ...(headersForSource(primarySource)
-              ? { headers: headersForSource(primarySource) } : {}),
+            source: dashSource,
+            ...(headersForSource(dashSource)
+              ? { headers: headersForSource(dashSource) } : {}),
+            ...(/pot=/.test(manifest) ? { hasPotToken: true as const } : {}),
           }];
-        }
-      } catch { /* player falls through single-format candidates */ }
+          break;
+        } catch { /* try the next info; player has its own DASH hatch */ }
+      }
     }
     return merged;
   }
@@ -1672,7 +1722,7 @@ export class ExtractionService {
         bitrate: num(fmt.bitrate),
         hasAudio: Boolean(fmt.has_audio), hasVideo: Boolean(fmt.has_video),
         audioOnly: Boolean(fmt.has_audio) && !fmt.has_video,
-        source, itag: itagOf(fmt.itag, url),
+        source, itag: itagOf(fmt.itag, url), ...potTag(url),
         width: num(fmt.width), height: num(fmt.height),
         ...(headers ? { headers } : {}),
       });
@@ -1703,8 +1753,8 @@ export class ExtractionService {
       dashManifestUrl: str(streaming.dash_manifest_url) || undefined,
       hlsManifestUrl: str(streaming.hls_manifest_url) || undefined,
       manifests: manifestList([
-        { url: str(streaming.hls_manifest_url) || undefined, kind: 'hls', source },
-        { url: str(streaming.dash_manifest_url) || undefined, kind: 'dash', source },
+        { url: str(streaming.hls_manifest_url) || undefined, kind: 'hls', source, hasPotToken: formats.some((f) => f.hasPotToken) },
+        { url: str(streaming.dash_manifest_url) || undefined, kind: 'dash', source, hasPotToken: formats.some((f) => f.hasPotToken) },
       ]),
       captions,
       related: summariesFrom(root.watch_next_feed ?? []),

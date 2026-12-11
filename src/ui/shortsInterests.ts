@@ -13,6 +13,7 @@
  */
 import { sanitiseInterests } from '@/core/homeFeed';
 import type { StreamFormat, StreamManifest, VideoSummary } from '@/core/types';
+import { urlHasPotToken } from '@/core/types';
 
 export { sanitiseInterests };
 
@@ -257,17 +258,22 @@ export function pickShortStream(details: {
 }): string | null {
   const muxed = (details.formats ?? []).filter((f) => f.url && f.hasAudio && f.hasVideo);
   if (muxed.length) {
-    // Proxied routes (Piped/Invidious) first: a plain <video> cannot
-    // send per-stream headers, and WEB-minted direct URLs 403 without
-    // a PO token. Then MP4 compatibility, then bitrate.
+    // Pot-bearing first (pot-less googlevideo 403s on the open-ended
+    // range a plain <video> sends), then proxied routes (a plain
+    // <video> cannot send per-stream headers), MP4, then bitrate.
     const rank = (f: StreamFormat) =>
-      (f.source === 'piped' || f.source === 'invidious' ? 2_000_000_000 : 0)
+      ((f.hasPotToken ?? urlHasPotToken(f.url)) ? 4_000_000_000 : 0)
+      + (f.source === 'piped' || f.source === 'invidious' ? 2_000_000_000 : 0)
       + (/mp4/i.test(f.mimeType) ? 1_000_000_000 : 0) + (f.bitrate ?? 0);
     return [...muxed].sort((a, b) => rank(b) - rank(a))[0].url;
   }
-  // Invidious HLS (instance-hosted segments) before other HLS routes.
+  // Pot-bearing HLS first, then Invidious HLS (instance-hosted
+  // segments) before other HLS routes.
   const hls = (details.manifests ?? []).filter((m) => m.kind === 'hls');
-  return hls.find((m) => m.source === 'invidious')?.url
+  const potHls = hls.find(
+    (m) => m.hasPotToken ?? urlHasPotToken(m.url));
+  return potHls?.url
+    ?? hls.find((m) => m.source === 'invidious')?.url
     ?? details.hlsManifestUrl ?? hls[0]?.url ?? null;
 }
 

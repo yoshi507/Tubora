@@ -18,6 +18,9 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import type {
   StreamFormat, StreamManifest, StreamSource, VideoDetails,
 } from '@/core/types';
+import { urlHasPotToken } from '@/core/types';
+
+export { urlHasPotToken };
 
 export type { StreamManifest, StreamSource };
 
@@ -39,6 +42,9 @@ export interface NativePlaybackCandidate {
   origin: StreamOrigin;
   /** Route/client that minted the URL (diagnostics + diversity order). */
   source?: StreamSource;
+  /** Stream/manifest is pot-bearing (diagnostics; ordering already
+   *  applied it — pot routes lead, see buildNativePlaybackCandidates). */
+  hasPotToken?: boolean;
   /** Per-candidate request headers, applied natively to the manifest /
    *  segment / media requests of this candidate only. */
   headers?: Record<string, string>;
@@ -237,6 +243,74 @@ function codecRank(format: StreamFormat): number {
   return 2;
 }
 
+/** Effective pot provenance: extraction tag, else re-check the URL so
+ *  cached/untagged details still order pot routes first. */
+export function formatHasPotToken(format: StreamFormat): boolean {
+  return format.hasPotToken ?? urlHasPotToken(format.url);
+}
+export function manifestHasPotToken(manifest: StreamManifest): boolean {
+  return manifest.hasPotToken ?? urlHasPotToken(manifest.url);
+}
+/** Sort key: pot-bearing first. */
+function potRank(hasPot: boolean): number { return hasPot ? 0 : 1; }
+
+/* ------------------------------------- chunked-range mirror (Java twin) */
+
+/**
+ * Bounded-range size the native ChunkedHttpDataSource uses for
+ * progressive/audio candidates. Pot-less googlevideo URLs 403 on
+ * open-ended/large ranges but serve bounded ones (verified live
+ * 2026-12-11: 1MiB ok, 10MiB/open-ended 403); 512KiB stays safely
+ * under the threshold. These pure helpers mirror the Java arithmetic
+ * (plugins/native-player/.../ChunkedHttpDataSource.java) so the chunk
+ * logic is unit-testable here; keep the two in sync.
+ */
+export const NATIVE_CHUNK_SIZE_BYTES = 512 * 1024;
+
+/** Length of one bounded request for a logical read of
+ *  `requestedLength` bytes (-1 = unset/open-ended). */
+export function chunkedRangeLength(
+  requestedLength: number, chunkSize = NATIVE_CHUNK_SIZE_BYTES,
+): number {
+  return requestedLength < 0 ? chunkSize : Math.min(chunkSize, requestedLength);
+}
+
+/** Total resource length from a Content-Range header
+ *  (`bytes start-end/total`), or null when absent/`*`. */
+export function contentRangeTotal(header: string | undefined): number | null {
+  const m = header?.match(/^bytes\s+\d+-\d+\/(\d+)$/i);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Logical length to report from open(): the requested length when set
+ * (capped by any inferred total), else the inferred remaining length
+ * (Content-Range total / full-body Content-Length / clen), else -1
+ * (unknown). A short chunk alone does not prove EOF — a server may
+ * cap range size below the request — so it never shrinks the logical
+ * length by itself; only an inferred total ending inside the chunk
+ * (inferredRemaining === upstreamReturned), an empty chunk, or a 416
+ * on reopen proves EOF. Stale inferences smaller than the chunk just
+ * served are ignored.
+ */
+export function chunkedLogicalLength(args: {
+  requestedLength: number;
+  chunkLength: number;
+  upstreamReturned: number;
+  inferredRemaining: number | null;
+}): number {
+  const { requestedLength, upstreamReturned, inferredRemaining } = args;
+  if (upstreamReturned === 0) return 0;
+  const inferred = inferredRemaining !== null && inferredRemaining >= 0
+    && !(upstreamReturned > 0 && inferredRemaining < upstreamReturned)
+    ? inferredRemaining : null;
+  if (requestedLength >= 0) {
+    return inferred !== null
+      ? Math.min(requestedLength, inferred) : requestedLength;
+  }
+  return inferred ?? -1;
+}
+
 function originRank(url: string): number {
   const origin = classifyNativeStreamUrl(url);
   return origin === 'proxied' ? 0 : origin === 'lbry' ? 3 : 1;
@@ -273,9 +347,12 @@ export function streamSourceLabel(source: StreamSource | undefined): string {
   }
 }
 
-function withSource(label: string, source: StreamSource | undefined): string {
+function withSource(
+  label: string, source: StreamSource | undefined, hasPot = false,
+): string {
   const name = streamSourceLabel(source);
-  return name && !label.includes(`(${name})`) ? `${label} (${name})` : label;
+  const tag = [name, hasPot ? 'pot' : ''].filter(Boolean).join(', ');
+  return tag && !label.includes(`(${tag})`) ? `${label} (${tag})` : label;
 }
 
 /**
@@ -336,20 +413,26 @@ function dashDataUrl(xml: string): string {
 export function buildAdaptiveDashManifest(
   formats: StreamFormat[],
   opts: { durationSec?: number; maxHeight?: number } = {},
-): { url: string; source?: StreamSource; headers?: Record<string, string> } | null {
+): {
+  url: string; source?: StreamSource;
+  headers?: Record<string, string>; hasPotToken?: boolean;
+} | null {
   const maxHeight = opts.maxHeight ?? 1080;
   const usable = formats.filter((f) => f.url && isNativeLoadable(f.url));
   const videos = usable.filter((f) => f.hasVideo && !f.hasAudio)
     .sort((a, b) => {
       const capA = (heightOf(a) || 720) <= maxHeight ? 0 : 1;
       const capB = (heightOf(b) || 720) <= maxHeight ? 0 : 1;
-      return capA - capB || codecRank(a) - codecRank(b)
+      // Pot-bearing tracks first: a playable 720p beats a 403ing 1080p.
+      return potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+        || capA - capB || codecRank(a) - codecRank(b)
         || Math.min(heightOf(b) || 720, maxHeight)
           - Math.min(heightOf(a) || 720, maxHeight)
         || (b.bitrate ?? 0) - (a.bitrate ?? 0);
     });
   const audios = usable.filter((f) => f.hasAudio && !f.hasVideo)
-    .sort((a, b) => codecRank(a) - codecRank(b)
+    .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || codecRank(a) - codecRank(b)
       || (b.bitrate ?? 0) - (a.bitrate ?? 0));
   if (!videos.length || !audios.length) return null;
   // Same-source pair first (headers/route binding fit both tracks),
@@ -389,6 +472,8 @@ export function buildAdaptiveDashManifest(
     url: dashDataUrl(xml),
     ...(source ? { source } : {}),
     ...(headers ? { headers } : {}),
+    ...(formatHasPotToken(video) && formatHasPotToken(audio)
+      ? { hasPotToken: true } : {}),
   };
 }
 
@@ -401,14 +486,24 @@ export function buildAdaptiveDashManifest(
  * Invidious HLS route), so the head of the list interleaves routes
  * instead of stacking near-identical formats from one route:
  *
- * Video: iOS HLS -> Invidious HLS -> proxied muxed -> direct muxed ->
- * DASH (incl. a generated adaptive-pair manifest when that is all a
- * Short returned) -> other manifests -> remaining muxed -> LBRY.
+ * Pot provenance leads (verified live 2026-12-11): pot-bearing
+ * Invidious (VISIONOS) formats/HLS serve open-ended ranges, pot-less
+ * iOS adaptive URLs 403 on them (the native player now also bounds
+ * every progressive/audio request to <=512KiB ranges, so iOS remains a
+ * strong second route rather than a dead one).
+ *
+ * Video: pot HLS (Invidious before iOS when both pot; Invidious pot
+ * before iOS when iOS lacks pot) -> other HLS head routes -> muxed
+ * (pot first, then proxied before direct) -> DASH (incl. a generated
+ * adaptive-pair manifest when that is all a Short returned) -> other
+ * manifests -> remaining muxed -> LBRY.
  * A video-only progressive format is NEVER a candidate on its own.
  *
- * Audio: iOS AAC -> Invidious audio -> Piped audio -> HLS (video track
- * disabled natively) -> proxied muxed -> remaining audio interleaved by
- * route -> direct muxed -> DASH -> LBRY.
+ * Audio: pot audio (Invidious first) -> pot HLS -> iOS AAC ->
+ * Invidious/Piped audio -> HLS (video track disabled natively) ->
+ * proxied muxed -> remaining audio interleaved by route -> direct
+ * muxed -> DASH -> LBRY. With no pot anywhere this is the previous
+ * iOS-first diversity order, unchanged.
  */
 export function buildNativePlaybackCandidates(
   details: Pick<VideoDetails,
@@ -427,17 +522,30 @@ export function buildNativePlaybackCandidates(
     seen.add(c.url);
     out.push(c);
   };
+  // A route whose formats are pot-bearing serves pot-bearing manifest
+  // segments too, even when the manifest URL itself carries no pot
+  // (Invidious HLS). Infer it here as well as at extraction, so details
+  // built by older code still order correctly.
+  const potSources = new Set(
+    formats.filter(formatHasPotToken).map((f) => f.source));
+  const manifestPot = (m: StreamManifest): boolean =>
+    manifestHasPotToken(m)
+    || (m.source !== undefined && potSources.has(m.source));
   const pushFormat = (f: StreamFormat, label: string) => push({
-    url: f.url, kind: kindForFormat(f), label: withSource(label, f.source),
+    url: f.url, kind: kindForFormat(f),
+    label: withSource(label, f.source, formatHasPotToken(f)),
     origin: classifyNativeStreamUrl(f.url),
     ...(f.source ? { source: f.source } : {}),
+    ...(formatHasPotToken(f) ? { hasPotToken: true } : {}),
     ...(f.headers ? { headers: f.headers } : {}),
   });
   const pushManifest = (m: StreamManifest) => push({
     url: m.url, kind: m.kind, origin: classifyNativeStreamUrl(m.url),
-    label: withSource(m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source)
+    label: withSource(
+      m.kind === 'hls' ? 'HLS stream' : 'DASH stream', m.source, manifestPot(m))
       .replace('HLS stream (', 'HLS (').replace('DASH stream (', 'DASH ('),
     ...(m.source ? { source: m.source } : {}),
+    ...(manifestPot(m) ? { hasPotToken: true } : {}),
     ...(m.headers ? { headers: m.headers } : {}),
   });
   const manifestsOf = (kind: 'hls' | 'dash', source?: StreamSource) =>
@@ -445,11 +553,21 @@ export function buildNativePlaybackCandidates(
       && (source === undefined || m.source === source));
   // Head HLS routes: iOS and Invidious both (different routes), or —
   // when neither is present — the single best other HLS (untagged
-  // legacy manifests still lead, as before tagging existed).
+  // legacy manifests still lead, as before tagging existed). Pot leads:
+  // pot-bearing Invidious HLS before pot-less iOS HLS; with no pot
+  // anywhere the previous iOS-then-Invidious order is kept.
   const hlsHead = (): StreamManifest[] => {
     const head = [...manifestsOf('hls', 'ios'),
       ...manifestsOf('hls', 'invidious')];
-    if (head.length) return head;
+    if (head.length) {
+      const sourceRank = (m: StreamManifest) =>
+        manifestPot(m)
+          ? (m.source === 'invidious' ? 0 : 1)
+          : (m.source === 'ios' ? 0 : 1);
+      return head.sort((a, b) =>
+        potRank(manifestPot(a)) - potRank(manifestPot(b))
+        || sourceRank(a) - sourceRank(b));
+    }
     const rest = manifestsOf('hls');
     return rest.length ? [rest[0]] : [];
   };
@@ -461,7 +579,8 @@ export function buildNativePlaybackCandidates(
     const hb = heightOf(b);
     const capA = ha === 0 || ha <= maxHeight ? 0 : 1;
     const capB = hb === 0 || hb <= maxHeight ? 0 : 1;
-    return capA - capB
+    return potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || capA - capB
       || Math.min(hb || 360, maxHeight) - Math.min(ha || 360, maxHeight)
       || codecRank(a) - codecRank(b)
       || byBitrate(a, b);
@@ -475,7 +594,8 @@ export function buildNativePlaybackCandidates(
   const lbryMuxed = muxed
     .filter((f) => classifyNativeStreamUrl(f.url) === 'lbry').sort(muxedSort);
   const audioSort = (a: StreamFormat, b: StreamFormat) =>
-    codecRank(a) - codecRank(b)
+    potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+    || codecRank(a) - codecRank(b)
     || originRank(a.url) - originRank(b.url) || byBitrate(a, b);
   const audio = formats.filter((f) => f.hasAudio && !f.hasVideo).sort(audioSort);
   const audioLabel = (f: StreamFormat) => {
@@ -489,7 +609,11 @@ export function buildNativePlaybackCandidates(
       'ios', 'invidious', 'piped', 'web', 'android', 'tv', 'local', undefined,
     ];
     const queues = routes.map((route) =>
-      pool.filter((f) => (f.source ?? undefined) === route));
+      pool.filter((f) => (f.source ?? undefined) === route))
+      // Routes whose best remaining audio is pot-bearing go first in
+      // each round (stable sort keeps route order within pot/non-pot).
+      .sort((a, b) => potRank(Boolean(a[0] && formatHasPotToken(a[0])))
+        - potRank(Boolean(b[0] && formatHasPotToken(b[0]))));
     let progressed = true;
     while (progressed) {
       progressed = false;
@@ -512,19 +636,35 @@ export function buildNativePlaybackCandidates(
     if (dashSources.size && dashSources.has(generated.source)) return;
     push({
       url: generated.url, kind: 'dash', origin: 'data',
-      label: withSource('DASH adaptive', generated.source),
+      label: withSource('DASH adaptive', generated.source, generated.hasPotToken),
       ...(generated.source ? { source: generated.source } : {}),
+      ...(generated.hasPotToken ? { hasPotToken: true } : {}),
       ...(generated.headers ? { headers: generated.headers } : {}),
     });
   };
 
   if (opts.audioOnly) {
-    // Head: best audio per diverse route, then HLS, then proxied muxed.
+    // Head: pot-bearing audio/HLS before pot-less iOS adaptive (the
+    // music-403 order), then best audio per diverse route, then the
+    // remaining HLS head, then proxied muxed. No pot anywhere = the
+    // previous iOS -> Invidious -> Piped -> HLS order.
     const headRoutes: StreamSource[] = ['ios', 'invidious', 'piped'];
+    const headAudio = headRoutes
+      .map((route) => audio.find((f) => f.source === route))
+      .filter((f): f is StreamFormat => Boolean(f));
+    const headRouteRank = (f: StreamFormat) => formatHasPotToken(f)
+      ? (f.source === 'invidious' ? 0 : f.source === 'ios' ? 1 : 2)
+      : headRoutes.indexOf(f.source as StreamSource);
+    const sortedHeadAudio = [...headAudio].sort((a, b) =>
+      potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || headRouteRank(a) - headRouteRank(b));
     let headPushed = 0;
-    for (const route of headRoutes) {
-      const best = audio.find((f) => f.source === route);
-      if (best) { pushFormat(best, audioLabel(best)); headPushed += 1; }
+    for (const best of sortedHeadAudio.filter(formatHasPotToken)) {
+      pushFormat(best, audioLabel(best)); headPushed += 1;
+    }
+    for (const m of hlsHead().filter(manifestPot)) pushManifest(m);
+    for (const best of sortedHeadAudio.filter((f) => !formatHasPotToken(f))) {
+      pushFormat(best, audioLabel(best)); headPushed += 1;
     }
     if (!headPushed && audio.length) pushFormat(audio[0], audioLabel(audio[0]));
     for (const m of hlsHead()) pushManifest(m);
@@ -544,12 +684,25 @@ export function buildNativePlaybackCandidates(
     for (const f of lbryMuxed) pushFormat(f, 'LBRY stream');
   } else {
     for (const m of hlsHead()) pushManifest(m);
+    // Muxed head: pot-bearing first (a pot direct muxed beats a
+    // pot-less proxied one), otherwise proxied before direct as before.
+    const muxedHead: { f: StreamFormat; label: string; proxied: boolean }[] = [];
     if (proxiedMuxed.length) {
-      pushFormat(proxiedMuxed[0], `Proxied ${proxiedMuxed[0].qualityLabel ?? 'video'}`);
+      muxedHead.push({
+        f: proxiedMuxed[0], proxied: true,
+        label: `Proxied ${proxiedMuxed[0].qualityLabel ?? 'video'}`,
+      });
     }
     if (directMuxed.length) {
-      pushFormat(directMuxed[0], `Direct ${directMuxed[0].qualityLabel ?? 'video'}`);
+      muxedHead.push({
+        f: directMuxed[0], proxied: false,
+        label: `Direct ${directMuxed[0].qualityLabel ?? 'video'}`,
+      });
     }
+    muxedHead.sort((a, b) =>
+      potRank(formatHasPotToken(a.f)) - potRank(formatHasPotToken(b.f))
+      || Number(b.proxied) - Number(a.proxied));
+    for (const { f, label } of muxedHead) pushFormat(f, label);
     for (const m of manifestsOf('dash')) pushManifest(m);
     pushGeneratedDash();
     for (const m of manifestsOf('hls')) pushManifest(m);

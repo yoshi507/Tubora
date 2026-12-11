@@ -23,6 +23,7 @@ import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -658,8 +659,25 @@ public class NativePlayerService extends Service {
         if (!requestProperties.isEmpty()) {
             httpFactory.setDefaultRequestProperties(requestProperties);
         }
+        // Bounded-range fetching for progressive/audio: pot-less
+        // googlevideo URLs 403 on ExoPlayer's open-ended Range but
+        // serve <=512KiB ranges (see ChunkedHttpDataSource). Generated
+        // data: DASH gets it too — its single SegmentBase segment is
+        // the whole adaptive file, fetched open-ended otherwise.
+        // HLS/route-DASH keep the normal factory: their segments are
+        // already bounded and manifest fetches stay untouched.
+        DataSource.Factory dataSourceFactory =
+            new DefaultDataSource.Factory(this, httpFactory);
+        boolean chunked = "progressive".equals(candidate.kind)
+            || "audio".equals(candidate.kind)
+            || ("dash".equals(candidate.kind)
+                && candidate.url.startsWith("data:"));
+        if (chunked) {
+            dataSourceFactory =
+                new ChunkedHttpDataSource.Factory(dataSourceFactory);
+        }
         MediaSource mediaSource = new DefaultMediaSourceFactory(this)
-            .setDataSourceFactory(new DefaultDataSource.Factory(this, httpFactory))
+            .setDataSourceFactory(dataSourceFactory)
             .createMediaSource(item.build());
         player.setMediaSource(mediaSource, positionMs);
         player.prepare();

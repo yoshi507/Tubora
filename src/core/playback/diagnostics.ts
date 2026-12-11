@@ -16,6 +16,9 @@ export interface PlaybackAttemptDiagnostic {
   source?: string;
   kind?: string;
   origin?: string;
+  /** Stream/manifest carried a PO token (pot routes are tried first;
+   *  a pot-less 403 vs a pot 403 point at different causes). */
+  hasPotToken?: boolean;
   /** Stream URL; only its host is ever printed (URLs are signed). */
   url?: string;
   error?: string;
@@ -127,6 +130,8 @@ export function formatPlaybackDiagnostics(
         `route=${attempt.source ?? 'unknown'}`,
         attempt.kind ? `kind=${attempt.kind}` : null,
         attempt.origin ? `origin=${attempt.origin}` : null,
+        attempt.hasPotToken !== undefined
+          ? `pot=${attempt.hasPotToken ? 'yes' : 'no'}` : null,
         hostOf(attempt.url) ? `host=${hostOf(attempt.url)}` : null,
         statusOfError(attempt.error)
           ? `status=${statusOfError(attempt.error)}` : null,

@@ -4,6 +4,17 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-11
+
+### Fixed
+- Root cause of stream 403s: iOS-client googlevideo URLs reject
+  open-ended/large Range requests (ExoPlayer's progressive default) while
+  serving bounded ranges. Native playback now uses a chunked HTTP data
+  source capping each Range to 512 KiB with sequential reopen, so iOS
+  AAC/adaptive streams play and seek.
+- PO-token-bearing Invidious formats/HLS are ordered before iOS adaptive
+  candidates (they serve open-ended ranges directly).
+
 ## [0.1.6] - 2026-12-11
 
 ### Fixed
