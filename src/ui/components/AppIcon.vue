@@ -18,7 +18,8 @@ export type AppIconName =
   | 'play' | 'pause' | 'heart' | 'eye' | 'chevron-right' | 'chevron-left'
   | 'chevron-up' | 'chevron-down' | 'close' | 'check' | 'plus' | 'video'
   | 'history' | 'trending' | 'bell' | 'sync' | 'warning' | 'edit' | 'device'
-  | 'comment' | 'pin';
+  | 'comment' | 'pin' | 'seek-back-10' | 'seek-forward-10'
+  | 'fullscreen' | 'fullscreen-exit';
 </script>
 <script setup lang="ts">
 import { computed } from 'vue';
@@ -215,6 +216,25 @@ const ICONS: Record<string, Shape[]> = {
   pin: [
     p('M9 4h6l-.8 5.2L17 12H7l2.8-2.8Z'),
     p('M12 12v8', { noFill: true }),
+  ],
+  // Replay/forward-10: near-full circular arrow around a hand-drawn "10".
+  'seek-back-10': [
+    p('M5.6 6.2A8.6 8.6 0 1 1 3.4 12.4', { noFill: true }),
+    p('M3.1 3.6v3.6h3.6', { noFill: true }),
+    p('M9.4 9.7v4.6M8.6 10.5l.8-.8', { noFill: true }),
+    p('M14.3 9.7c1.2 0 2 .9 2 2.3s-.8 2.3-2 2.3-2-.9-2-2.3.8-2.3 2-2.3Z', { noFill: true }),
+  ],
+  'seek-forward-10': [
+    p('M18.4 6.2A8.6 8.6 0 1 0 20.6 12.4', { noFill: true }),
+    p('M20.9 3.6v3.6h-3.6', { noFill: true }),
+    p('M9.4 9.7v4.6M8.6 10.5l.8-.8', { noFill: true }),
+    p('M14.3 9.7c1.2 0 2 .9 2 2.3s-.8 2.3-2 2.3-2-.9-2-2.3.8-2.3 2-2.3Z', { noFill: true }),
+  ],
+  fullscreen: [
+    p('M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', { noFill: true }),
+  ],
+  'fullscreen-exit': [
+    p('M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5', { noFill: true }),
   ],
   device: [
     r(7, 3, 10, 18, 2.2),

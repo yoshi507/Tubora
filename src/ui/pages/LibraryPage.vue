@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
@@ -18,7 +18,16 @@ const valid = (t: unknown): Tab => (['playlists', 'history', 'downloads', 'later
 const tab = ref<Tab>(valid(route.query.tab));
 const newPlaylist = ref('');
 watch(() => route.query.tab, (t) => { tab.value = valid(t); });
-function setTab(t: Tab) { tab.value = t; router.replace({ path: '/library', query: { tab: t } }); }
+function setTab(t: Tab) {
+  tab.value = t;
+  historyLimit.value = HISTORY_RENDER_CAP;
+  router.replace({ path: '/library', query: { tab: t } });
+}
+/* History render cap (perf): first 60 rows, expand in place. */
+const HISTORY_RENDER_CAP = 60;
+const historyLimit = ref(HISTORY_RENDER_CAP);
+const visibleHistory = computed(
+  () => library.history.slice(0, historyLimit.value));
 function create() {
   const p = library.createPlaylist(newPlaylist.value);
   newPlaylist.value = '';
@@ -129,7 +138,7 @@ function create() {
         class="stack"
       >
         <div
-          v-for="h in library.history"
+          v-for="h in visibleHistory"
           :key="h.videoId"
           class="row"
         >
@@ -152,6 +161,13 @@ function create() {
             </button>
           </div>
         </div>
+        <button
+          v-if="library.history.length > historyLimit"
+          class="btn btn-ghost show-more"
+          @click="historyLimit += HISTORY_RENDER_CAP"
+        >
+          Show more ({{ library.history.length - historyLimit }} more)
+        </button>
       </div>
     </template>
 
@@ -179,6 +195,7 @@ function create() {
 </template>
 <style scoped>
 .tabs { margin-bottom: var(--space-5); max-width: 100%; overflow-x: auto; }
+.show-more { justify-self: start; }
 .create { margin-bottom: var(--space-5); max-width: 560px; } .create .field { flex: 1; }
 .pl { display: grid; gap: var(--space-3); } .pl-head { display: grid; gap: 4px; }
 .pl-thumb { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: var(--radius-m); }

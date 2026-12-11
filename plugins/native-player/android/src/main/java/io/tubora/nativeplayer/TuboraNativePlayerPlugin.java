@@ -3,6 +3,7 @@ package io.tubora.nativeplayer;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
@@ -13,9 +14,16 @@ import android.view.MotionEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.widget.FrameLayout;
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
@@ -29,6 +37,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import org.json.JSONObject;
 
 /**
@@ -58,6 +68,13 @@ import org.json.JSONObject;
  * background video alike); on resume the overlay reattaches if bounds were
  * visible. {@code setBounds(visible:false)} hides the overlay without
  * stopping playback (mini-player / background).
+ *
+ * Fullscreen ({@code setFullscreen}) is window-level only: requested
+ * orientation, immersive system bars, display-cutout short edges and a
+ * black decor; JS keeps owning bounds (it sends full-viewport bounds).
+ * Back press while fullscreen exits fullscreen and emits
+ * {@code fullscreenChanged} instead of navigating. Everything saved on
+ * entry is restored on exit and on Activity destroy.
  */
 @CapacitorPlugin(
     name = "TuboraNativePlayer",
@@ -112,11 +129,27 @@ public class TuboraNativePlayerPlugin extends Plugin {
         }
     };
     // Backgrounds saved before making the WebView transparent (behind
-    // mode), restored verbatim on return to above mode / stop.
+    // mode), restored verbatim on return to above mode / stop. Every
+    // ancestor from the WebView up to android.R.id.content is walked:
+    // any one opaque background in the chain hides the video.
     private boolean webViewTransparent;
-    private Drawable savedWebViewBackground;
-    private Drawable savedWebViewParentBackground;
+    private final List<View> savedTransparentViews = new ArrayList<>();
+    private final List<Drawable> savedTransparentBackgrounds =
+        new ArrayList<>();
     private Drawable savedDecorBackground;
+
+    // Fullscreen window state (setFullscreen); saved* values are the
+    // pre-fullscreen originals, captured once on entry and restored
+    // verbatim on exit/destroy.
+    private boolean fullscreen;
+    private String fullscreenOrientation = "landscape";
+    private int savedRequestedOrientation =
+        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private int savedSystemUiVisibility;
+    private Drawable savedFullscreenDecorBackground;
+    private int savedCutoutMode;
+    private OnBackPressedCallback fullscreenBackCallback;
+    private WeakReference<Activity> fullscreenBackActivity;
 
     @Override
     public void load() {
@@ -154,11 +187,10 @@ public class TuboraNativePlayerPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        removeOverlay();
-        webViewTransparent = false;
-        savedWebViewBackground = null;
-        savedWebViewParentBackground = null;
-        savedDecorBackground = null;
+        // Restore window state before the Activity goes away; playback
+        // itself continues in the service.
+        exitFullscreenForDestroy();
+        removeOverlay(); // also restores WebView transparency
         if (instance != null && instance.get() == this) {
             instance.clear();
         }
@@ -191,6 +223,23 @@ public class TuboraNativePlayerPlugin extends Plugin {
             data.put("source", source);
         }
         plugin.notifyListeners("candidateFailed", data);
+    }
+
+    static void dispatchFirstFrame(
+        int candidateIndex, long positionMs, int videoWidth, int videoHeight
+    ) {
+        TuboraNativePlayerPlugin plugin = current();
+        if (plugin == null) {
+            return;
+        }
+        JSObject data = new JSObject();
+        data.put("candidateIndex", candidateIndex);
+        data.put("positionMs", positionMs);
+        if (videoWidth > 0 && videoHeight > 0) {
+            data.put("videoWidth", videoWidth);
+            data.put("videoHeight", videoHeight);
+        }
+        plugin.notifyListeners("firstFrame", data);
     }
 
     static void dispatchMediaAction(String action, Long positionMs) {
@@ -427,6 +476,40 @@ public class TuboraNativePlayerPlugin extends Plugin {
         });
     }
 
+    /**
+     * Window-level fullscreen: orientation lock, immersive system
+     * bars, cutout short-edges, black decor. JS still owns the video
+     * bounds (full-viewport setBounds). Emits {@code fullscreenChanged}
+     * when the state actually changes; back press while fullscreen
+     * exits through the same path and emits it too.
+     */
+    @PluginMethod
+    public void setFullscreen(PluginCall call) {
+        boolean enabled = call.getData().optBoolean("enabled", false);
+        String orientation =
+            call.getData().optString("orientation", "landscape");
+        if (!"landscape".equals(orientation)
+            && !"portrait".equals(orientation)
+            && !"sensor".equals(orientation)) {
+            call.reject("orientation must be landscape, portrait or sensor");
+            return;
+        }
+        MAIN.post(() -> {
+            if (enabled && getActivity() == null) {
+                call.reject("No activity for fullscreen");
+                return;
+            }
+            boolean changed = applyFullscreen(enabled, orientation);
+            if (changed) {
+                emitFullscreenChanged();
+            }
+            JSObject result = new JSObject();
+            result.put("enabled", fullscreen);
+            result.put("orientation", fullscreenOrientation);
+            call.resolve(result);
+        });
+    }
+
     @PluginMethod
     public void stop(PluginCall call) {
         MAIN.post(() -> {
@@ -439,8 +522,10 @@ public class TuboraNativePlayerPlugin extends Plugin {
             boundsBehindWebView = false;
             boundsZoom = false;
             overlaySuppressed = false;
-            removeOverlay();
-            restoreWebViewBackground();
+            if (applyFullscreen(false, fullscreenOrientation)) {
+                emitFullscreenChanged();
+            }
+            removeOverlay(); // also restores WebView transparency
             NativePlayerService service = NativePlayerService.getInstance();
             if (service != null) {
                 service.stopPlayback();
@@ -503,6 +588,183 @@ public class TuboraNativePlayerPlugin extends Plugin {
         call.resolve(result);
     }
 
+    // ---- fullscreen ------------------------------------------------------------
+
+    private void emitFullscreenChanged() {
+        JSObject data = new JSObject();
+        data.put("enabled", fullscreen);
+        data.put("orientation", fullscreenOrientation);
+        notifyListeners("fullscreenChanged", data);
+    }
+
+    /**
+     * Apply (or remove) fullscreen window state. Main thread only.
+     * Returns true when enabled/orientation actually changed, so the
+     * caller emits {@code fullscreenChanged} exactly once per change.
+     * Re-entering with a different orientation while already
+     * fullscreen only re-locks orientation; the saved pre-fullscreen
+     * originals are captured once, on first entry.
+     */
+    private boolean applyFullscreen(boolean enabled, String orientation) {
+        Activity activity = getActivity();
+        if (!enabled) {
+            if (!fullscreen) {
+                return false;
+            }
+            fullscreen = false;
+            if (fullscreenBackCallback != null) {
+                fullscreenBackCallback.setEnabled(false);
+            }
+            if (activity != null) {
+                restoreFullscreenWindow(activity);
+            }
+            return true;
+        }
+        boolean changed = !fullscreen
+            || !orientation.equals(fullscreenOrientation);
+        if (activity == null) {
+            return false;
+        }
+        if (!fullscreen) {
+            savedRequestedOrientation = activity.getRequestedOrientation();
+            View decor = activity.getWindow().getDecorView();
+            savedSystemUiVisibility = decor.getSystemUiVisibility();
+            // If behind-mode transparency already blacked the decor,
+            // the original is the transparency save, not current black.
+            savedFullscreenDecorBackground = webViewTransparent
+                ? savedDecorBackground
+                : decor.getBackground();
+            if (Build.VERSION.SDK_INT >= 28) {
+                savedCutoutMode = activity.getWindow().getAttributes()
+                    .layoutInDisplayCutoutMode;
+            }
+        }
+        fullscreen = true;
+        fullscreenOrientation = orientation;
+        activity.setRequestedOrientation(requestedOrientationFor(orientation));
+        Window window = activity.getWindow();
+        window.getDecorView().setBackgroundColor(Color.BLACK);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams
+                    .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(attrs);
+        }
+        WindowCompat.setDecorFitsSystemWindows(window, false);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(
+                    WindowInsetsController
+                        .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.systemBars());
+            }
+        } else {
+            View decor = window.getDecorView();
+            decor.setSystemUiVisibility(savedSystemUiVisibility
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+        ensureFullscreenBackCallback(activity);
+        return changed;
+    }
+
+    private void restoreFullscreenWindow(Activity activity) {
+        activity.setRequestedOrientation(savedRequestedOrientation);
+        Window window = activity.getWindow();
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.layoutInDisplayCutoutMode = savedCutoutMode;
+            window.setAttributes(attrs);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_DEFAULT);
+                controller.show(WindowInsets.Type.systemBars());
+            }
+        }
+        window.getDecorView()
+            .setSystemUiVisibility(savedSystemUiVisibility);
+        WindowCompat.setDecorFitsSystemWindows(window, true);
+        // Behind-mode transparency owns the black decor while active;
+        // its restore puts the original back.
+        if (!webViewTransparent) {
+            window.getDecorView()
+                .setBackground(savedFullscreenDecorBackground);
+        }
+        savedFullscreenDecorBackground = null;
+    }
+
+    private static int requestedOrientationFor(String orientation) {
+        if ("portrait".equals(orientation)) {
+            return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        }
+        if ("sensor".equals(orientation)) {
+            return ActivityInfo.SCREEN_ORIENTATION_SENSOR;
+        }
+        return ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+    }
+
+    /**
+     * Back press exits fullscreen (and only that) while fullscreen;
+     * the callback is disabled otherwise so normal back navigation is
+     * untouched. Registered against the Activity lifecycle, so a
+     * destroyed Activity drops it automatically.
+     */
+    private void ensureFullscreenBackCallback(Activity activity) {
+        if (!(activity instanceof ComponentActivity)) {
+            return;
+        }
+        if (fullscreenBackCallback == null) {
+            fullscreenBackCallback = new OnBackPressedCallback(true) {
+                @Override
+                public void handleOnBackPressed() {
+                    if (applyFullscreen(false, fullscreenOrientation)) {
+                        emitFullscreenChanged();
+                    }
+                }
+            };
+        }
+        Activity registered = fullscreenBackActivity != null
+            ? fullscreenBackActivity.get() : null;
+        if (registered != activity) {
+            fullscreenBackCallback.remove();
+            ((ComponentActivity) activity).getOnBackPressedDispatcher()
+                .addCallback((ComponentActivity) activity,
+                    fullscreenBackCallback);
+            fullscreenBackActivity = new WeakReference<>(activity);
+        }
+        fullscreenBackCallback.setEnabled(fullscreen);
+    }
+
+    /** Destroy path: restore the window, drop the back callback. */
+    private void exitFullscreenForDestroy() {
+        if (fullscreen) {
+            fullscreen = false;
+            Activity activity = getActivity();
+            if (activity != null) {
+                try {
+                    restoreFullscreenWindow(activity);
+                } catch (RuntimeException ignored) {
+                    // Activity already going away; nothing to restore to.
+                }
+            }
+        }
+        if (fullscreenBackCallback != null) {
+            fullscreenBackCallback.setEnabled(false);
+            fullscreenBackCallback.remove();
+            fullscreenBackCallback = null;
+        }
+        fullscreenBackActivity = null;
+    }
+
     // ---- overlay -----------------------------------------------------------------
 
     private void applyPendingSettings() {
@@ -552,7 +814,9 @@ public class TuboraNativePlayerPlugin extends Plugin {
             return;
         }
         if (overlay != null && overlayBehindWebView != boundsBehindWebView) {
-            removeOverlay(); // mode flipped: rebuild with the other surface
+            // Mode flipped: rebuild with the other surface. Keep the
+            // transparency state set above for the requested mode.
+            removeOverlay(false);
         }
         if (overlay == null) {
             overlay = new FrameLayout(activity);
@@ -618,7 +882,14 @@ public class TuboraNativePlayerPlugin extends Plugin {
                                 dy < 0 ? "next" : "previous");
                             notifyListeners("swipe", data);
                         } else if (dt < 500) {
-                            notifyListeners("tap", new JSObject());
+                            // Normalized 0..1 position within the
+                            // overlay (double-tap seek zones etc.).
+                            JSObject data = new JSObject();
+                            data.put("x", normalized(
+                                event.getX(), view.getWidth()));
+                            data.put("y", normalized(
+                                event.getY(), view.getHeight()));
+                            notifyListeners("tap", data);
                         }
                         view.performClick();
                         return true;
@@ -712,6 +983,14 @@ public class TuboraNativePlayerPlugin extends Plugin {
         overlay.setVisibility(View.VISIBLE);
     }
 
+    /** Coordinate normalized to 0..1 within {@code size} (0.5 if unknown). */
+    private static double normalized(float value, int size) {
+        if (size <= 0) {
+            return 0.5;
+        }
+        return Math.max(0.0, Math.min(1.0, value / (double) size));
+    }
+
     /** Aspect ratio for the behind-mode layout, rotation accounted for. */
     private void applyVideoAspect(VideoSize videoSize) {
         if (aspectLayout == null || videoSize == null
@@ -730,10 +1009,14 @@ public class TuboraNativePlayerPlugin extends Plugin {
     }
 
     /**
-     * Behind mode: WebView (+ its container) transparent so the video
-     * shows through where the page paints nothing; decor black so any
-     * uncovered area (poster loading, narrower stage) is black, not the
-     * window theme. Originals are saved for verbatim restore.
+     * Behind mode: the WebView and EVERY ancestor up to (and
+     * including) {@code android.R.id.content} transparent, so the
+     * video shows through where the page paints nothing — a single
+     * opaque container background anywhere in the chain (Capacitor's
+     * WebView parent, the content frame) hides it completely. Decor
+     * black so any uncovered area (poster loading, narrower stage)
+     * is black, not the window theme. Originals are saved per-view
+     * for verbatim restore.
      */
     private void makeWebViewTransparent(Activity activity) {
         if (webViewTransparent) {
@@ -743,51 +1026,69 @@ public class TuboraNativePlayerPlugin extends Plugin {
             if (getBridge() == null || getBridge().getWebView() == null) {
                 return;
             }
-            View webView = getBridge().getWebView();
-            savedWebViewBackground = webView.getBackground();
-            webView.setBackgroundColor(Color.TRANSPARENT);
-            if (webView.getParent() instanceof View) {
-                View parent = (View) webView.getParent();
-                savedWebViewParentBackground = parent.getBackground();
-                parent.setBackgroundColor(Color.TRANSPARENT);
+            View view = getBridge().getWebView();
+            while (view != null) {
+                savedTransparentViews.add(view);
+                savedTransparentBackgrounds.add(view.getBackground());
+                view.setBackgroundColor(Color.TRANSPARENT);
+                if (view.getId() == android.R.id.content) {
+                    break;
+                }
+                view = view.getParent() instanceof View
+                    ? (View) view.getParent() : null;
             }
             View decor = activity.getWindow().getDecorView();
-            savedDecorBackground = decor.getBackground();
+            // If fullscreen already blacked the decor, the original
+            // is the fullscreen save, not current black.
+            savedDecorBackground = fullscreen
+                ? savedFullscreenDecorBackground
+                : decor.getBackground();
             decor.setBackgroundColor(Color.BLACK);
             webViewTransparent = true;
         } catch (RuntimeException ignored) {
             // Transparency is presentation; never break playback for it.
+            restoreWebViewBackground();
         }
     }
 
     private void restoreWebViewBackground() {
-        if (!webViewTransparent) {
+        if (!webViewTransparent && savedTransparentViews.isEmpty()) {
             return;
         }
+        boolean wasTransparent = webViewTransparent;
         webViewTransparent = false;
         try {
-            if (getBridge() != null && getBridge().getWebView() != null) {
-                View webView = getBridge().getWebView();
-                webView.setBackground(savedWebViewBackground);
-                if (webView.getParent() instanceof View) {
-                    ((View) webView.getParent())
-                        .setBackground(savedWebViewParentBackground);
-                }
+            for (int i = 0; i < savedTransparentViews.size(); i++) {
+                savedTransparentViews.get(i)
+                    .setBackground(savedTransparentBackgrounds.get(i));
             }
             Activity activity = getActivity();
-            if (activity != null) {
+            // Fullscreen owns the black decor while active; its
+            // restore puts the original back.
+            if (wasTransparent && activity != null && !fullscreen) {
                 activity.getWindow().getDecorView()
                     .setBackground(savedDecorBackground);
             }
         } catch (RuntimeException ignored) {
             // See makeWebViewTransparent.
         }
-        savedWebViewBackground = null;
-        savedWebViewParentBackground = null;
+        savedTransparentViews.clear();
+        savedTransparentBackgrounds.clear();
         savedDecorBackground = null;
     }
 
     private void removeOverlay() {
+        removeOverlay(true);
+    }
+
+    /**
+     * Detach the overlay. With {@code restoreTransparency} (stop,
+     * destroy, audio-only load, service stop) behind-mode WebView
+     * transparency is restored too; the mode-flip rebuild passes
+     * false because attachOverlayIfNeeded already set transparency
+     * for the newly requested mode.
+     */
+    private void removeOverlay(boolean restoreTransparency) {
         if (playerView != null) {
             playerView.setPlayer(null);
         }
@@ -805,5 +1106,9 @@ public class TuboraNativePlayerPlugin extends Plugin {
         playerView = null;
         aspectLayout = null;
         textureView = null;
+        if (restoreTransparency) {
+            restoreWebViewBackground();
+        }
     }
+
 }

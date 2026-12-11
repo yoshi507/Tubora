@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import type { CommentPage, VideoDetails } from '@/core/types';
+import type { CommentPage, VideoDetails, VideoSummary } from '@/core/types';
 import { commentsButtonLabel, commentsPreviewText } from '@/core/comments';
 import {
   attachPlayer, hideNativeOverlay, isNativePlayback, nativePause,
@@ -10,6 +10,8 @@ import {
 } from '@/stores/services';
 import {
   buildPlaybackCandidates, clampSeekSec, formatTime,
+  fullscreenOrientationFor, onPlaybackFullscreenChange,
+  seekByActivePlayer, setActivePlayerFullscreen,
   type PlaybackCandidate,
 } from '@/core/playback';
 import { useLibraryStore } from '@/stores/library';
@@ -49,6 +51,7 @@ const commentsButtonEl = ref<HTMLButtonElement | null>(null);
  * restores the overlay in place.
  */
 function openComments() {
+  if (fullscreen.value) void exitFullscreen();
   if (native) setNativeOverlayVisible(false, videoEl.value ?? undefined);
   commentsOpen.value = true;
 }
@@ -96,6 +99,99 @@ const displayDuration = computed(() =>
   player.durationSec || details.value?.durationSec || 0);
 
 const summary = computed(() => details.value ? { ...details.value } : null);
+/**
+ * Instant first paint: when we already hold a summary for this id
+ * (mini-player / queue advance / Watch Later / history), render its
+ * thumbnail + title + channel immediately instead of a skeleton while
+ * details resolve. Playback still waits for real details.
+ */
+const preview = computed<VideoSummary | null>(() => {
+  const id = String(route.params.id);
+  if (player.current?.id === id) return player.current;
+  const later = library.watchLater.find((v) => v.id === id);
+  if (later) return later;
+  const seen = library.history.find((h) => h.videoId === id);
+  return seen ? {
+    id: seen.videoId, title: seen.title, channelId: '',
+    channelName: seen.channelName, thumbnail: seen.thumbnail,
+    durationSec: seen.durationSec,
+  } : null;
+});
+
+/* ---- fullscreen (native behind-WebView / web requestFullscreen) ---- */
+const stageEl = ref<HTMLElement | null>(null);
+const fullscreen = ref(false);
+const controlsVisible = ref(true);
+let controlsHideTimer: ReturnType<typeof setTimeout> | null = null;
+let unsubscribeFullscreen: (() => void) | null = null;
+
+function armControlsHide() {
+  if (controlsHideTimer) clearTimeout(controlsHideTimer);
+  controlsHideTimer = null;
+  if (fullscreen.value) {
+    controlsHideTimer = setTimeout(() => { controlsVisible.value = false; }, 3000);
+  }
+}
+function showControls() { controlsVisible.value = true; armControlsHide(); }
+function setFullscreenUi(on: boolean) {
+  fullscreen.value = on;
+  document.documentElement.classList.toggle('tubora-fullscreen', on);
+  if (on) showControls();
+  else {
+    controlsVisible.value = true;
+    if (controlsHideTimer) clearTimeout(controlsHideTimer);
+    controlsHideTimer = null;
+  }
+}
+async function enterFullscreen() {
+  if (fullscreen.value || audioOnly.value) return;
+  const orientation = fullscreenOrientationFor(details.value);
+  setFullscreenUi(true);
+  if (native) {
+    // Controller pins full-viewport behind-WebView bounds and asks the
+    // plugin to rotate/hide system bars (defensively, if supported).
+    if (!await setActivePlayerFullscreen(true, orientation)) {
+      setFullscreenUi(false); // no controller to drive: don't strand UI
+    }
+    return;
+  }
+  try { await stageEl.value?.requestFullscreen(); } catch { /* denied */ }
+  try {
+    await (screen.orientation as ScreenOrientation & {
+      lock?: (o: string) => Promise<void>;
+    })?.lock?.(orientation);
+  } catch { /* desktop / unsupported */ }
+}
+async function exitFullscreen() {
+  if (!fullscreen.value) return;
+  setFullscreenUi(false);
+  if (native) { await setActivePlayerFullscreen(false); return; }
+  try { screen.orientation?.unlock?.(); } catch { /* unsupported */ }
+  if (document.fullscreenElement) {
+    await document.exitFullscreen().catch(() => undefined);
+  }
+}
+function toggleFullscreen() {
+  void (fullscreen.value ? exitFullscreen() : enterFullscreen());
+}
+function onDocumentFullscreenChange() {
+  if (native) return;
+  if (document.fullscreenElement === stageEl.value) setFullscreenUi(true);
+  else if (!document.fullscreenElement && fullscreen.value) {
+    // Esc / system exit from our stage fullscreen.
+    setFullscreenUi(false);
+    try { screen.orientation?.unlock?.(); } catch { /* unsupported */ }
+  }
+}
+/** Tap on the fullscreen stage toggles the control bar. */
+function onStageClick(event: MouseEvent) {
+  if (!fullscreen.value) return;
+  if ((event.target as HTMLElement).closest('button, a, input')) return;
+  if (controlsVisible.value) {
+    controlsVisible.value = false;
+    if (controlsHideTimer) clearTimeout(controlsHideTimer);
+  } else showControls();
+}
 const candidates = computed<PlaybackCandidate[]>(() => {
   const d = details.value; if (!d) return [];
   const nativeHls = Boolean(d.hlsManifestUrl) && Boolean(videoEl.value)
@@ -222,6 +318,7 @@ async function retryPlayback() {
   await attachCurrent(position);
 }
 async function toggleAudioOnly() {
+  if (!audioOnly.value && fullscreen.value) await exitFullscreen();
   const position = native
     ? player.positionSec : (videoEl.value?.currentTime ?? player.positionSec);
   audioOnly.value = !audioOnly.value;
@@ -234,10 +331,28 @@ async function toggleAudioOnly() {
   await nextTick();
   await attachCurrent(position);
 }
-/* ---- native controls bar (below the stage, clear of the overlay) ---- */
-async function toggleNativePlay() {
-  if (player.playing) { player.playing = false; await nativePause(); }
-  else { player.playing = true; await nativePlay(); }
+/* ---- controls bar (below the stage, clear of the overlay) ---- */
+async function togglePlay() {
+  if (native) {
+    if (player.playing) { player.playing = false; await nativePause(); }
+    else { player.playing = true; await nativePlay(); }
+    return;
+  }
+  const el = videoEl.value;
+  if (!el) return;
+  if (el.paused) void el.play().catch(() => undefined);
+  else el.pause();
+}
+/** ±10s skip via controller.seekBy (bridge), with element/nativeSeek
+ *  fallbacks if no controller is registered (plain-src fallback). */
+function seekBy(deltaSec: number) {
+  const target = clampSeekSec(
+    player.positionSec + deltaSec, displayDuration.value);
+  player.positionSec = target;
+  if (fullscreen.value) showControls();
+  if (seekByActivePlayer(deltaSec)) return;
+  if (native) void nativeSeek(target);
+  else if (videoEl.value) videoEl.value.currentTime = target;
 }
 function onScrub(e: Event) {
   scrubSec.value = clampSeekSec(
@@ -248,11 +363,14 @@ async function commitScrub() {
   const target = scrubSec.value;
   scrubSec.value = null;
   player.positionSec = target;
-  await nativeSeek(target);
+  if (native) await nativeSeek(target);
+  else if (videoEl.value) videoEl.value.currentTime = target;
+  if (fullscreen.value) showControls();
 }
 async function toggleMuted() {
   muted.value = !muted.value;
-  await nativeSetMuted(muted.value);
+  if (native) await nativeSetMuted(muted.value);
+  else if (videoEl.value) videoEl.value.muted = muted.value;
 }
 function onTime() {
   if (native) return; // position arrives via services callbacks
@@ -316,11 +434,45 @@ function createAndAdd() {
   newPlaylist.value = '';
   addTo(p.id);
 }
+function onKey(event: KeyboardEvent) {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target as HTMLElement | null;
+  if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+    || target.isContentEditable)) return;
+  switch (event.key) {
+    case 'j': case 'J': seekBy(-10); break;
+    case 'l': case 'L': seekBy(10); break;
+    case 'ArrowLeft': event.preventDefault(); seekBy(-10); break;
+    case 'ArrowRight': event.preventDefault(); seekBy(10); break;
+    case 'f': case 'F': toggleFullscreen(); break;
+    case 'Escape':
+      // Web Esc is handled by the browser/fullscreenchange; native
+      // needs us (plugin back event also lands here via the bridge).
+      if (fullscreen.value && native) void exitFullscreen();
+      break;
+    default: break;
+  }
+}
 watch(() => route.params.id, () => { void load(); });
-onMounted(() => { load(); saveTimer = setInterval(persistPosition, 10000); });
+onMounted(() => {
+  load();
+  saveTimer = setInterval(persistPosition, 10000);
+  addEventListener('keydown', onKey);
+  document.addEventListener('fullscreenchange', onDocumentFullscreenChange);
+  // Native system back / plugin fullscreenChanged syncs the UI class.
+  unsubscribeFullscreen = onPlaybackFullscreenChange((enabled) => {
+    if (native) setFullscreenUi(enabled);
+  });
+});
 onBeforeUnmount(() => {
   persistPosition();
   if (saveTimer) clearInterval(saveTimer);
+  removeEventListener('keydown', onKey);
+  document.removeEventListener('fullscreenchange', onDocumentFullscreenChange);
+  unsubscribeFullscreen?.();
+  unsubscribeFullscreen = null;
+  if (fullscreen.value) void exitFullscreen();
+  document.documentElement.classList.remove('tubora-fullscreen');
   // Native overlay must never stick over other pages; playback itself
   // keeps going behind the mini-player (existing behaviour).
   if (native) hideNativeOverlay(videoEl.value ?? undefined);
@@ -328,8 +480,24 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="page watch">
+    <template v-if="loading && preview">
+      <div class="stage glass">
+        <img
+          :src="preview.thumbnail"
+          alt=""
+          class="preview-art"
+        >
+      </div>
+      <h1 class="title">
+        {{ preview.title }}
+      </h1>
+      <p class="muted">
+        {{ preview.channelName }}<template v-if="preview.durationSec"> · {{ formatTime(preview.durationSec) }}</template>
+      </p>
+      <SkeletonGrid :count="2" />
+    </template>
     <SkeletonGrid
-      v-if="loading"
+      v-else-if="loading"
       :count="4"
     />
     <ErrorSurface
@@ -343,7 +511,12 @@ onBeforeUnmount(() => {
     <template v-else-if="details">
       <div class="layout">
         <div class="main">
-          <div class="stage glass">
+          <div
+            ref="stageEl"
+            class="stage glass"
+            :class="{ 'is-native': native }"
+            @click="onStageClick"
+          >
             <img
               v-if="audioOnly"
               :src="details.thumbnail"
@@ -355,7 +528,7 @@ onBeforeUnmount(() => {
             <video
               ref="videoEl"
               :poster="details.thumbnail"
-              :controls="!native"
+              :controls="!native && !fullscreen"
               playsinline
               :class="{ hidden: audioOnly }"
               @timeupdate="onTime"
@@ -394,16 +567,31 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div
-            v-if="native"
             class="native-controls glass"
             aria-label="Playback controls"
           >
             <button
               class="icon-btn"
               :aria-label="player.playing ? 'Pause' : 'Play'"
-              @click="toggleNativePlay"
+              @click="togglePlay"
             >
               <AppIcon :name="player.playing ? 'pause' : 'play'" :filled="!player.playing" :size="24" />
+            </button>
+            <button
+              class="icon-btn"
+              aria-label="Back 10 seconds"
+              title="Back 10 seconds (J)"
+              @click="seekBy(-10)"
+            >
+              <AppIcon name="seek-back-10" :size="24" />
+            </button>
+            <button
+              class="icon-btn"
+              aria-label="Forward 10 seconds"
+              title="Forward 10 seconds (L)"
+              @click="seekBy(10)"
+            >
+              <AppIcon name="seek-forward-10" :size="24" />
             </button>
             <span class="small time">{{ formatTime(displayPosition) }}</span>
             <input
@@ -433,6 +621,15 @@ onBeforeUnmount(() => {
               @click="toggleAudioOnly"
             >
               <AppIcon name="audio-only" :size="22" />
+            </button>
+            <button
+              class="icon-btn"
+              aria-label="Fullscreen"
+              title="Fullscreen (F)"
+              :disabled="audioOnly"
+              @click="toggleFullscreen"
+            >
+              <AppIcon name="fullscreen" :size="22" />
             </button>
           </div>
           <p
@@ -595,6 +792,65 @@ onBeforeUnmount(() => {
         </aside>
       </div>
 
+      <!-- Fullscreen control bar: web UI over the (behind-WebView native
+           or stage) video; auto-hides after 3s, stage tap toggles it. -->
+      <div
+        v-if="fullscreen"
+        class="fs-bar glass glass-strong"
+        :class="{ 'controls-hidden': !controlsVisible }"
+        aria-label="Fullscreen playback controls"
+        @click.stop
+      >
+        <button
+          class="icon-btn"
+          :aria-label="player.playing ? 'Pause' : 'Play'"
+          @click="togglePlay(); showControls()"
+        >
+          <AppIcon :name="player.playing ? 'pause' : 'play'" :filled="!player.playing" :size="26" />
+        </button>
+        <button
+          class="icon-btn"
+          aria-label="Back 10 seconds"
+          @click="seekBy(-10)"
+        >
+          <AppIcon name="seek-back-10" :size="26" />
+        </button>
+        <button
+          class="icon-btn"
+          aria-label="Forward 10 seconds"
+          @click="seekBy(10)"
+        >
+          <AppIcon name="seek-forward-10" :size="26" />
+        </button>
+        <span class="small time">{{ formatTime(displayPosition) }}</span>
+        <input
+          type="range"
+          min="0"
+          :max="displayDuration || 0"
+          step="1"
+          :value="displayPosition"
+          aria-label="Seek"
+          @input="onScrub"
+          @change="commitScrub"
+        >
+        <span class="small time">{{ formatTime(displayDuration) }}</span>
+        <button
+          class="icon-btn"
+          :aria-label="muted ? 'Unmute' : 'Mute'"
+          :aria-pressed="muted"
+          @click="toggleMuted(); showControls()"
+        >
+          <AppIcon :name="muted ? 'mute' : 'volume'" :size="23" />
+        </button>
+        <button
+          class="icon-btn"
+          aria-label="Exit fullscreen"
+          @click="exitFullscreen"
+        >
+          <AppIcon name="fullscreen-exit" :size="23" />
+        </button>
+      </div>
+
       <CommentsSheet
         :key="details.id"
         :open="commentsOpen"
@@ -661,17 +917,54 @@ onBeforeUnmount(() => {
    the viewport in nativeBoundsForRect), so the rect itself must fit. */
 video { width: 100%; max-width: 100%; min-width: 0; aspect-ratio: 16/9; display: block; background: #000; }
 video.hidden { height: 0; aspect-ratio: auto; }
-.native-controls { display: flex; align-items: center; gap: var(--space-2);
+.native-controls { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
   margin-top: var(--space-3); padding: 6px 10px; border-radius: var(--radius-l);
   min-width: 0; max-width: 100%; }
-.native-controls input[type='range'] { flex: 1; min-width: 0; accent-color: var(--accent); height: 36px; }
+.native-controls input[type='range'] { flex: 1 1 140px; min-width: 0; accent-color: var(--accent); height: 36px; }
 .native-controls .time { font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; flex: none; }
 .native-controls .on { color: var(--accent); }
-@media (max-width: 480px) {
+@media (max-width: 560px) {
   .native-controls { gap: 4px; padding: 6px; }
   .native-controls .time { min-width: 32px; }
+  .native-controls .icon-btn { width: 38px; height: 38px; }
+  /* Scrubber gets its own full-width row; buttons/times share row one. */
+  .native-controls input[type='range'] { order: 10; flex-basis: 100%; }
 }
 .stream-label { margin: var(--space-2) 2px 0; overflow-wrap: anywhere; }
+.preview-art { width: 100%; max-width: 100%; aspect-ratio: 16/9; object-fit: cover; }
+
+/* Fullscreen: video behind the transparent WebView (native) or filling
+   the stage (web). Clear the whole ancestor chain — index.html paints
+   html,body opaque, which would cover the native video (Shorts bug). */
+:global(html.tubora-fullscreen) { background: transparent; }
+:global(html.tubora-fullscreen body) { background: transparent; overflow: hidden; }
+:global(html.tubora-fullscreen body::before) { display: none; }
+:global(html.tubora-fullscreen #app) { background: transparent; }
+:global(html.tubora-fullscreen .content) { background: transparent; }
+:global(html.tubora-fullscreen) .watch { padding: 0; max-width: none; }
+:global(html.tubora-fullscreen) .stage {
+  position: fixed; inset: 0; z-index: 90; border-radius: 0; background: #000; }
+:global(html.tubora-fullscreen) .stage.is-native { background: transparent; }
+/* Native placeholder (poster) must not paint over the behind video. */
+:global(html.tubora-fullscreen) .stage.is-native video { visibility: hidden; }
+:global(html.tubora-fullscreen) .stage video {
+  width: 100%; height: 100%; aspect-ratio: auto; object-fit: contain; }
+:global(html.tubora-fullscreen) .native-controls,
+:global(html.tubora-fullscreen) .stream-label { display: none; }
+.fs-bar { position: fixed; z-index: 95; left: 12px; right: 12px;
+  bottom: calc(12px + var(--safe-bottom));
+  display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
+  padding: 8px 12px; border-radius: var(--radius-l); color: #fff;
+  background: rgba(10,14,22,.55); backdrop-filter: blur(14px);
+  transition: opacity .25s var(--ease), transform .25s var(--ease); }
+.fs-bar.controls-hidden { opacity: 0; pointer-events: none; transform: translateY(10px); }
+.fs-bar input[type='range'] { flex: 1 1 140px; min-width: 0; accent-color: var(--accent); height: 36px; }
+.fs-bar .time { font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; flex: none; }
+@media (max-width: 560px) {
+  .fs-bar { gap: 4px; padding: 6px; }
+  .fs-bar .time { min-width: 32px; }
+  .fs-bar input[type='range'] { order: 10; flex-basis: 100%; }
+}
 .audio-art { width: 100%; max-width: 100%; aspect-ratio: 16/9; object-fit: cover; }
 .title { font-size: var(--text-l); margin: var(--space-4) 0 var(--space-2); overflow-wrap: anywhere; }
 /* Channel / views shrink and wrap; Subscribe keeps its full label and

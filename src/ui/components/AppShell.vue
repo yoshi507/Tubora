@@ -183,6 +183,11 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
   </SheetModal>
 </template>
 <style scoped>
+/* Watch fullscreen (html.tubora-fullscreen, set by WatchPage): all app
+   chrome hides so only the video + fullscreen control bar remain. */
+:global(html.tubora-fullscreen) .topbar,
+:global(html.tubora-fullscreen) .rail,
+:global(html.tubora-fullscreen) .bottombar { display: none; }
 .topbar { position: sticky; top: calc(8px + var(--safe-top)); z-index: 70; margin: calc(8px + var(--safe-top)) 12px 0;
   max-width: calc(100% - 24px); min-width: 0;
   height: var(--topbar-h); border-radius: var(--radius-pill); display: flex; align-items: center; gap: var(--space-3);

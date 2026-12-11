@@ -94,7 +94,9 @@ html[data-glass="off"] .glass { backdrop-filter: none; -webkit-backdrop-filter: 
   html[data-theme="light"][data-glass="full"] {
     --glass-shadow: 0 6px 18px rgba(31,58,110,.16), 0 1px 6px rgba(31,58,110,.1);
   }
-  .glass-card, .more-ic {
+  /* .track: music rows are long scrolling lists of glass buttons —
+     per-row backdrop blur over scrolling content is the jank. */
+  .glass-card, .more-ic, .track {
     backdrop-filter: none; -webkit-backdrop-filter: none;
     background: color-mix(in srgb, var(--surface-solid) 84%, transparent);
   }

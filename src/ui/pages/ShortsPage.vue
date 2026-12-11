@@ -317,7 +317,12 @@ function syncNativeBounds(force = false) {
   // header/rail/meta/progress are web UI over the video, so no insets
   // shrink or offset the picture. Paused keeps the frame visible under
   // the big-play button; only loading/error/customise hide it (poster).
-  const show = Boolean(current && !customising.value && nativeFrameReady.value
+  // Visible bounds go out BEFORE load() (loadNativeShort syncs right
+  // after claiming): gating on nativeFrameReady meant the overlay was
+  // still hidden/zero-sized when the first frame arrived and on some
+  // devices never appeared. The poster covers the stage until the
+  // first frame, so showing the (still-loading) surface is invisible.
+  const show = Boolean(current && !customising.value
     && nativeLoadedId === current.id
     && streamState.get(current.id)?.status === 'ready');
   const bounds = shortsNativeBounds(
@@ -613,6 +618,16 @@ watch(customising, (open) => {
 
 onMounted(() => {
   player.playing = false;
+  if (native) {
+    // Claim the one native player immediately and pause whoever had it
+    // (Watch/music): their controller is superseded (bounds sync stops,
+    // events ignored) instead of sounding over the feed until the first
+    // short happens to load. Hidden behind-mode bounds also clear any
+    // stale Watch overlay rect from over the feed.
+    nativeToken = claimNativePlaybackOwnership();
+    hideNativeOverlay();
+    void TuboraNativePlayer.pause().catch(() => undefined);
+  }
   addEventListener('keydown', onKey);
   if (native) {
     subscribeNative();
@@ -641,7 +656,10 @@ onBeforeUnmount(() => {
     // superseded when it loaded; nothing to hand back to).
     if (nativeOwner()) {
       hideNativeOverlay();
-      void TuboraNativePlayer.stop().catch(() => undefined);
+      // Stop only a short we actually loaded; if we merely claimed +
+      // paused the previous owner on mount, leave it paused (its
+      // mini-player can resume it) rather than tearing it down.
+      if (nativeLoadedId) void TuboraNativePlayer.stop().catch(() => undefined);
     }
     invalidateNativePlaybackOwnership(nativeToken);
     nativeLoadedId = '';
@@ -914,7 +932,7 @@ onBeforeUnmount(() => {
           class="progress-track"
           aria-hidden="true"
         >
-          <i :style="{ width: `${(progress[video.id] ?? 0) * 100}%` }" />
+          <i :style="{ transform: `scaleX(${progress[video.id] ?? 0})` }" />
         </div>
       </div>
     </section>
@@ -1005,8 +1023,15 @@ onBeforeUnmount(() => {
 /* Native video renders behind the WebView: page/feed/stage backgrounds
  * must be transparent over it or they would paint over the picture.
  * Header, rail, meta and progress (web UI) then sit over the video. */
+/* index.html paints html,body opaque (--boot-bg) and base.css paints
+   body var(--bg): clearing only body left the html background covering
+   the behind-WebView video entirely (Shorts never showed). Clear the
+   whole ancestor chain; specificity beats the boot/base rules. */
+:global(html.tubora-shorts-native) { background: transparent; }
 :global(html.tubora-shorts-native body) { background: transparent; }
 :global(html.tubora-shorts-native body::before) { display: none; }
+:global(html.tubora-shorts-native #app) { background: transparent; }
+:global(html.tubora-shorts-native .content) { background: transparent; }
 .shorts-feed.is-native-behind { background: transparent; }
 .shorts-feed.is-native-behind .stage { background: transparent; }
 /* Legibility scrims over the video, under the header/meta/rail. */
@@ -1115,7 +1140,8 @@ onBeforeUnmount(() => {
   height: 3px; background: rgba(255,255,255,.25);
 }
 @media (min-width: 820px) { .progress-track { bottom: 12px; left: 12px; right: 12px; border-radius: 3px; } }
-.progress-track > i { display: block; height: 100%; background: var(--accent); }
+.progress-track > i { display: block; height: 100%; width: 100%; background: var(--accent);
+  transform-origin: left; }
 
 .loading-more {
   position: fixed; z-index: 5; left: 50%; transform: translateX(-50%);

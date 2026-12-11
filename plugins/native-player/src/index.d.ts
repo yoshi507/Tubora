@@ -68,6 +68,35 @@ export interface NativeBounds {
   behindWebView?: boolean;
 }
 
+export type NativeFullscreenOrientation = 'landscape' | 'portrait' | 'sensor';
+
+export interface NativeSetFullscreenOptions {
+  enabled: boolean;
+  /** Orientation lock while fullscreen (default 'landscape').
+   *  'sensor' follows the device. Ignored when disabling. */
+  orientation?: NativeFullscreenOrientation;
+}
+
+export interface NativeFullscreenChangedEvent {
+  enabled: boolean;
+  orientation: NativeFullscreenOrientation;
+}
+
+/** First real video frame rendered (drop poster/spinner on this,
+ *  not on READY, which can precede pixels). */
+export interface NativeFirstFrameEvent {
+  candidateIndex: number;
+  positionMs: number;
+  videoWidth?: number;
+  videoHeight?: number;
+}
+
+export interface NativeTapEvent {
+  /** Normalized 0..1 position within the video overlay. */
+  x: number;
+  y: number;
+}
+
 export interface TuboraNativePlayerPlugin {
   load(options: NativeLoadOptions): Promise<NativePlayerStateEvent>;
   play(): Promise<void>;
@@ -81,6 +110,12 @@ export interface TuboraNativePlayerPlugin {
   /** Show/hide overlay independently of bounds (comments sheet);
    *  bounds updates do not override a hidden overlay. */
   setOverlayVisible(options: { visible: boolean }): Promise<void>;
+  /** Window-level fullscreen (orientation + immersive bars + cutout);
+   *  JS still owns bounds — send full-viewport setBounds. Back press
+   *  while fullscreen exits and emits 'fullscreenChanged'. */
+  setFullscreen(
+    options: NativeSetFullscreenOptions,
+  ): Promise<NativeFullscreenChangedEvent>;
   stop(): Promise<void>;
   getState(): Promise<NativePlayerSnapshot>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
@@ -97,8 +132,16 @@ export interface TuboraNativePlayerPlugin {
     listenerFunc: (event: NativeMediaActionEvent) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
+    eventName: 'firstFrame',
+    listenerFunc: (event: NativeFirstFrameEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'fullscreenChanged',
+    listenerFunc: (event: NativeFullscreenChangedEvent) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
     eventName: 'tap',
-    listenerFunc: () => void,
+    listenerFunc: (event: NativeTapEvent) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'swipe',

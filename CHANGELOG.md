@@ -4,6 +4,34 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-11
+
+### Fixed
+- Seeking: pot-less iOS googlevideo URLs refuse far-offset ranges (403),
+  so enrichment (PO-token Invidious formats/HLS, which seek fine) now
+  retries, runs non-blocking in the background, merges into the cache,
+  and playback re-resolves once on candidate exhaustion instead of
+  walking doomed iOS pairs at the seek position. Cached candidate lists
+  without pot/HLS expire in 60s instead of 10 minutes. Chunked source
+  validates Content-Range alignment so misaligned bytes fail cleanly
+  instead of corrupting the MP4 parser.
+- Shorts actually load: the opaque html background no longer covers the
+  behind-WebView video, bounds are sent before load, transparency is
+  restored on every exit path, and the mini-player hides on /shorts.
+- Performance: search/trending hedge Invidious against local (first
+  non-empty wins), dead instances removed with persisted 6h health
+  cooldowns, ladder backoff sleeps removed, per-op deadlines,
+  DeArrow/SponsorBlock timeouts and off the playback critical path,
+  hq thumbnails instead of maxres (~10x fewer bytes), music rows lose
+  per-row backdrop blur, existing Full-glass installs migrate to
+  Reduced once on mobile, list render caps, instant watch paint from
+  summary data.
+
+### Added
+- Fullscreen watch playback (native immersive + orientation lock,
+  back exits, auto-hiding controls) and skip back/forward 10s buttons,
+  keyboard j/l/arrows, f for fullscreen.
+
 ## [0.1.9] - 2026-12-11
 
 ### Fixed

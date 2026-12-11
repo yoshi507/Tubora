@@ -286,8 +286,29 @@ describe('ShortsPage overlay contract', () => {
   it('native video is full-bleed behind the WebView, not inset-shrunk', () => {
     expect(page).toContain('shortsNativeBounds');
     expect(page).not.toContain('shortsOverlayInsets');
-    expect(page).toContain('html.tubora-shorts-native body');
     expect(page).toContain('.shorts-feed.is-native-behind { background: transparent; }');
+  });
+
+  it('clears html (not just body) so the boot background cannot cover it', () => {
+    // index.html paints html,body opaque (--boot-bg); clearing only
+    // body left html covering the behind-WebView video entirely.
+    expect(page).toContain(
+      ':global(html.tubora-shorts-native) { background: transparent; }');
+    expect(page).toContain('html.tubora-shorts-native body');
+    expect(page).toContain('html.tubora-shorts-native #app');
+    expect(page).toContain('html.tubora-shorts-native .content');
+  });
+
+  it('sends visible bounds before load, not gated on first frame', () => {
+    // Poster covers until the first frame; gating bounds on
+    // nativeFrameReady left the overlay hidden when it arrived.
+    expect(page).toContain('const show = Boolean(current && !customising.value');
+    expect(page).not.toContain('!customising.value && nativeFrameReady.value');
+  });
+
+  it('claims/pauses the prior native owner on mount', () => {
+    expect(page).toContain('nativeToken = claimNativePlaybackOwnership();');
+    expect(page).toContain('void TuboraNativePlayer.pause()');
   });
 
   it('meta/progress/rail sit above the bottom nav, section = viewport', () => {

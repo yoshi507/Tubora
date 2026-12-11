@@ -435,6 +435,47 @@ export function shortsNativeBounds(
   };
 }
 
+export type NativeFullscreenOrientation = 'landscape' | 'portrait';
+
+/**
+ * Fullscreen Watch bounds: whole viewport, aspect-fit (`fit`, letterbox —
+ * never crop a 16:9 video to fill a phone screen) rendered *behind* the
+ * transparent WebView, so the web fullscreen control bar draws and takes
+ * touches over the picture (same z-order trick as Shorts). The page must
+ * clear html/body/#app/.content backgrounds while fullscreen (WatchPage
+ * does, via html.tubora-fullscreen) or they paint over the video.
+ */
+export function fullscreenNativeBounds(
+  viewport: { width: number; height: number },
+  visible = true,
+): NativeBounds {
+  const hidden: NativeBounds = {
+    x: 0, y: 0, width: 0, height: 0, visible: false,
+    resizeMode: 'fit', behindWebView: true,
+  };
+  if (!visible || !Number.isFinite(viewport.width)
+    || !Number.isFinite(viewport.height)
+    || viewport.width <= 0 || viewport.height <= 0) return hidden;
+  return {
+    x: 0, y: 0, width: viewport.width, height: viewport.height,
+    visible: true, resizeMode: 'fit', behindWebView: true,
+  };
+}
+
+/** Orientation to request for fullscreen: portrait only for genuinely
+ *  vertical video (largest video format, else summary dimensions);
+ *  landscape otherwise (the overwhelmingly common Watch case). */
+export function fullscreenOrientationFor(
+  details: Pick<VideoDetails, 'width' | 'height' | 'formats'> | null | undefined,
+): NativeFullscreenOrientation {
+  const sized = details?.formats
+    ?.filter((f) => f.hasVideo && f.width && f.height)
+    .sort((a, b) => (b.width! * b.height!) - (a.width! * a.height!))[0];
+  const width = sized?.width ?? details?.width;
+  const height = sized?.height ?? details?.height;
+  return width && height && height > width ? 'portrait' : 'landscape';
+}
+
 /**
  * Play intent implied by a native state, or null when the state says
  * nothing about intent. `buffering` is the trap: ExoPlayer reports it
@@ -659,6 +700,8 @@ export interface PlayerCallbacks {
   /** Resolve the next queue summary into playable details. */
   loadNext?: (summary: VideoSummary) => Promise<VideoDetails>;
   onError?: (error: Error) => void;
+  /** Native fullscreen entered/exited (incl. system back gesture). */
+  onFullscreenChange?: (enabled: boolean) => void;
   /** A candidate stream started working (label for UI/diagnostics). */
   onCandidate?: (candidate: PlaybackCandidate, index: number, total: number) => void;
 }
@@ -726,6 +769,9 @@ export class PlayerController {
   private lastBounds: NativeBounds | null = null;
   private overlaySuppressed = false;
   private boundsSyncQueued = false;
+  /** Fullscreen Watch: bounds override the placeholder rect entirely. */
+  private fullscreen = false;
+  private fullscreenOrientation: NativeFullscreenOrientation = 'landscape';
 
   constructor(
     private callbacks: PlayerCallbacks = {},
@@ -742,6 +788,8 @@ export class PlayerController {
   }
   /** True while this controller is the native player's current owner. */
   get isNativeOwner(): boolean { return isNativePlaybackOwner(this.nativeToken); }
+  /** True while this controller drives native fullscreen bounds. */
+  get isFullscreen(): boolean { return this.fullscreen; }
   get current(): VideoDetails | null { return this.details; }
   get playing(): boolean {
     if (this.isNativeMode) {
@@ -774,6 +822,8 @@ export class PlayerController {
   async attach(videoEl: HTMLVideoElement): Promise<void> {
     this.detachListeners();
     this.video = videoEl;
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- UI bridge registry
+    activePlayerController = this;
     if (this.isNativeMode) {
       // Native mode: the element is only a bounds placeholder (+ poster).
       // Make sure no WebView stream fights the overlay, subscribe to the
@@ -865,6 +915,30 @@ export class PlayerController {
       if (!this.isNativeOwner || !this.nativeLoaded) return;
       void this.toggle().catch(() => undefined);
     }));
+    // Fullscreen bridge (plugin setFullscreen/fullscreenChanged/back is
+    // landing separately): subscribe defensively so an older plugin
+    // without these events never breaks attach.
+    const fsPlugin = this.nativePlugin as unknown as FullscreenCapablePlugin;
+    try {
+      sub(fsPlugin.addListener('fullscreenChanged', (event) => {
+        if (!this.isNativeOwner) return;
+        const enabled = event?.enabled ?? event?.fullscreen;
+        if (typeof enabled === 'boolean' && enabled !== this.fullscreen) {
+          this.fullscreen = enabled;
+          this.syncNativeBounds(true);
+          this.emitFullscreenChange();
+        }
+      }));
+    } catch { /* plugin without fullscreen events */ }
+    try {
+      sub(fsPlugin.addListener('back', () => {
+        // Hardware/system back in fullscreen exits fullscreen first
+        // (the page stays put); outside fullscreen it is not ours.
+        if (this.isNativeOwner && this.fullscreen) {
+          void this.setFullscreen(false);
+        }
+      }));
+    } catch { /* plugin without a back event */ }
     sub(this.nativePlugin.addListener('candidateFailed', (event) => {
       if (!this.isNativeOwner) return;
       const candidate = this.nativeCandidates[event.index];
@@ -896,6 +970,7 @@ export class PlayerController {
    */
   private cleanupIfSuperseded(): boolean {
     if (this.nativeToken === 0 || this.isNativeOwner) return false;
+    if (this.fullscreen) void this.setFullscreen(false);
     this.removeNativeListeners();
     this.stopBoundsSync();
     this.nativeLoaded = false;
@@ -998,11 +1073,63 @@ export class PlayerController {
     }
   }
 
+  /**
+   * Enter/leave native fullscreen: ask the plugin to rotate + hide the
+   * system bars (setFullscreen, when the plugin implements it) and pin
+   * the overlay to the full viewport behind the WebView. Works even
+   * without the plugin method — bounds/UI still go fullscreen, only
+   * rotation/system-bar hiding is missing. No-op when not the owner.
+   */
+  async setFullscreen(
+    enabled: boolean,
+    orientation: NativeFullscreenOrientation = this.fullscreenOrientation,
+  ): Promise<void> {
+    if (!this.isNativeMode) { this.fullscreen = enabled; return; }
+    if (enabled && !this.isNativeOwner) return;
+    if (enabled && this.nativeAudioOnly) return; // nothing to show
+    const changed = enabled !== this.fullscreen;
+    this.fullscreen = enabled;
+    this.fullscreenOrientation = orientation;
+    // Only the controller that entered fullscreen may ask the plugin
+    // to leave it: a superseded controller cleaning up must not rotate
+    // the new owner's fullscreen back to portrait.
+    const wasFullscreenOwner = fullscreenOwner === this;
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- ownership token
+    if (enabled) fullscreenOwner = this;
+    else if (wasFullscreenOwner) fullscreenOwner = null;
+    if (enabled || wasFullscreenOwner) {
+      const plugin = this.nativePlugin as unknown as FullscreenCapablePlugin;
+      try {
+        await plugin.setFullscreen?.({ enabled, orientation });
+      } catch { /* older plugin: bounds override below still applies */ }
+    }
+    // Rotation resizes the viewport asynchronously; sync now and let
+    // the resize listener + bounds poll settle the final rect.
+    this.syncNativeBounds(true);
+    if (changed && (enabled || wasFullscreenOwner)) {
+      this.emitFullscreenChange();
+    }
+  }
+
+  private emitFullscreenChange(): void {
+    this.callbacks.onFullscreenChange?.(this.fullscreen);
+    for (const cb of [...fullscreenChangeListeners]) {
+      try { cb(this.fullscreen); } catch { /* listener bug */ }
+    }
+  }
+
   /** Position the overlay over the placeholder; hide it when offscreen. */
   private syncNativeBounds(force = false): void {
     if (!this.isNativeOwner) { this.stopBoundsSync(); return; }
     let bounds: NativeBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
-    if (!this.overlaySuppressed && !this.overlaySheetHidden && this.video
+    if (this.fullscreen && !this.nativeAudioOnly
+      && !this.overlaySuppressed && !this.overlaySheetHidden
+      && typeof window !== 'undefined') {
+      // Fullscreen override: ignore the placeholder rect (and scroll
+      // position / chrome occlusion) entirely.
+      bounds = fullscreenNativeBounds(
+        { width: window.innerWidth, height: window.innerHeight });
+    } else if (!this.overlaySuppressed && !this.overlaySheetHidden && this.video
       && typeof window !== 'undefined') {
       try {
         const rect = this.video.getBoundingClientRect();
@@ -1021,6 +1148,8 @@ export class PlayerController {
     const last = this.lastBounds;
     if (!force && last
       && last.visible === bounds.visible
+      && last.resizeMode === bounds.resizeMode
+      && Boolean(last.behindWebView) === Boolean(bounds.behindWebView)
       && Math.abs(last.x - bounds.x) < 1
       && Math.abs(last.y - bounds.y) < 1
       && Math.abs(last.width - bounds.width) < 1
@@ -1069,6 +1198,9 @@ export class PlayerController {
    */
   hideNativeOverlay(): void {
     if (!this.isNativeMode) return;
+    // Leaving the Watch page (or a load failure) must not strand the
+    // app rotated / system-bars-hidden behind the mini-player.
+    if (this.fullscreen) void this.setFullscreen(false);
     this.overlaySuppressed = true;
     this.stopBoundsSync();
     if (this.isNativeOwner) {
@@ -1092,10 +1224,14 @@ export class PlayerController {
     }
     if (visible && !this.overlaySuppressed) this.syncNativeBounds(true);
     else if (!visible && this.isNativeOwner) {
-      void this.nativePlugin.setBounds(
-        { x: 0, y: 0, width: 0, height: 0, visible: false })
+      // Keep behind/fit mode while hidden in fullscreen so the plugin
+      // does not restore the opaque WebView background under the page.
+      this.lastBounds = this.fullscreen && typeof window !== 'undefined'
+        ? fullscreenNativeBounds(
+          { width: window.innerWidth, height: window.innerHeight }, false)
+        : { x: 0, y: 0, width: 0, height: 0, visible: false };
+      void this.nativePlugin.setBounds(this.lastBounds)
         .catch(() => undefined);
-      this.lastBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
     }
   }
 
@@ -1366,7 +1502,14 @@ export class PlayerController {
     const audioOnly = opts.audioOnly ?? false;
     const startAt = Math.max(0, opts.startAtSec ?? 0);
     this.nativeToken = claimNativePlaybackOwnership();
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- UI bridge registry
+    activePlayerController = this;
     this.nativeAudioOnly = audioOnly;
+    if (audioOnly && this.fullscreen) void this.setFullscreen(false);
+    else if (this.fullscreen) {
+      // Auto-advance inside fullscreen: keep it, re-orient per video.
+      void this.setFullscreen(true, fullscreenOrientationFor(details));
+    }
     this.nativeIntent = opts.autoplay !== false;
     this.nativeLoaded = false;
     this.nativeStopped = false;
@@ -1742,6 +1885,7 @@ export class PlayerController {
   async stop(): Promise<void> {
     if (this.isNativeMode) {
       if (!this.isNativeOwner) return;
+      if (this.fullscreen) void this.setFullscreen(false);
       this.nativeIntent = false;
       this.nativeLoaded = false;
       this.nativeStopped = true;
@@ -1885,6 +2029,7 @@ export class PlayerController {
       // owner-only (see hideNativeOverlay).
       const wasOwner = this.isNativeOwner;
       const hadLoaded = this.nativeLoaded || this.nativeLoading;
+      if (this.fullscreen) void this.setFullscreen(false);
       this.hideNativeOverlay();
       this.removeNativeListeners();
       if (wasOwner && hadLoaded) {
@@ -1911,4 +2056,69 @@ export class PlayerController {
     this.video = null;
     this.details = null;
   }
+}
+
+/* ------------------------------------------- fullscreen / UI bridge */
+
+/**
+ * Optional plugin fullscreen surface (setFullscreen + fullscreenChanged
+ * + back), declared locally so this module compiles whether or not
+ * nativePlayer.ts has grown the methods yet. Everything is called
+ * defensively (optional chaining / try-catch): an older plugin simply
+ * gets the bounds override without rotation/system-bar control.
+ */
+export interface FullscreenCapablePlugin {
+  setFullscreen?(options: {
+    enabled: boolean;
+    orientation?: NativeFullscreenOrientation;
+  }): Promise<void>;
+  addListener(
+    event: 'fullscreenChanged',
+    cb: (event: { enabled?: boolean; fullscreen?: boolean }) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    event: 'back',
+    cb: () => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+/*
+ * UI bridge: pages reach playback through stores/services, whose
+ * structural controller view does not (yet) expose seekBy/fullscreen.
+ * The most recently attached/loaded controller registers itself here
+ * (same last-load-wins rule as services), so WatchPage can drive
+ * controller.seekBy / setFullscreen without a services change.
+ */
+let activePlayerController: PlayerController | null = null;
+let fullscreenOwner: PlayerController | null = null;
+const fullscreenChangeListeners = new Set<(enabled: boolean) => void>();
+
+/** Skip the active player by ±seconds via controller.seekBy. */
+export function seekByActivePlayer(deltaSec: number): boolean {
+  if (!activePlayerController) return false;
+  activePlayerController.seekBy(deltaSec);
+  return true;
+}
+
+/** Enter/leave native fullscreen on the active controller. */
+export async function setActivePlayerFullscreen(
+  enabled: boolean,
+  orientation?: NativeFullscreenOrientation,
+): Promise<boolean> {
+  if (!activePlayerController) return false;
+  await activePlayerController.setFullscreen(enabled, orientation);
+  return true;
+}
+
+export function activePlayerFullscreen(): boolean {
+  return activePlayerController?.isFullscreen ?? false;
+}
+
+/** Observe native fullscreen changes (incl. system back). Returns an
+ *  unsubscribe function. */
+export function onPlaybackFullscreenChange(
+  cb: (enabled: boolean) => void,
+): () => void {
+  fullscreenChangeListeners.add(cb);
+  return () => { fullscreenChangeListeners.delete(cb); };
 }

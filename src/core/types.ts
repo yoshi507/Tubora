@@ -5,6 +5,19 @@ export interface VideoSummary { id: string; title: string; channelId: string; ch
   /** Source video dimensions when a route reports them (Shorts feed
    *  prefers genuinely vertical items; absent = aspect unknown). */
   width?: number; height?: number; }
+
+/**
+ * Card-sized thumbnail: rewrite maxres/sd/hq720 variants to hqdefault on
+ * ANY host (Invidious/Piped proxies serve the same ytimg paths under
+ * their own hosts, so a host-scoped rewrite misses them). maxres is
+ * ~10x the bytes of hq for a ~330px card. Non-thumbnail URLs unchanged.
+ */
+export function cardThumbnailUrl(url: string): string {
+  if (!url) return url;
+  return url.replace(/\/(?:maxresdefault|sddefault|hq720)(\.jpg)(?=[?#]|$)/i,
+    '/hqdefault$1');
+}
+
 export interface ChannelSummary { id: string; name: string; avatar: string; subscriberText?: string; subscriberCount?: number; description?: string; }
 /** Route/client that minted a stream URL. URLs can be bound to the client
  *  (and network) that minted them, so playback must know which route each
@@ -104,4 +117,4 @@ export interface HistoryEntry { videoId: string; title: string; channelName: str
 export interface Profile { id: string; name: string; avatarColor: string; }
 export type GlassMode = 'full' | 'reduced' | 'off';
 export interface AppSettings { glassMode: GlassMode; theme: 'dark' | 'light' | 'system'; accent: string; proxyUrl: string; invidiousInstances: string[]; pipedInstances: string[]; sponsorBlock: boolean; deArrow: boolean; audioOnlyDefault: boolean; largerText: boolean; reduceMotion: boolean; syncCategories: Record<string, boolean>; interests: string[]; onboardingDone: boolean; stunUrl: string; turnUrl: string; turnUsername: string; turnCredential: string; }
-export const defaultSettings: AppSettings = { glassMode: 'full', theme: 'dark', accent: '#2f7bff', proxyUrl: '', invidiousInstances: ['https://yt.chocolatemoo53.com','https://inv.nadeko.net','https://invidious.nerdvpn.de'], pipedInstances: ['https://pipedapi.ducks.party','https://pipedapi.kavin.rocks'], sponsorBlock: true, deArrow: true, audioOnlyDefault: false, largerText: false, reduceMotion: false, syncCategories: { subscriptions: true, playlists: true, history: true, settings: false }, interests: [], onboardingDone: false, stunUrl: '', turnUrl: '', turnUsername: '', turnCredential: '' };
+export const defaultSettings: AppSettings = { glassMode: 'full', theme: 'dark', accent: '#2f7bff', proxyUrl: '', invidiousInstances: ['https://yt.chocolatemoo53.com'], pipedInstances: ['https://pipedapi.ducks.party'], sponsorBlock: true, deArrow: true, audioOnlyDefault: false, largerText: false, reduceMotion: false, syncCategories: { subscriptions: true, playlists: true, history: true, settings: false }, interests: [], onboardingDone: false, stunUrl: '', turnUrl: '', turnUsername: '', turnCredential: '' };

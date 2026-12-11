@@ -10,7 +10,7 @@
  *  - '@/core/sync':       SyncEngine, encodePairingPayload, decodePairingPayload
  *  - '@/core/downloads':  DownloadManager
  */
-import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type CommentPage, type CommentSort, type VideoDetails, type VideoSummary } from '@/core/types';
+import { cardThumbnailUrl, defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type CommentPage, type CommentSort, type VideoDetails, type VideoSummary } from '@/core/types';
 import { formatRouteAttempt, formatRouteAttempts } from '@/core/extraction/routeFormat';
 import { getActivePinia } from 'pinia';
 import { isNativePlayerAvailable } from '@/core/playback/nativePlayer';
@@ -20,7 +20,20 @@ export { formatRouteAttempt, formatRouteAttempts };
 
 /* main.ts registers the live settings getter (avoids a store import cycle). */
 let settingsProvider: () => AppSettings = () => defaultSettings;
-export function registerSettingsProvider(fn: () => AppSettings): void { settingsProvider = fn; }
+export function registerSettingsProvider(fn: () => AppSettings): void {
+  settingsProvider = fn;
+  // Prewarm the InnerTube session at startup: cold Innertube.create
+  // measured ~5.6s, which otherwise lands on the first search/watch.
+  // Fire-and-forget; extraction() is cached for later svc calls.
+  void extraction().then((ex) => {
+    try {
+      const prewarm = ex?.prewarmSession;
+      if (typeof prewarm === 'function') {
+        void (prewarm as () => Promise<unknown>).call(ex).catch(() => undefined);
+      }
+    } catch { /* prewarm is best-effort */ }
+  }).catch(() => undefined);
+}
 const kvStore = {
   async get(key: string) { try { return localStorage.getItem(key); } catch { return null; } },
   async set(key: string, value: string) { try { localStorage.setItem(key, value); } catch { /* ignore */ } },
@@ -62,6 +75,12 @@ export interface ExtractionLike {
   getCommentReplies(videoId: string, continuation: string): Promise<unknown>;
   getTrending(): Promise<unknown>;
   getSubscriptionFeed(channelIds: string[]): Promise<unknown>;
+  /** Background-enrichment merge notifications (pot/HLS landing late). */
+  onVideoEnriched?(listener: (details: VideoDetails) => void): () => void;
+  enrichmentPending?(id: string): boolean;
+  /** Candidate-exhaustion re-resolve (join enrichment / force ladder). */
+  refreshCandidates?(id: string): Promise<unknown>;
+  prewarmSession?(): Promise<void>;
 }
 export interface SearchFilters { type?: 'all' | 'video' | 'channel' | 'playlist'; sort?: 'relevance' | 'date' | 'views'; duration?: 'any' | 'short' | 'medium' | 'long'; }
 export interface SearchResult { videos: VideoSummary[]; channels: ChannelSummary[]; }
@@ -124,7 +143,10 @@ export function toVideo(v: unknown): VideoSummary | null {
     id, title: String(r.title ?? 'Untitled'),
     channelId: String(r.channelId ?? asRecord(r.channel).id ?? ''),
     channelName: String(r.channelName ?? asRecord(r.channel).name ?? ''),
-    thumbnail: String(r.thumbnail ?? r.thumbnailUrl ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`),
+    // hq over maxres/sd on any host (proxied ytimg paths included):
+    // cards never need 1280px, and maxres is ~10x the bytes.
+    thumbnail: cardThumbnailUrl(
+      String(r.thumbnail ?? r.thumbnailUrl ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`)),
     durationSec: typeof r.durationSec === 'number' ? r.durationSec : undefined,
     viewCount: typeof r.viewCount === 'number' ? r.viewCount : undefined,
     publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined,
@@ -172,14 +194,14 @@ export interface SvcVideoOptions {
    *  retries must use this: cached URLs may be expired or bound to a
    *  network/client that is now answering 403. */
   force?: boolean;
+  /** Fired when background enrichment (pot/HLS, DeArrow title) lands
+   *  after svcVideo already returned ladder details. The returned
+   *  details object is also mutated in place with the merge. */
+  onEnriched?: (details: VideoDetails) => void;
 }
-export async function svcVideo(
-  id: string, opts: SvcVideoOptions = {},
-): Promise<VideoDetails> {
-  const raw = asRecord(await call(await extraction(), ['getVideo', 'video'],
-    opts.force ? [id, { force: true }] : [id]));
+function toDetails(raw: AnyRecord): VideoDetails | null {
   const base = toVideo(raw);
-  if (!base) throw new ServiceUnavailableError('Video details');
+  if (!base) return null;
   return { ...base, description: String(raw.description ?? ''),
     likeCount: typeof raw.likeCount === 'number' ? raw.likeCount : undefined,
     formats: Array.isArray(raw.formats) ? (raw.formats as VideoDetails['formats']) : [],
@@ -189,6 +211,88 @@ export async function svcVideo(
       ? (raw.manifests as VideoDetails['manifests']) : undefined,
     captions: Array.isArray(raw.captions) ? (raw.captions as VideoDetails['captions']) : [],
     related: toVideos(raw.related ?? raw.relatedVideos ?? []) };
+}
+export async function svcVideo(
+  id: string, opts: SvcVideoOptions = {},
+): Promise<VideoDetails> {
+  const ex = await extraction();
+  // Subscribe before resolving so a fast enrichment merge cannot slip
+  // between getVideo returning and the listener registering.
+  let buffered: VideoDetails | null = null;
+  let live: VideoDetails | null = null;
+  let off: (() => void) | null = null;
+  const onEnriched = ex?.onVideoEnriched;
+  if (typeof onEnriched === 'function') {
+    try {
+      off = (onEnriched as (
+        fn: (d: VideoDetails) => void,
+      ) => () => void).call(ex, (enriched) => {
+        if (enriched.id !== id) return;
+        const normalised = toDetails(enriched as unknown as AnyRecord);
+        if (!normalised) return;
+        if (live) {
+          Object.assign(live, normalised);
+          opts.onEnriched?.(live);
+          off?.();
+        } else {
+          buffered = normalised;
+        }
+      });
+    } catch { off = null; }
+  }
+  try {
+    const raw = asRecord(await call(ex, ['getVideo', 'video'],
+      opts.force ? [id, { force: true }] : [id]));
+    const details = toDetails(raw);
+    if (!details) throw new ServiceUnavailableError('Video details');
+    live = details;
+    if (buffered) {
+      Object.assign(details, buffered);
+      opts.onEnriched?.(details);
+      off?.();
+    } else if (typeof ex?.enrichmentPending === 'function'
+      && !(ex.enrichmentPending as (v: string) => boolean).call(ex, id)) {
+      off?.(); // nothing in flight: enrichment already landed / not needed
+    }
+    return details;
+  } catch (err) {
+    off?.();
+    throw err;
+  }
+}
+/**
+ * Playback candidate-exhaustion re-resolve: joins in-flight background
+ * enrichment (the pot/HLS route may be about to land) or forces a
+ * fresh ladder resolve. Used by attachPlayer's one retry; also
+ * available to pages for a manual retry button.
+ */
+export async function svcRefreshCandidates(id: string): Promise<VideoDetails> {
+  const ex = await extraction();
+  if (ex && typeof ex.refreshCandidates === 'function') {
+    const details = toDetails(asRecord(
+      await call(ex, ['refreshCandidates'], [id])));
+    if (details) return details;
+  }
+  return svcVideo(id, { force: true });
+}
+/** Subscribe to background-enrichment merges for any video. */
+export function svcOnVideoEnriched(
+  listener: (details: VideoDetails) => void,
+): () => void {
+  let off: (() => void) | null = null;
+  let cancelled = false;
+  void extraction().then((ex) => {
+    if (cancelled || typeof ex?.onVideoEnriched !== 'function') return;
+    try {
+      off = (ex.onVideoEnriched as (
+        fn: (d: VideoDetails) => void,
+      ) => () => void).call(ex, (enriched) => {
+        const normalised = toDetails(enriched as unknown as AnyRecord);
+        if (normalised) listener(normalised);
+      });
+    } catch { /* extraction unavailable */ }
+  }).catch(() => undefined);
+  return () => { cancelled = true; off?.(); };
 }
 export async function svcChannel(id: string): Promise<ChannelPage> {
   const svc = await extraction();
@@ -300,6 +404,8 @@ interface ControllerLike {
   attach(el: HTMLVideoElement): Promise<void>;
   load(details: VideoDetails, opts: Record<string, unknown>): Promise<void>;
   setSkipCategories(categories: string[], enabled: boolean): void;
+  /** Apply SponsorBlock segments fetched after load() started. */
+  setSponsorSegments?(segments: unknown): void;
   play(): Promise<void>;
   pause(): void;
   seek(sec: number): void;
@@ -487,25 +593,66 @@ export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, 
     // native hides its overlay and the new load supersedes playback).
     try { superseded.controller.detach(); } catch { /* ignore */ }
   }
+  // SponsorBlock fetches in parallel with attach/load and applies
+  // late via setSponsorSegments: it must never block playback start
+  // (fetch itself is capped at 1.5s in extraction).
+  let sponsorSegments: unknown;
+  let sponsorDone = false;
+  let sponsorApplied = false;
+  let loadStarted = false;
+  if (settings.sponsorBlock) {
+    void (async () => {
+      try {
+        const ex = await extraction();
+        if (!ex || typeof ex.getSponsorSegments !== 'function') return;
+        sponsorSegments = await call(ex, ['getSponsorSegments'], [details.id]);
+        sponsorDone = true;
+        if (loadStarted && !sponsorApplied && isCurrent()
+          && typeof controller.setSponsorSegments === 'function') {
+          controller.setSponsorSegments(sponsorSegments);
+          sponsorApplied = true;
+        }
+      } catch { /* segments are best-effort */ }
+    })();
+  }
+  const loadWith = async (d: VideoDetails): Promise<void> => {
+    loadStarted = true;
+    sponsorApplied = sponsorDone;
+    await controller.load(d, {
+      audioOnly,
+      sponsorSegments: sponsorDone ? sponsorSegments : undefined,
+      startAtSec: opts.startAtSec,
+      autoplay: opts.autoplay,
+      loop: opts.loop,
+    });
+  };
   try {
     await controller.attach(el);
     controller.setSkipCategories(
       ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview', 'music_offtopic'],
       settings.sponsorBlock);
-    let sponsorSegments: unknown;
-    if (settings.sponsorBlock) {
-      const ex = await extraction();
-      if (ex && typeof ex.getSponsorSegments === 'function') {
-        try { sponsorSegments = await call(ex, ['getSponsorSegments'], [details.id]); } catch { sponsorSegments = undefined; }
-      }
+    try {
+      await loadWith(details);
+    } catch (loadErr) {
+      // Candidate exhaustion: re-resolve once (joining background
+      // enrichment first — the pot/HLS route may land there — else a
+      // forced ladder remint) and retry only if it produced candidate
+      // URLs playback has not already tried.
+      if (!isCurrent()) throw loadErr;
+      const tried = new Set([
+        ...details.formats.map((f) => f.url),
+        ...(details.manifests ?? []).map((m) => m.url),
+      ]);
+      const refreshed = await svcRefreshCandidates(details.id)
+        .catch(() => null);
+      const hasNew = refreshed && [
+        ...refreshed.formats.map((f) => f.url),
+        ...(refreshed.manifests ?? []).map((m) => m.url),
+      ].some((url) => !tried.has(url));
+      if (!refreshed || !hasNew || !isCurrent()) throw loadErr;
+      Object.assign(details, refreshed);
+      await loadWith(refreshed);
     }
-    await controller.load(details, {
-      audioOnly,
-      sponsorSegments,
-      startAtSec: opts.startAtSec,
-      autoplay: opts.autoplay,
-      loop: opts.loop,
-    });
     entry.loaded = true;
     return true;
   } catch {

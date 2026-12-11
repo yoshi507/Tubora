@@ -18,7 +18,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import type {
   StreamFormat, StreamManifest, StreamSource, VideoDetails,
 } from '@/core/types';
-import { urlHasPotToken } from '@/core/types';
+import { cardThumbnailUrl, urlHasPotToken } from '@/core/types';
 
 export { urlHasPotToken };
 
@@ -856,7 +856,10 @@ export function toNativeLoadOptions(
     options.startPositionMs = Math.round(opts.startPositionMs);
   }
   if (details.channelName?.trim()) options.artist = details.channelName;
-  if (details.thumbnail?.trim()) options.artworkUrl = details.thumbnail;
+  // Notification artwork is small: hq, never maxres (~10x bytes).
+  if (details.thumbnail?.trim()) {
+    options.artworkUrl = cardThumbnailUrl(details.thumbnail);
+  }
   return options;
 }
 

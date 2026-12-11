@@ -28,6 +28,12 @@ const error = ref<unknown>(null);
 const searched = ref(false);
 const filters = ref<Required<SearchFilters>>({ type: 'all', sort: 'relevance', duration: 'any' });
 const inputEl = ref<HTMLInputElement | null>(null);
+/* Render cap: painting hundreds of cards at once janks the WebView;
+   show the first 30 and let the user expand in place. */
+const SEARCH_RENDER_CAP = 30;
+const renderLimit = ref(SEARCH_RENDER_CAP);
+const visibleVideos = computed(() => videos.value.slice(0, renderLimit.value));
+const visibleChannels = computed(() => channels.value.slice(0, renderLimit.value));
 
 /* ------------------------- suggestions panel ------------------------- */
 const panelOpen = ref(false);
@@ -124,6 +130,7 @@ let runToken = 0;
 async function run() {
   const q = query.value.trim();
   if (!q) return;
+  renderLimit.value = SEARCH_RENDER_CAP;
   const token = ++runToken;
   searched.value = true;
   error.value = null;
@@ -323,11 +330,18 @@ onMounted(() => {
         </h2>
         <div class="grid chan-grid">
           <ChannelCard
-            v-for="c in channels"
+            v-for="c in visibleChannels"
             :key="c.id"
             :channel="c"
           />
         </div>
+        <button
+          v-if="channels.length > renderLimit && !videos.length"
+          class="btn btn-ghost show-more"
+          @click="renderLimit += SEARCH_RENDER_CAP"
+        >
+          Show more
+        </button>
       </template>
       <template v-if="videos.length && filters.type !== 'channel'">
         <h2 class="section-title">
@@ -335,11 +349,18 @@ onMounted(() => {
         </h2>
         <div class="grid">
           <VideoCard
-            v-for="v in videos"
+            v-for="v in visibleVideos"
             :key="v.id"
             :video="v"
           />
         </div>
+        <button
+          v-if="videos.length > renderLimit || channels.length > renderLimit"
+          class="btn btn-ghost show-more"
+          @click="renderLimit += SEARCH_RENDER_CAP"
+        >
+          Show more
+        </button>
       </template>
       <EmptyState
         v-if="!videos.length && !channels.length"
@@ -357,6 +378,7 @@ onMounted(() => {
   </div>
 </template>
 <style scoped>
+.show-more { margin-top: var(--space-4); }
 .grow { flex: 1; min-width: 200px; } .filters { margin: var(--space-4) 0; }
 .sel { width: auto; } .chan-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
 .search-form { align-items: flex-start; }

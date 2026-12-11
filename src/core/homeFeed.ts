@@ -181,7 +181,7 @@ export function cardThumbnail(url: string, layout: 'card' | 'row' = 'card'): str
   if (!url) return url;
   const wanted = layout === 'row' ? 'mqdefault' : 'hqdefault';
   return url.replace(
-    /(i\.ytimg\.com\/vi\/[^/]+\/)(?:maxresdefault|sddefault|hq720)(\.jpg)/,
+    /(\/vi\/[^/]+\/)(?:maxresdefault|sddefault|hq720)(\.jpg)/,
     `$1${wanted}$2`,
   );
 }

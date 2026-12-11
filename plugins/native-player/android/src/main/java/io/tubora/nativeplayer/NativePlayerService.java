@@ -23,6 +23,7 @@ import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
@@ -280,6 +281,20 @@ public class NativePlayerService extends Service {
         @Override
         public void onPlayerError(PlaybackException error) {
             failCurrentCandidate(describeError(error));
+        }
+
+        @Override
+        public void onRenderedFirstFrame() {
+            // JS uses this to drop posters/spinners only once real
+            // pixels are on screen (READY can precede first frame).
+            VideoSize size =
+                player != null ? player.getVideoSize() : null;
+            TuboraNativePlayerPlugin.dispatchFirstFrame(
+                candidateIndex,
+                player != null
+                    ? Math.max(0, player.getCurrentPosition()) : 0,
+                size != null ? size.width : 0,
+                size != null ? size.height : 0);
         }
 
         @Override

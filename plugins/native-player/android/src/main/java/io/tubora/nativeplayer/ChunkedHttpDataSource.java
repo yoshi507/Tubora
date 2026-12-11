@@ -48,6 +48,20 @@ import java.util.regex.Pattern;
  * - Errors: any other upstream failure (403 included) propagates
  *   immediately and sticks — no reopen loop — so the candidate
  *   fallthrough in {@link NativePlayerService} moves to the next route.
+ * - Alignment: every HTTP chunk response is verified before any byte
+ *   is delivered. A Content-Range whose start differs from the
+ *   requested position (or that is malformed / past the total) throws
+ *   — delivering those bytes would feed the extractor misaligned data
+ *   (parser "atom" errors). A response with no Content-Range to a
+ *   position&gt;0 request is treated as a 200 full body: the upstream
+ *   DefaultHttpDataSource skips {@code position} bytes, which only
+ *   lands correctly if the body really starts at byte 0, so it is
+ *   accepted only when Content-Length equals the independently
+ *   inferred total (googlevideo {@code clen}) and the returned length
+ *   equals {@code min(chunkLength, total - position)}; otherwise it
+ *   throws as a clean candidate failure instead of corrupting the
+ *   stream. {@link #lastChunkDiagnostic()} keeps the most recent
+ *   chunk's request/response facts (no URLs) for error messages.
  * - Transfer listener: one logical transfer per open()/close() pair;
  *   internal chunk reopens do not emit extra transfer events, and the
  *   upstream instances get no listener (no double counting).
@@ -68,8 +82,19 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
     /** Safety bound on the read() reopen loop. */
     private static final int MAX_READ_LOOP_ITERATIONS = 8;
 
-    private static final Pattern CONTENT_RANGE_TOTAL =
-        Pattern.compile("bytes\\s+\\d+-\\d+/(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CONTENT_RANGE =
+        Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)",
+            Pattern.CASE_INSENSITIVE);
+
+    /** Most recent chunk request/response facts, for diagnostics.
+     *  Static: chunk instances are per-candidate/per-track, but the
+     *  failure that matters is whichever chunk last misbehaved.
+     *  Never contains URLs/tokens. */
+    private static volatile String lastChunkDiagnostic = "no chunk opened yet";
+
+    static String lastChunkDiagnostic() {
+        return lastChunkDiagnostic;
+    }
 
     private final DataSource.Factory upstreamFactory;
     private final long chunkSizeBytes;
@@ -125,9 +150,24 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             : Math.min(chunkSizeBytes, requestedLength);
     }
 
-    /** Total resource length from response headers' Content-Range, or
-     *  null when absent or {@code *}. Header names are case-insensitive. */
-    static Long contentRangeTotal(Map<String, List<String>> headers) {
+    /** Parsed Content-Range: {@code bytes start-end/total} with
+     *  {@code total} null for {@code *}. */
+    static final class ContentRange {
+        final long start;
+        final long end;
+        final Long total;
+
+        ContentRange(long start, long end, Long total) {
+            this.start = start;
+            this.end = end;
+            this.total = total;
+        }
+    }
+
+    /** Raw Content-Range header value, or null when absent. */
+    private static String contentRangeHeader(
+        Map<String, List<String>> headers
+    ) {
         if (headers == null) {
             return null;
         }
@@ -138,20 +178,53 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
                 continue;
             }
             for (String value : entry.getValue()) {
-                if (value == null) {
-                    continue;
-                }
-                Matcher matcher = CONTENT_RANGE_TOTAL.matcher(value.trim());
-                if (matcher.matches()) {
-                    try {
-                        return Long.parseLong(matcher.group(1));
-                    } catch (NumberFormatException ignored) {
-                        return null;
-                    }
+                if (value != null && !value.trim().isEmpty()) {
+                    return value.trim();
                 }
             }
         }
         return null;
+    }
+
+    /** Parse a Content-Range header value; null when malformed. */
+    static ContentRange parseContentRange(String value) {
+        if (value == null) {
+            return null;
+        }
+        Matcher matcher = CONTENT_RANGE.matcher(value.trim());
+        if (!matcher.matches()) {
+            return null;
+        }
+        try {
+            long start = Long.parseLong(matcher.group(1));
+            long end = Long.parseLong(matcher.group(2));
+            Long total = "*".equals(matcher.group(3))
+                ? null : Long.parseLong(matcher.group(3));
+            return new ContentRange(start, end, total);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    /** Total resource length from response headers' Content-Range, or
+     *  null when absent or {@code *}. Header names are case-insensitive. */
+    static Long contentRangeTotal(Map<String, List<String>> headers) {
+        ContentRange range = parseContentRange(contentRangeHeader(headers));
+        return range != null ? range.total : null;
+    }
+
+    /** googlevideo {@code clen} query param (independent total), or null. */
+    private Long clenTotal() {
+        if (spec == null || spec.uri == null) {
+            return null;
+        }
+        try {
+            String clen = spec.uri.getQueryParameter("clen");
+            return clen != null ? Long.parseLong(clen) : null;
+        } catch (RuntimeException ignored) {
+            // Opaque URI / non-numeric clen: no inference.
+            return null;
+        }
     }
 
     // ---- DataSource ------------------------------------------------------------
@@ -331,6 +404,8 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         try {
             returned = upstream.open(chunkSpec);
         } catch (HttpDataSource.InvalidResponseCodeException e) {
+            lastChunkDiagnostic = "chunk pos=" + position
+                + " len=" + chunkLength + " http=" + e.responseCode;
             closeUpstreamQuietly();
             if (!initial && e.responseCode == 416) {
                 // Range starts at/past EOF (unknown total, exact chunk
@@ -342,6 +417,9 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
             }
             throw e;
         } catch (IOException | RuntimeException e) {
+            lastChunkDiagnostic = "chunk pos=" + position
+                + " len=" + chunkLength + " open failed: "
+                + e.getClass().getSimpleName();
             closeUpstreamQuietly();
             throw e;
         }
@@ -358,6 +436,21 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         String scheme = spec != null && spec.uri != null
             ? spec.uri.getScheme() : null;
         boolean httpScheme = "http".equals(scheme) || "https".equals(scheme);
+        if (httpScheme) {
+            // Verify alignment before a single byte is delivered; a
+            // mismatch throws and the candidate falls through cleanly
+            // instead of feeding the extractor shifted bytes.
+            try {
+                validateChunkAlignment(chunkLength, returned);
+            } catch (IOException e) {
+                closeUpstreamQuietly();
+                throw e;
+            }
+        } else {
+            lastChunkDiagnostic = "chunk pos=" + position
+                + " len=" + chunkLength + " returned=" + returned
+                + " scheme=" + scheme;
+        }
         if (!httpScheme && returned >= 0 && returned <= chunkLength) {
             if (initial) {
                 logicalRemaining = returned;
@@ -373,7 +466,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         // by EOF. Only an inferred total distinguishes them; without
         // one, keep the requested/unknown logical length and let the
         // next reopen discover EOF (416/empty) if that is what it was.
-        Long inferred = inferredRemaining(chunkLength, returned);
+        Long inferred = inferredRemaining(returned);
         if (initial && logicalRemaining == C.LENGTH_UNSET) {
             if (spec.length >= 0) {
                 logicalRemaining = inferred != null
@@ -391,32 +484,106 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
     }
 
     /**
-     * Remaining length inferred from the just-opened chunk, or null:
-     * Content-Range total, else a full-body Content-Length larger than
-     * the bounded request (range ignored, 200), else the googlevideo
-     * {@code clen} query param. Inferences smaller than the chunk just
-     * served are stale and ignored.
+     * Verify the just-opened HTTP chunk really starts at
+     * {@link #position}; throw {@link IOException} (clean candidate
+     * failure) on any doubt. Also caps {@link #chunkRemaining} to the
+     * actual Content-Range length when the server served a shorter
+     * range than requested, so the next chunk reopens cleanly instead
+     * of hitting a premature EOF. Records
+     * {@link #lastChunkDiagnostic} either way.
      */
-    private Long inferredRemaining(long chunkLength, long returned) {
+    private void validateChunkAlignment(long chunkLength, long returned)
+        throws IOException {
+        Map<String, List<String>> headers = upstream != null
+            ? upstream.getResponseHeaders()
+            : null;
+        String rawRange = contentRangeHeader(headers);
+        Long contentLength = headers != null
+            ? headerLong(headers, "Content-Length") : null;
+        Long clen = clenTotal();
+        String diagnostic = "chunk pos=" + position
+            + " len=" + chunkLength
+            + " returned=" + returned
+            + " contentRange=" + (rawRange != null ? rawRange : "none")
+            + " contentLength=" + contentLength
+            + " clen=" + clen;
+        lastChunkDiagnostic = diagnostic;
+        if (rawRange != null) {
+            ContentRange range = parseContentRange(rawRange);
+            if (range == null) {
+                throw new IOException(
+                    "Chunk misalignment at byte " + position
+                        + ": malformed Content-Range '" + rawRange + "'");
+            }
+            if (range.start != position) {
+                throw new IOException(
+                    "Chunk misalignment at byte " + position
+                        + ": Content-Range start " + range.start
+                        + " != requested " + position
+                        + " (" + diagnostic + ")");
+            }
+            if (range.end < range.start
+                || (range.total != null
+                    && (range.end >= range.total
+                        || range.total <= position))) {
+                throw new IOException(
+                    "Chunk misalignment at byte " + position
+                        + ": impossible Content-Range '" + rawRange + "'");
+            }
+            long rangeLength = range.end - range.start + 1;
+            if (rangeLength < chunkRemaining) {
+                chunkRemaining = rangeLength;
+            }
+            return;
+        }
+        // No Content-Range: a 206 must carry one, so this is a 200
+        // full body (range ignored). At position 0 that is aligned by
+        // definition. Beyond 0 the upstream DefaultHttpDataSource has
+        // already skipped `position` bytes, which is only correct if
+        // the body truly starts at byte 0 — accept solely when that
+        // is provable: Content-Length equals the independently
+        // inferred total (clen) and the returned length is exactly
+        // what remains of that total, capped by the chunk request.
+        // Anything else (including no clen to check against) may be a
+        // body that actually starts at `position`, where the skip
+        // landed mid-stream: fail the candidate, never deliver it.
+        if (position == 0 || returned == 0) {
+            return;
+        }
+        long expectedReturned = clen != null
+            ? Math.min(chunkLength, clen - position)
+            : -1;
+        if (clen == null || contentLength == null
+            || contentLength.longValue() != clen.longValue()
+            || returned != expectedReturned) {
+            throw new IOException(
+                "Chunk misalignment at byte " + position
+                    + ": 200 response without Content-Range cannot be"
+                    + " verified against total (expected returned="
+                    + expectedReturned + ", " + diagnostic + ")");
+        }
+    }
+
+    /**
+     * Remaining length inferred from the just-opened chunk, or null:
+     * Content-Range total, else the googlevideo {@code clen} query
+     * param, else — only when there is no Content-Range, i.e. a 200
+     * full body — Content-Length (the whole resource). A 206
+     * Content-Length is just the range length, never the total.
+     * Inferences smaller than the chunk just served are stale and
+     * ignored.
+     */
+    private Long inferredRemaining(long returned) {
         Map<String, List<String>> headers = upstream != null
             ? upstream.getResponseHeaders()
             : null;
         Long total = contentRangeTotal(headers);
-        if (total == null && headers != null) {
-            Long contentLength = headerLong(headers, "Content-Length");
-            if (contentLength != null && contentLength > chunkLength) {
-                total = contentLength;
-            }
+        if (total == null) {
+            total = clenTotal();
         }
-        if (total == null && spec != null && spec.uri != null) {
-            try {
-                String clen = spec.uri.getQueryParameter("clen");
-                if (clen != null) {
-                    total = Long.parseLong(clen);
-                }
-            } catch (RuntimeException ignored) {
-                // Opaque URI / non-numeric clen: no inference.
-            }
+        if (total == null && headers != null
+            && contentRangeHeader(headers) == null) {
+            total = headerLong(headers, "Content-Length");
         }
         if (total == null) {
             return null;

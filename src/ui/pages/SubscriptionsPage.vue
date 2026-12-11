@@ -18,6 +18,17 @@ const loading = ref(false);
 const error = ref<unknown>(null);
 const live = computed(() => latest.value.filter((v) => v.isLive));
 const videos = computed(() => latest.value.filter((v) => !v.isLive));
+/* Render cap (perf): first 48 cards, expand in place. */
+const SUBS_RENDER_CAP = 48;
+const renderLimit = ref(SUBS_RENDER_CAP);
+const visibleVideos = computed(() => videos.value.slice(0, renderLimit.value));
+const visibleLive = computed(() => live.value.slice(0, renderLimit.value));
+const visibleChannels = computed(
+  () => library.subscriptions.slice(0, renderLimit.value));
+function setTab(t: typeof tab.value) {
+  tab.value = t;
+  renderLimit.value = SUBS_RENDER_CAP;
+}
 
 async function load() {
   if (!library.subscriptions.length) return;
@@ -61,7 +72,7 @@ onMounted(load);
           role="tab"
           :aria-selected="tab === t"
           :aria-pressed="tab === t"
-          @click="tab = t"
+          @click="setTab(t)"
         >
           {{ t === 'latest' ? 'Latest' : t === 'channels' ? `Channels (${library.subscriptions.length})` : t === 'live' ? `Live${live.length ? ` (${live.length})` : ''}` : 'Posts' }}
         </button>
@@ -77,7 +88,7 @@ onMounted(load);
         class="grid"
       >
         <VideoCard
-          v-for="v in videos"
+          v-for="v in visibleVideos"
           :key="v.id"
           :video="v"
         />
@@ -92,7 +103,7 @@ onMounted(load);
         class="grid chan-grid"
       >
         <ChannelCard
-          v-for="c in library.subscriptions"
+          v-for="c in visibleChannels"
           :key="c.id"
           :channel="c"
         />
@@ -102,7 +113,7 @@ onMounted(load);
         class="grid"
       >
         <VideoCard
-          v-for="v in live"
+          v-for="v in visibleLive"
           :key="v.id"
           :video="v"
         />
@@ -112,8 +123,17 @@ onMounted(load);
           body="When a channel you follow goes live, it will appear here."
         />
       </div>
+      <button
+        v-if="!loading && !error && ((tab === 'latest' && videos.length > renderLimit)
+          || (tab === 'live' && live.length > renderLimit)
+          || (tab === 'channels' && library.subscriptions.length > renderLimit))"
+        class="btn btn-ghost show-more"
+        @click="renderLimit += SUBS_RENDER_CAP"
+      >
+        Show more
+      </button>
       <EmptyState
-        v-else
+        v-else-if="tab === 'posts'"
         title="Community posts"
         icon="edit"
         body="Posts from your channels will appear here once the extraction route returns them for your subscriptions."
@@ -123,5 +143,6 @@ onMounted(load);
 </template>
 <style scoped>
 .tabs { margin-bottom: var(--space-5); max-width: 100%; overflow-x: auto; }
+.show-more { margin-top: var(--space-4); }
 .chan-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); }
 </style>

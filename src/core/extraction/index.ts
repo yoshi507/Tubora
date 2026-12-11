@@ -3,7 +3,11 @@
  *
  * Route ladder: local InnerTube (youtubei.js, rotating clients) ->
  * Invidious instances -> Piped instances, with health scoring, per-route
- * timeouts, backoff+jitter between routes and a circuit breaker per route.
+ * timeouts, overall op deadlines and a circuit breaker per route. No
+ * backoff sleeps on the user-facing ladder (they only added latency);
+ * search/trending hedge Invidious against local after a short head start.
+ * Video enrichment (pot/HLS top-up) runs in the background past a short
+ * grace window so watch render / playback start never wait on it.
  *
  * Route list hygiene: the user's configured instances are tried first, then
  * built-in known-good defaults are appended (de-duplicated) so a stored list
@@ -39,9 +43,9 @@ import type {
   CommentSort, StreamFormat, StreamManifest, StreamSource, VideoDetails,
   VideoSummary,
 } from '@/core/types';
-import { urlHasPotToken } from '@/core/types';
+import { cardThumbnailUrl, urlHasPotToken } from '@/core/types';
 
-export { urlHasPotToken };
+export { cardThumbnailUrl, urlHasPotToken };
 import { dedupeComments } from '@/core/comments';
 
 /* ------------------------------------------------------------------ types */
@@ -167,21 +171,32 @@ export function parseCountText(text: string | undefined): number | undefined {
 /**
  * Known-good fallbacks appended after the user's instances (verified live
  * 2026-12-11: yt.chocolatemoo53.com has API+CORS enabled and answers
- * search/trending; pipedapi.ducks.party answers search, while the previous
- * defaults inv.nadeko.net / invidious.nerdvpn.de have their APIs disabled
- * and pipedapi.kavin.rocks was down). The older instances stay in the list
- * after the working ones in case they recover. These live here, not in
- * settings defaults, so already-stored settings benefit too.
+ * search/trending; pipedapi.ducks.party answers search). These live here,
+ * not only in settings defaults, so already-stored settings benefit too.
  */
 export const BUILTIN_INVIDIOUS_INSTANCES = [
   'https://yt.chocolatemoo53.com',
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
 ] as const;
 export const BUILTIN_PIPED_INSTANCES = [
   'https://pipedapi.ducks.party',
-  'https://pipedapi.kavin.rocks',
 ] as const;
+/**
+ * Former defaults removed in v0.2.0: inv.nadeko.net and
+ * invidious.nerdvpn.de have their APIs disabled ("Endpoint disabled")
+ * and pipedapi.kavin.rocks was down, yet stored settings kept retrying
+ * them on every ladder run. mergeInstances filters these hosts out
+ * wherever they appear (stored defaults included) so they cost zero
+ * requests; discovery results are filtered the same way.
+ */
+export const DEAD_INSTANCE_HOSTS = [
+  'inv.nadeko.net', 'invidious.nerdvpn.de', 'pipedapi.kavin.rocks',
+] as const;
+function isDeadInstance(instance: string): boolean {
+  try {
+    return (DEAD_INSTANCE_HOSTS as readonly string[])
+      .includes(new URL(instance).host.toLowerCase());
+  } catch { return false; }
+}
 
 function normaliseInstance(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -211,7 +226,7 @@ export function mergeInstances(
   for (const raw of [...(userInstances ?? []), ...builtinInstances, ...discoveredInstances]) {
     const instance = normaliseInstance(raw ?? '');
     const key = instance.toLowerCase();
-    if (!instance || seen.has(key)) continue;
+    if (!instance || seen.has(key) || isDeadInstance(instance)) continue;
     seen.add(key);
     out.push(instance);
   }
@@ -580,9 +595,13 @@ function absUrl(url: string, base?: string): string {
 }
 function invThumb(v: AnyRec, base?: string): string {
   const thumbs = Array.isArray(v.videoThumbnails) ? v.videoThumbnails : [];
-  const best = thumbs.find((t: AnyRec) => t.quality === 'maxresdefault')
-    ?? thumbs.find((t: AnyRec) => t.quality === 'high') ?? thumbs[0];
-  return absUrl(str(best?.url), base)
+  // hq ('high', 480px) over maxres (1280px, ~10x bytes) for cards;
+  // cardThumbnailUrl also rewrites a maxres/sd URL on any host.
+  const best = thumbs.find((t: AnyRec) => t.quality === 'high')
+    ?? thumbs.find((t: AnyRec) => t.quality === 'medium')
+    ?? thumbs.find((t: AnyRec) => t.quality !== 'maxresdefault')
+    ?? thumbs[0];
+  return cardThumbnailUrl(absUrl(str(best?.url), base))
     || (v.videoId ? `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg` : '');
 }
 export function parseInvidiousSummary(raw: unknown, base?: string): VideoSummary | null {
@@ -798,7 +817,7 @@ export function parsePipedSummary(raw: unknown): VideoSummary | null {
     id, title: str(v.title) || 'Untitled',
     channelId: pipedIdFromUrl(str(v.uploaderUrl)),
     channelName: str(v.uploaderName) || str(v.uploader),
-    thumbnail: str(v.thumbnail),
+    thumbnail: cardThumbnailUrl(str(v.thumbnail)),
     durationSec: num(v.duration) !== undefined && (v.duration as number) >= 0
       ? num(v.duration) : undefined,
     viewCount: num(v.views),
@@ -834,7 +853,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
     id: videoId, title: str(v.title) || 'Untitled',
     channelId: pipedIdFromUrl(str(v.uploaderUrl)),
     channelName: str(v.uploader),
-    thumbnail: str(v.thumbnailUrl)
+    thumbnail: cardThumbnailUrl(str(v.thumbnailUrl))
       || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
     durationSec: num(v.duration), viewCount: num(v.views),
     publishedText: str(v.uploadDate) || undefined,
@@ -969,16 +988,44 @@ export function parseLocalComment(raw: unknown): CommentItem | null {
 
 /* ------------------------------------------------ SponsorBlock / DeArrow */
 
+/** Hard caps so branding/segments can never stall watch/playback. */
+export const DEARROW_TIMEOUT_MS = 800;
+export const SPONSORBLOCK_TIMEOUT_MS = 1_500;
+
+/** fetch with a hard deadline: aborts the request and also races it, so
+ *  a fetch implementation that ignores signals still cannot hang us. */
+async function fetchWithTimeout(
+  fetchFn: typeof fetch, url: string, timeoutMs: number,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      fetchFn(url, { signal: ctrl.signal }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          ctrl.abort();
+          reject(new Error(`timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 export async function fetchSponsorSegments(
   videoId: string,
-  opts: { fetchFn?: typeof fetch; categories?: readonly string[]; baseUrl?: string } = {},
+  opts: {
+    fetchFn?: typeof fetch; categories?: readonly string[];
+    baseUrl?: string; timeoutMs?: number;
+  } = {},
 ): Promise<SponsorSegment[]> {
   try {
     const cats = opts.categories ?? SPONSOR_CATEGORIES;
     const url = `${opts.baseUrl ?? 'https://sponsor.ajay.app'}/api/skipSegments`
       + `?videoID=${encodeURIComponent(videoId)}`
       + `&categories=${encodeURIComponent(JSON.stringify(cats))}`;
-    const res = await (opts.fetchFn ?? fetch)(url);
+    const res = await fetchWithTimeout(
+      opts.fetchFn ?? fetch, url, opts.timeoutMs ?? SPONSORBLOCK_TIMEOUT_MS);
     if (!res.ok) return [];
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data)) return [];
@@ -998,12 +1045,13 @@ export async function fetchSponsorSegments(
 export interface DeArrowBranding { title: string | null; thumbnailTime: number | null }
 export async function fetchDeArrow(
   videoId: string,
-  opts: { fetchFn?: typeof fetch; baseUrl?: string } = {},
+  opts: { fetchFn?: typeof fetch; baseUrl?: string; timeoutMs?: number } = {},
 ): Promise<DeArrowBranding> {
   try {
     const url = `${opts.baseUrl ?? 'https://sponsor.ajay.app'}/api/branding`
       + `?videoID=${encodeURIComponent(videoId)}`;
-    const res = await (opts.fetchFn ?? fetch)(url);
+    const res = await fetchWithTimeout(
+      opts.fetchFn ?? fetch, url, opts.timeoutMs ?? DEARROW_TIMEOUT_MS);
     if (!res.ok) return { title: null, thumbnailTime: null };
     const data = rec(await res.json());
     const titles = Array.isArray(data.titles) ? data.titles : [];
@@ -1030,9 +1078,15 @@ function textOf(v: unknown): string {
   return '';
 }
 function thumbOf(node: AnyRec, id: string): string {
-  const thumbs = Array.isArray(node.thumbnails) ? node.thumbnails : [];
-  const best = [...thumbs].sort((a, b) => (b?.width ?? 0) - (a?.width ?? 0))[0];
-  return str(best?.url) || (id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : '');
+  const thumbs = (Array.isArray(node.thumbnails) ? node.thumbnails : [])
+    .filter((t: AnyRec) => str(t?.url));
+  // Card-sized: smallest thumbnail at least ~480px wide (hq), not the
+  // 1280px maxres the old largest-first pick returned (~10x bytes).
+  const sorted = [...thumbs].sort((a, b) => (a?.width ?? 0) - (b?.width ?? 0));
+  const best = sorted.find((t: AnyRec) => (t?.width ?? 0) >= 480)
+    ?? sorted.at(-1);
+  return cardThumbnailUrl(str(best?.url))
+    || (id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : '');
 }
 function mapLocalSummary(raw: unknown): VideoSummary | null {
   const n = rec(raw);
@@ -1098,12 +1152,34 @@ export interface ExtractionOptions {
   enrichVideo?: boolean;
   /** In-memory getVideo cache TTL. Default 10 minutes. */
   videoCacheTtlMs?: number;
+  /** Short TTL for cached details lacking a pot-bearing HLS route
+   *  (re-enriched in the background on hit past this). Default 60s. */
+  videoCacheShortTtlMs?: number;
+  /** How long getVideo waits for background enrichment before returning
+   *  ladder details. Default 250ms; enrichment itself runs to
+   *  enrichDeadlineMs per attempt (with one Invidious retry). */
+  enrichGraceMs?: number;
+  enrichDeadlineMs?: number;
+  /** Overall deadline for search/trending/list ops. Default 8s. */
+  listDeadlineMs?: number;
+  /** Local head start before the Invidious hedge starts. Default 400ms. */
+  hedgeDelayMs?: number;
+  /** Long cooldown for endpoint-disabled/403/521 instances. Default 6h. */
+  longCooldownMs?: number;
+  /** Route-health persistence seam (tests); null disables. Default
+   *  localStorage when available. */
+  routeHealthStorage?: {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+  } | null;
   /** Consecutive failures before a route's circuit opens. Default 3. */
   circuitThreshold?: number;
   circuitCooldownMs?: number;
   /** Test seam: build a fake Innertube-like client. */
   createInnertube?: (client: ClientType, poToken: string | null,
     fetchFn: typeof fetch) => Promise<Innertube>;
+  /** @deprecated Backoff sleeps were removed from the ladder (v0.2.0);
+   *  accepted for call-site compatibility, ignored. */
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
 }
@@ -1119,6 +1195,33 @@ const CLIENT_ROTATION: { session: ClientType; info: 'WEB' | 'ANDROID' | 'IOS' | 
 interface RouteState extends RouteHealthStats { openUntil: number }
 
 export const VIDEO_CACHE_TTL_MS = 10 * 60_000;
+/** Cached details without pot+HLS re-enrich after this long. */
+export const VIDEO_CACHE_SHORT_TTL_MS = 60_000;
+/** Background enrichment: per-attempt deadline (Invidious job retries
+ *  once, so worst case ~2x this, all off the watch/playback path).
+ *  20s because the working instance has answered 500 after ~22s /
+ *  succeeded past the old 12s deadline; non-blocking makes it cheap. */
+export const ENRICHMENT_DEADLINE_MS = 20_000;
+export const ENRICHMENT_GRACE_MS = 250;
+export const LIST_OP_DEADLINE_MS = 8_000;
+export const LIST_HEDGE_HEAD_START_MS = 400;
+export const ROUTE_LONG_COOLDOWN_MS = 6 * 60 * 60_000;
+export const ROUTE_HEALTH_STORAGE_KEY = 'tubora.routeHealth.v1';
+
+/** True when details carry a pot-bearing HLS route (the seek-safe one:
+ *  pot-less iOS URLs 403 on far seeks / large ranges). */
+export function hasPotHls(details: VideoDetails): boolean {
+  const potSources = new Set(details.formats
+    .filter((f) => f.hasPotToken ?? urlHasPotToken(f.url))
+    .map((f) => f.source));
+  const manifests = [...(details.manifests ?? []),
+    ...(details.hlsManifestUrl
+      ? [{ url: details.hlsManifestUrl, kind: 'hls' as const }] : [])];
+  return manifests.some((m) => m.kind === 'hls'
+    && (((m as StreamManifest).hasPotToken ?? urlHasPotToken(m.url))
+      || ((m as StreamManifest).source !== undefined
+        && potSources.has((m as StreamManifest).source))));
+}
 
 /** Internal state behind an opaque comment cursor (see getCommentsPage). */
 interface CommentCursor {
@@ -1141,10 +1244,15 @@ const COMMENT_CURSOR_TTL_MS = 30 * 60_000;
 const COMMENT_CURSOR_MAX = 1000;
 const VIDEO_CACHE_MAX = 50;
 
+export type VideoEnrichedListener = (details: VideoDetails) => void;
+
 export class ExtractionService {
   private sessions = new Map<ClientType, Promise<Innertube>>();
   private videoCache = new Map<string, { at: number; details: VideoDetails }>();
   private videoInflight = new Map<string, Promise<VideoDetails>>();
+  /** Background enrichment jobs by video id (joinable, never blocking). */
+  private enrichmentInflight = new Map<string, Promise<VideoDetails>>();
+  private enrichedListeners = new Set<VideoEnrichedListener>();
   /** Route kind that won the most recent ladder run (enrichment skips it). */
   private lastLadderRoute: RouteKind | null = null;
   private clientIndex = 0;
@@ -1159,14 +1267,53 @@ export class ExtractionService {
     this.fetchFn = resolveExtractionFetch(opts);
     this.poTokens = opts.poTokenProvider ?? defaultPoTokenProvider(this.fetchFn);
     this.timeoutMs = opts.timeoutMs ?? 12_000;
+    this.loadRouteHealth();
+  }
+
+  private healthStorage(): ExtractionOptions['routeHealthStorage'] {
+    if (this.opts.routeHealthStorage !== undefined) {
+      return this.opts.routeHealthStorage;
+    }
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage : null;
+    } catch { return null; }
+  }
+  /** Restore persisted route health so a dead instance stays cooled
+   *  down across app restarts instead of being retried every launch. */
+  private loadRouteHealth(): void {
+    try {
+      const raw = this.healthStorage()?.getItem(ROUTE_HEALTH_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, Partial<RouteState>>;
+      for (const [key, v] of Object.entries(parsed ?? {})) {
+        if (!v || typeof v !== 'object') continue;
+        this.health.set(key, {
+          successes: num(v.successes) ?? 0,
+          failures: num(v.failures) ?? 0,
+          consecutiveFailures: num(v.consecutiveFailures) ?? 0,
+          avgLatencyMs: num(v.avgLatencyMs),
+          lastFailureAt: num(v.lastFailureAt),
+          openUntil: num(v.openUntil) ?? 0,
+        });
+      }
+    } catch { /* corrupt/blocked storage: start neutral */ }
+  }
+  private persistRouteHealth(): void {
+    try {
+      const storage = this.healthStorage();
+      if (!storage) return;
+      // Cap persisted entries (most recently failed first) so the blob
+      // cannot grow without bound as instances come and go.
+      const entries = [...this.health.entries()]
+        .sort((a, b) => (b[1].lastFailureAt ?? 0) - (a[1].lastFailureAt ?? 0))
+        .slice(0, 64);
+      storage.setItem(
+        ROUTE_HEALTH_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch { /* storage full/blocked: health stays in-memory */ }
   }
 
   private settings(): AppSettings { return this.opts.getSettings(); }
   private now(): number { return this.opts.now?.() ?? Date.now(); }
-  private sleep(ms: number): Promise<void> {
-    return this.opts.sleep?.(ms) ?? new Promise((r) => setTimeout(r, ms));
-  }
-
   /** Snapshot of route health, for a diagnostics UI. */
   routeHealth(): Record<string, RouteHealthStats & { score: number }> {
     const out: Record<string, RouteHealthStats & { score: number }> = {};
@@ -1183,6 +1330,32 @@ export class ExtractionService {
   /** Drop cached video details (stream URLs expire; force a re-resolve). */
   clearVideoCache(): void { this.videoCache.clear(); }
 
+  /**
+   * Warm the WEB InnerTube session in the background (cold
+   * Innertube.create measured ~5.6s; paying it at app start / first
+   * extraction-module load keeps it off the first search/watch).
+   * Never rejects; resolves when the session is ready (or failed).
+   */
+  prewarmSession(): Promise<void> {
+    return this.session(ClientType.WEB).then(
+      () => undefined, () => undefined);
+  }
+
+  /**
+   * Subscribe to background-enrichment merges: fired with the merged
+   * details when a video's pot/HLS (or DeArrow title) lands after
+   * getVideo already returned ladder details. Returns unsubscribe.
+   */
+  onVideoEnriched(listener: VideoEnrichedListener): () => void {
+    this.enrichedListeners.add(listener);
+    return () => { this.enrichedListeners.delete(listener); };
+  }
+  private notifyEnriched(details: VideoDetails): void {
+    for (const listener of [...this.enrichedListeners]) {
+      try { listener(details); } catch { /* listener bugs stay theirs */ }
+    }
+  }
+
   private stateFor(key: string): RouteState {
     let s = this.health.get(key);
     if (!s) {
@@ -1191,19 +1364,31 @@ export class ExtractionService {
     }
     return s;
   }
-  private record(key: string, ok: boolean, latencyMs: number): void {
+  private record(
+    key: string, ok: boolean, latencyMs: number, err?: unknown,
+  ): void {
     const s = this.stateFor(key);
     s.avgLatencyMs = s.avgLatencyMs === undefined
       ? latencyMs : s.avgLatencyMs * 0.7 + latencyMs * 0.3;
     if (ok) { s.successes += 1; s.consecutiveFailures = 0; s.openUntil = 0; }
     else {
       s.failures += 1; s.consecutiveFailures += 1; s.lastFailureAt = this.now();
-      if (s.consecutiveFailures >= (this.opts.circuitThreshold ?? 3)) {
+      // Endpoint-disabled / 403 / 521 from an instance is a property of
+      // the instance, not the video: long cooldown immediately (and
+      // persisted), instead of three strikes + 20s, forever. Local
+      // clients are exempt — a 403 there is a network/bot-check state
+      // that rotation + a fresh session may clear.
+      const instanceGone = this.isInstanceGone(key, err);
+      if (instanceGone) {
+        s.openUntil = this.now()
+          + (this.opts.longCooldownMs ?? ROUTE_LONG_COOLDOWN_MS);
+      } else if (s.consecutiveFailures >= (this.opts.circuitThreshold ?? 3)) {
         // Short cooldown: routes recover quickly, and the half-open rule in
         // ladder() means an open circuit can never lock the user out anyway.
         s.openUntil = this.now() + (this.opts.circuitCooldownMs ?? 20_000);
       }
     }
+    this.persistRouteHealth();
   }
 
   /**
@@ -1213,6 +1398,7 @@ export class ExtractionService {
    */
   private async routeFetch(
     input: string | URL | Request, init: RequestInit = {},
+    timeoutMs: number = this.timeoutMs,
   ): Promise<Response> {
     const request = typeof Request !== 'undefined' && input instanceof Request
       ? input : null;
@@ -1230,7 +1416,7 @@ export class ExtractionService {
       body = await request.clone().text().catch(() => undefined);
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutMs));
     const callerSignal = init.signal ?? request?.signal;
     const onCallerAbort = () => ctrl.abort();
     if (callerSignal?.aborted) ctrl.abort();
@@ -1246,8 +1432,13 @@ export class ExtractionService {
       callerSignal?.removeEventListener('abort', onCallerAbort);
     }
   }
-  private async routeJson(url: string): Promise<unknown> {
-    const res = await this.routeFetch(url, { headers: { accept: 'application/json' } });
+  private async routeJson(
+    url: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<unknown> {
+    const res = await this.routeFetch(url, {
+      headers: { accept: 'application/json' },
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    }, opts.timeoutMs);
     const body = await res.text();
     if (!res.ok) {
       const err = new Error(`HTTP ${res.status} from ${new URL(url).host}: ${body.slice(0, 160)}`);
@@ -1332,25 +1523,42 @@ export class ExtractionService {
    * as a miss and falls through to the next route instead of being
    * accepted. If every route that answered was empty and none hard-failed,
    * the empty result is returned (a genuinely empty search/channel).
+   *
+   * Perf (v0.2.0): no backoff sleeps between routes; an overall
+   * `deadlineMs` caps the whole op (instance fetches are aborted at the
+   * deadline, a hanging local call is abandoned); `hedge` (search /
+   * trending) starts the Invidious phase after a short local head start
+   * (or immediately if local settles without a result) and the first
+   * non-empty answer wins, aborting the instance loser.
    */
   private async ladder<T>(
     op: string,
     local: (yt: Innertube, infoClient: typeof CLIENT_ROTATION[number]['info']) => Promise<T>,
-    invidious: ((base: string) => Promise<T>) | null,
-    piped: ((base: string) => Promise<T>) | null,
-    opts: { isEmpty?: (value: T) => boolean } = {},
+    invidious: ((base: string, signal: AbortSignal) => Promise<T>) | null,
+    piped: ((base: string, signal: AbortSignal) => Promise<T>) | null,
+    opts: {
+      isEmpty?: (value: T) => boolean;
+      deadlineMs?: number;
+      hedge?: boolean;
+    } = {},
   ): Promise<T> {
     const attempts: RouteAttempt[] = [];
     let sawBlock = false;
-    let routeNumber = 0;
     const emptyHolder: { current: { value: T } | null } = { current: null };
+    const deadlineAt = opts.deadlineMs !== undefined
+      ? Date.now() + opts.deadlineMs : Number.POSITIVE_INFINITY;
+    const remainingMs = () => deadlineAt - Date.now();
 
     interface Candidate {
-      kind: RouteKind; target: string; fn: () => Promise<T>;
+      kind: RouteKind; target: string;
+      fn: (signal: AbortSignal) => Promise<T>;
       localClient?: typeof CLIENT_ROTATION[number];
       rotationIndex?: number;
     }
     type Outcome = { found: true; value: T } | { found: false };
+    type RouteResult =
+      | { status: 'ok'; value: T }
+      | { status: 'empty' | 'failed' | 'skipped' | 'deadline' | 'aborted' };
 
     const settings = this.settings();
     const includeBuiltins = this.opts.includeBuiltinInstances !== false;
@@ -1381,12 +1589,14 @@ export class ExtractionService {
       : [];
     const invidiousCandidates: Candidate[] = invidious
       ? invidiousInstances.map((base) => ({
-        kind: 'invidious' as const, target: base, fn: () => invidious(base),
+        kind: 'invidious' as const, target: base,
+        fn: (signal) => invidious(base, signal),
       }))
       : [];
     const pipedCandidates: Candidate[] = piped
       ? pipedInstances.map((base) => ({
-        kind: 'piped' as const, target: base, fn: () => piped(base),
+        kind: 'piped' as const, target: base,
+        fn: (signal) => piped(base, signal),
       }))
       : [];
 
@@ -1396,11 +1606,9 @@ export class ExtractionService {
     const ignoreCircuits = allCandidates.length > 0 && allCandidates.every(
       (c) => this.stateFor(`${c.kind}:${c.target}`).openUntil > this.now());
 
-    // Holder so tryRoute can hand its value back through runCandidates.
-    let lastValue: T | undefined;
     const tryRoute = async (
-      candidate: Candidate,
-    ): Promise<'ok' | 'empty' | 'failed' | 'skipped'> => {
+      candidate: Candidate, hedgeSignal?: AbortSignal,
+    ): Promise<RouteResult> => {
       const key = `${candidate.kind}:${candidate.target}`;
       const state = this.stateFor(key);
       if (!ignoreCircuits && state.openUntil > this.now()) {
@@ -1408,13 +1616,30 @@ export class ExtractionService {
           route: candidate.kind, target: candidate.target,
           ok: false, skipped: true, error: 'circuit open',
         });
-        return 'skipped';
+        return { status: 'skipped' };
       }
-      if (routeNumber > 0) await this.sleep(backoffDelay(routeNumber - 1));
-      routeNumber += 1;
+      if (hedgeSignal?.aborted) return { status: 'aborted' };
+      if (remainingMs() <= 0) return { status: 'deadline' };
       const started = this.now();
+      const ctrl = new AbortController();
+      const onHedgeAbort = () => ctrl.abort();
+      hedgeSignal?.addEventListener('abort', onHedgeAbort, { once: true });
+      let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
       try {
-        const value = await candidate.fn();
+        const value = await Promise.race([
+          candidate.fn(ctrl.signal),
+          new Promise<never>((_resolve, reject) => {
+            if (!Number.isFinite(deadlineAt)) return;
+            deadlineTimer = setTimeout(() => {
+              timedOut = true;
+              ctrl.abort();
+              reject(new Error(
+                `${op} deadline exceeded (${opts.deadlineMs}ms)`));
+            }, Math.max(1, remainingMs()));
+            (deadlineTimer as { unref?: () => void }).unref?.();
+          }),
+        ]);
         const latencyMs = this.now() - started;
         if (opts.isEmpty?.(value)) {
           // Answered but empty: a miss, not a success — and not a health
@@ -1424,9 +1649,8 @@ export class ExtractionService {
             empty: true, latencyMs, error: 'returned no results',
           });
           emptyHolder.current = { value };
-          return 'empty';
+          return { status: 'empty' };
         }
-        lastValue = value;
         this.lastLadderRoute = candidate.kind;
         this.record(key, true, latencyMs);
         attempts.push({
@@ -1435,59 +1659,97 @@ export class ExtractionService {
         if (candidate.rotationIndex !== undefined) {
           this.clientIndex = candidate.rotationIndex;
         }
-        return 'ok';
+        return { status: 'ok', value };
       } catch (err) {
+        // Hedge loser aborted because the other route already won:
+        // not a failure, do not poison its health or the attempt list.
+        if (hedgeSignal?.aborted && !timedOut) return { status: 'aborted' };
         const latencyMs = this.now() - started;
         const blocked = isBlockError(err);
         sawBlock = sawBlock || blocked;
-        this.record(key, false, latencyMs);
+        this.record(key, false, latencyMs, err);
         attempts.push({
           route: candidate.kind, target: candidate.target, ok: false,
           blocked, latencyMs,
           error: err instanceof Error ? err.message : String(err),
         });
-        return 'failed';
+        return { status: timedOut ? 'deadline' : 'failed' };
+      } finally {
+        clearTimeout(deadlineTimer);
+        hedgeSignal?.removeEventListener('abort', onHedgeAbort);
       }
     };
 
     const runCandidates = async (
       candidates: Candidate[], localRules = false,
+      hedgeSignal?: AbortSignal,
     ): Promise<Outcome> => {
       let localAttempts = 0;
       for (const candidate of candidates) {
-        const status = await tryRoute(candidate);
-        if (status === 'ok') return { found: true, value: lastValue as T };
-        if (status === 'skipped') continue;
+        const result = await tryRoute(candidate, hedgeSignal);
+        if (result.status === 'ok') return { found: true, value: result.value };
+        if (result.status === 'skipped') continue;
+        if (result.status === 'deadline' || result.status === 'aborted') break;
         if (localRules && candidate.localClient) {
           localAttempts += 1;
-          this.sessions.delete(candidate.localClient.session);
           const last = attempts[attempts.length - 1];
           if (last?.blocked) {
+            // Blocked: regenerate session + token with the next client.
+            this.sessions.delete(candidate.localClient.session);
             this.poTokens.invalidate?.();
-            continue; // regenerate session + token with the next client
+            continue;
           }
-          // Non-block local failure/empty: one retry, then fail over.
+          // Non-block local failure/empty: keep the session (deleting it
+          // re-pays the ~5.6s Innertube.create on the next op for what
+          // is often a transient/video-specific error); one retry with
+          // the next client, then fail over.
           if (localAttempts >= 2) break;
         }
       }
       return { found: false };
     };
 
-    const phases: { candidates: Candidate[]; localRules?: boolean }[] = [
-      { candidates: localCandidates, localRules: true },
-      { candidates: invidiousCandidates },
-    ];
-    for (const phase of phases) {
-      const outcome = await runCandidates(phase.candidates, phase.localRules);
-      if (outcome.found) return outcome.value;
+    if (opts.hedge && invidiousCandidates.length) {
+      const hedgeCtrl = new AbortController();
+      const localPromise = runCandidates(localCandidates, true);
+      const invidiousPromise = (async (): Promise<Outcome> => {
+        const headStartMs = this.opts.hedgeDelayMs
+          ?? LIST_HEDGE_HEAD_START_MS;
+        const early = await Promise.race([
+          localPromise,
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), headStartMs);
+            (t as { unref?: () => void }).unref?.();
+          }),
+        ]);
+        if (early?.found) return { found: false };
+        return runCandidates(invidiousCandidates, false, hedgeCtrl.signal);
+      })();
+      const first = await Promise.race([
+        localPromise.then((o) => ({ who: 'local' as const, o })),
+        invidiousPromise.then((o) => ({ who: 'invidious' as const, o })),
+      ]);
+      if (first.o.found) {
+        if (first.who === 'local') hedgeCtrl.abort();
+        return first.o.value;
+      }
+      const second = await (first.who === 'local'
+        ? invidiousPromise : localPromise);
+      if (second.found) return second.value;
+    } else {
+      const localOutcome = await runCandidates(localCandidates, true);
+      if (localOutcome.found) return localOutcome.value;
+      const invOutcome = await runCandidates(invidiousCandidates);
+      if (invOutcome.found) return invOutcome.value;
     }
-    if (invidious) {
+    if (invidious && remainingMs() > 1_200) {
       const discovered = (await this.discoverInvidiousInstances())
         .filter((base) => !invidiousInstances.includes(base));
       if (discovered.length) {
         const outcome = await runCandidates(
           byHealth('invidious', discovered).map((base) => ({
-            kind: 'invidious' as const, target: base, fn: () => invidious(base),
+            kind: 'invidious' as const, target: base,
+            fn: (signal: AbortSignal) => invidious(base, signal),
           })));
         if (outcome.found) return outcome.value;
       }
@@ -1516,21 +1778,27 @@ export class ExtractionService {
         const videos = summariesFrom(res.videos);
         return videos.length ? videos : summariesFrom(res.results);
       },
-      async (base) => {
+      async (base, signal) => {
         const data = await this.routeJson(
-          `${base}/api/v1/search?q=${q}&type=${filter.type === 'channel' ? 'channel' : 'video'}`);
+          `${base}/api/v1/search?q=${q}&type=${filter.type === 'channel' ? 'channel' : 'video'}`,
+          { signal });
         const items = Array.isArray(data) ? data : [];
         return items.map((i) => parseInvidiousSummary(i, base))
           .filter((i): i is VideoSummary => i !== null);
       },
-      async (base) => {
-        const data = rec(await this.routeJson(`${base}/search?q=${q}&filter=videos`));
+      async (base, signal) => {
+        const data = rec(await this.routeJson(
+          `${base}/search?q=${q}&filter=videos`, { signal }));
         const items = Array.isArray(data.items) ? data.items : [];
         return items.map((i) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
       },
       // 0 videos from one route (e.g. the TV client) is a miss, not an answer.
-      { isEmpty: (videos) => videos.length === 0 });
+      {
+        isEmpty: (videos) => videos.length === 0,
+        deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        hedge: true,
+      });
   }
 
   /**
@@ -1547,59 +1815,224 @@ export class ExtractionService {
    * reliably playable on mobile, so details are merged across routes and
    * the player falls through candidates in playability order.
    *
-   * Results are cached in memory (TTL, default 10 min) so repeat opens /
-   * music-queue revisits don't re-run the whole ladder; concurrent calls
-   * for the same id share one in-flight request.
+   * Results are cached in memory (TTL, default 10 min; 60s when the
+   * cached details lack a pot-bearing HLS route, then re-enriched in
+   * the background on hit) so repeat opens / music-queue revisits
+   * don't re-run the whole ladder; concurrent calls for the same id
+   * share one in-flight request. Enrichment runs in the background
+   * past a 250ms grace window and merges into the cache with an
+   * onVideoEnriched notification; refreshCandidates() is the
+   * candidate-exhaustion re-resolve path.
    */
-  async getVideo(id: string, opts: { force?: boolean } = {}): Promise<VideoDetails> {
+  async getVideo(
+    id: string,
+    opts: { force?: boolean; onEnriched?: VideoEnrichedListener } = {},
+  ): Promise<VideoDetails> {
+    if (opts.onEnriched) {
+      const listener = opts.onEnriched;
+      const off = this.onVideoEnriched((details) => {
+        if (details.id === id) { off(); listener(details); }
+      });
+    }
     const ttl = this.opts.videoCacheTtlMs ?? VIDEO_CACHE_TTL_MS;
+    const shortTtl = this.opts.videoCacheShortTtlMs
+      ?? VIDEO_CACHE_SHORT_TTL_MS;
     if (!opts.force) {
       const cached = this.videoCache.get(id);
-      if (cached && this.now() - cached.at < ttl) return cached.details;
+      if (cached) {
+        const age = this.now() - cached.at;
+        const lackingPotHls = !hasPotHls(cached.details);
+        if (age < (lackingPotHls ? Math.min(ttl, shortTtl) : ttl)) {
+          return cached.details;
+        }
+        if (age < ttl && lackingPotHls) {
+          // Short-TTL hit: serve the cached (still-valid) URLs now and
+          // re-enrich in the background instead of caching a pot-less
+          // miss for the full 10 minutes. Brief grace so a fast
+          // instance still lands before playback candidate building.
+          if (this.enrichmentInflight.has(id)) return cached.details;
+          cached.at = this.now(); // throttle re-enrich attempts
+          const job = this.startBackgroundEnrichment(
+            id, cached.details, { force: true });
+          if (job) await this.enrichmentGrace(job);
+          return this.videoCache.get(id)?.details ?? cached.details;
+        }
+      }
       const inflight = this.videoInflight.get(id);
       if (inflight) return inflight;
     }
-    const pending = this.getVideoUncached(id);
+    const pending = (async (): Promise<VideoDetails> => {
+      const details = await this.ladderVideo(id);
+      this.cacheVideo(id, details);
+      // Enrichment (pot/HLS top-up + DeArrow) continues in the
+      // background past a short grace window: watch render and
+      // playback start get ladder details fast, and the merge lands
+      // in cache + onVideoEnriched listeners when it arrives.
+      const job = this.startBackgroundEnrichment(id, details);
+      if (job) await this.enrichmentGrace(job);
+      return this.videoCache.get(id)?.details ?? details;
+    })();
     this.videoInflight.set(id, pending);
     try {
-      const details = await pending;
-      this.videoCache.set(id, { at: this.now(), details });
-      while (this.videoCache.size > VIDEO_CACHE_MAX) {
-        const oldest = this.videoCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.videoCache.delete(oldest);
-      }
-      return details;
+      return await pending;
     } finally {
       if (this.videoInflight.get(id) === pending) this.videoInflight.delete(id);
     }
   }
 
-  private async getVideoUncached(id: string): Promise<VideoDetails> {
-    let details = await this.ladder<VideoDetails>('getVideo',
+  private cacheVideo(id: string, details: VideoDetails): void {
+    this.videoCache.set(id, { at: this.now(), details });
+    while (this.videoCache.size > VIDEO_CACHE_MAX) {
+      const oldest = this.videoCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.videoCache.delete(oldest);
+    }
+  }
+
+  /** Wait for enrichment only up to the grace window (never rejects). */
+  private async enrichmentGrace(job: Promise<VideoDetails>): Promise<void> {
+    const graceMs = this.opts.enrichGraceMs ?? ENRICHMENT_GRACE_MS;
+    if (graceMs <= 0) return;
+    await Promise.race([
+      job.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, graceMs);
+        (t as { unref?: () => void }).unref?.();
+      }),
+    ]);
+  }
+
+  /** True while a background enrichment job for `id` is running. */
+  enrichmentPending(id: string): boolean {
+    return this.enrichmentInflight.has(id);
+  }
+
+  /**
+   * Force re-resolve for playback candidate exhaustion: join the
+   * in-flight background enrichment if there is one (it may be about
+   * to deliver the pot/HLS route playback has not tried yet), else
+   * force one enrichment pass over the cached details; only when
+   * neither produced a new candidate URL, re-run the whole ladder
+   * (force) and await its enrichment. Returns merged details.
+   */
+  async refreshCandidates(id: string): Promise<VideoDetails> {
+    const urlSet = (d: VideoDetails | undefined) => new Set([
+      ...(d?.formats ?? []).map((f) => f.url),
+      ...(d?.manifests ?? []).map((m) => m.url),
+      ...(d?.hlsManifestUrl ? [d.hlsManifestUrl] : []),
+      ...(d?.dashManifestUrl ? [d.dashManifestUrl] : []),
+    ]);
+    const before = urlSet(this.videoCache.get(id)?.details);
+    const hasNew = (d: VideoDetails) =>
+      [...urlSet(d)].some((url) => !before.has(url));
+    const inflight = this.enrichmentInflight.get(id);
+    if (inflight) {
+      const joined = await inflight;
+      if (hasNew(joined)) return joined;
+    } else {
+      const cached = this.videoCache.get(id);
+      if (cached) {
+        const job = this.startBackgroundEnrichment(
+          id, cached.details, { force: true });
+        if (job) {
+          const enriched = await job;
+          if (hasNew(enriched)) return enriched;
+        }
+      }
+    }
+    const fresh = await this.getVideo(id, { force: true });
+    const job = this.enrichmentInflight.get(id);
+    return job ? job : fresh;
+  }
+
+  /**
+   * Start (or join) the background enrichment job for `id`: instance
+   * top-up (Invidious job retries once) + DeArrow, merged into the
+   * cache and broadcast to onVideoEnriched listeners on completion.
+   * Returns null when nothing is missing and DeArrow is off.
+   */
+  private startBackgroundEnrichment(
+    id: string, base: VideoDetails, opts: { force?: boolean } = {},
+  ): Promise<VideoDetails> | null {
+    const existing = this.enrichmentInflight.get(id);
+    if (existing) return existing;
+    const deArrow = this.settings().deArrow;
+    const needs = this.opts.enrichVideo !== false
+      && (opts.force === true || this.enrichmentNeeds(base));
+    if (!needs && !deArrow) return null;
+    const winner = this.lastLadderRoute;
+    let job!: Promise<VideoDetails>;
+    job = (async (): Promise<VideoDetails> => {
+      try {
+        const [enriched, branding] = await Promise.all([
+          needs
+            ? this.enrichVideo(id, base, winner, opts.force === true)
+            : Promise.resolve(null),
+          deArrow
+            ? fetchDeArrow(id, { fetchFn: this.fetchFn })
+            : Promise.resolve(null),
+        ]);
+        let merged = enriched;
+        if (branding?.title && branding.title !== base.title) {
+          merged = { ...(merged ?? base), title: branding.title };
+        }
+        if (!merged) return this.videoCache.get(id)?.details ?? base;
+        return this.applyEnriched(id, base, merged);
+      } catch {
+        return this.videoCache.get(id)?.details ?? base;
+      } finally {
+        if (this.enrichmentInflight.get(id) === job) {
+          this.enrichmentInflight.delete(id);
+        }
+      }
+    })();
+    this.enrichmentInflight.set(id, job);
+    return job;
+  }
+
+  /** Merge an enrichment result into the cached details object (in
+   *  place, so existing holders see it), refresh its TTL, notify. */
+  private applyEnriched(
+    id: string, base: VideoDetails, merged: VideoDetails,
+  ): VideoDetails {
+    const target = this.videoCache.get(id)?.details ?? base;
+    const final = target === merged
+      ? merged : mergeVideoDetails(target, merged);
+    // DeArrow title rides on `merged`; mergeVideoDetails keeps the
+    // target title, so re-apply an enrichment title change explicitly.
+    if (merged.title && merged.title !== base.title) {
+      final.title = merged.title;
+    }
+    Object.assign(target, final);
+    if (base !== target) Object.assign(base, final);
+    this.cacheVideo(id, target);
+    this.notifyEnriched(target);
+    return target;
+  }
+
+  private async ladderVideo(id: string): Promise<VideoDetails> {
+    return this.ladder<VideoDetails>('getVideo',
       (yt, infoClient) => this.localVideo(yt, infoClient, id),
-      async (base) => {
+      async (base, signal) => {
         const parsed = parseInvidiousVideo(
-          await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base);
+          await this.routeJson(
+            `${base}/api/v1/videos/${encodeURIComponent(id)}`, { signal }),
+          base);
         if (!parsed.formats.length && !parsed.hlsManifestUrl) {
           throw new Error('Invidious returned no formats');
         }
         return parsed;
       },
-      async (base) => {
+      async (base, signal) => {
         const parsed = parsePipedVideo(
-          await this.routeJson(`${base}/streams/${encodeURIComponent(id)}`), id);
+          await this.routeJson(
+            `${base}/streams/${encodeURIComponent(id)}`, { signal }), id);
         if (!parsed.formats.length && !parsed.hlsManifestUrl) {
           throw new Error('Piped returned no formats');
         }
         return parsed;
-      });
-    details = await this.enrichVideo(id, details);
-    if (this.settings().deArrow) {
-      const branding = await fetchDeArrow(id, { fetchFn: this.fetchFn });
-      if (branding.title) details.title = branding.title;
-    }
-    return details;
+      },
+      { deadlineMs: 30_000 });
   }
 
   /**
@@ -1764,96 +2197,149 @@ export class ExtractionService {
   }
 
   /**
-   * Top up ladder results from the instance routes that didn't win, in
-   * parallel and fail-soft, when something playable/descriptive is missing
-   * (no proxied muxed format, no audio format, empty description, no
-   * related videos, or no diverse playback route — neither an Invidious
-   * HLS manifest nor any proxied candidate). Bounded: at most two
-   * instances per route kind and a
-   * soft deadline, so a dead instance can't stall the watch page.
+   * Whether ladder details still need a background top-up: no
+   * pot-bearing HLS route (pot-less iOS URLs 403 on far seeks), or a
+   * descriptive/playable gap (empty description, no proxied muxed, no
+   * audio, no related). Enriching for diversity even when everything
+   * else looks complete is the v0.1.5 music-trap lesson: AAC present,
+   * enrichment skipped, every candidate the same 403ing route.
    */
-  private async enrichVideo(id: string, details: VideoDetails): Promise<VideoDetails> {
-    if (this.opts.enrichVideo === false) return details;
+  private enrichmentNeeds(details: VideoDetails): boolean {
     const hasProxiedMuxed = details.formats.some(
       (f) => f.hasAudio && f.hasVideo && isProxiedStreamUrl(f.url));
     const hasAudio = details.formats.some((f) => f.hasAudio);
-    // Playback diversity: an Invidious HLS manifest (instance-hosted,
-    // verified serving master/variant/segments) or any proxied
-    // candidate is a route that can survive iOS/WEB URLs 403ing on
-    // this network. Without one, enrich even when description, audio
-    // and related all look complete — that was the v0.1.5 music trap:
-    // AAC formats present, so enrichment skipped, so every candidate
-    // was the same route and every candidate 403'd.
+    const otherNeeds = !details.description.trim() || !hasProxiedMuxed
+      || !hasAudio || !details.related.length;
+    return otherNeeds || !hasPotHls(details);
+  }
+
+  /**
+   * Top up ladder results from the instance routes that didn't win, in
+   * parallel and fail-soft. Runs in the background (see getVideo):
+   * per-attempt deadline ~20s and the Invidious job retries once,
+   * because the working instance is flaky-slow (500 after ~22s, and
+   * successes past the old 12s deadline were discarded, leaving a
+   * single pot-less candidate). Returns merged details, or null when
+   * no instance produced anything usable.
+   */
+  private async enrichVideo(
+    id: string, details: VideoDetails,
+    winner: RouteKind | null, force: boolean,
+  ): Promise<VideoDetails | null> {
+    const hasProxiedMuxed = details.formats.some(
+      (f) => f.hasAudio && f.hasVideo && isProxiedStreamUrl(f.url));
+    const hasAudio = details.formats.some((f) => f.hasAudio);
     const hasInvidiousHls = (details.manifests ?? []).some(
       (m) => m.kind === 'hls' && m.source === 'invidious');
     const hasProxiedCandidate = hasProxiedMuxed
       || details.formats.some((f) => isProxiedStreamUrl(f.url))
       || (details.manifests ?? []).some((m) => isProxiedStreamUrl(m.url));
-    // Invidious HLS is worth fetching even when a proxied candidate
-    // exists: Piped's proxied route has been seen answering 401/empty
-    // while Invidious HLS served, so they are not substitutes.
-    const needsDiversity = !hasInvidiousHls;
     const otherNeeds = !details.description.trim() || !hasProxiedMuxed
       || !hasAudio || !details.related.length;
-    if (!otherNeeds && !needsDiversity) return details;
+    if (!force && !otherNeeds && hasPotHls(details)) return null;
     const settings = this.settings();
     const includeBuiltins = this.opts.includeBuiltinInstances !== false;
-    const winner = this.lastLadderRoute;
+    const deadlineMs = this.opts.enrichDeadlineMs ?? ENRICHMENT_DEADLINE_MS;
     const jobs: Promise<VideoDetails | null>[] = [];
-    // Invidious job runs when it didn't win, or when it won without an
-    // HLS manifest (another instance may still serve one).
-    if (winner !== 'invidious' || !hasInvidiousHls) {
+    // Invidious job runs when it didn't win, or when it won without a
+    // pot-bearing HLS manifest (another instance / a retry may serve
+    // one). It is the pot/HLS job, so it retries once on failure.
+    if (force || winner !== 'invidious' || !hasInvidiousHls
+      || !hasPotHls(details)) {
       const bases = mergeInstances(settings.invidiousInstances,
         includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []).slice(0, 3);
-      jobs.push(this.firstInstanceVideo(bases, async (base) => parseInvidiousVideo(
-        await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base)));
+      const attempt = () => this.firstInstanceVideo(
+        'invidious', bases, deadlineMs,
+        async (base, signal) => parseInvidiousVideo(
+          await this.routeJson(
+            `${base}/api/v1/videos/${encodeURIComponent(id)}`,
+            { signal, timeoutMs: deadlineMs }), base));
+      jobs.push((async () => (await attempt()) ?? attempt())());
     }
-    // Piped only when something besides Invidious-HLS diversity is
-    // missing (or no proxied candidate exists at all).
-    if (winner !== 'piped' && (otherNeeds || !hasProxiedCandidate)) {
+    // Piped only when something besides pot/HLS diversity is missing
+    // (or no proxied candidate exists at all, or forced).
+    if (force || (winner !== 'piped'
+      && (otherNeeds || !hasProxiedCandidate))) {
       const bases = mergeInstances(settings.pipedInstances,
         includeBuiltins ? BUILTIN_PIPED_INSTANCES : []).slice(0, 2);
-      jobs.push(this.firstInstanceVideo(bases, async (base) => parsePipedVideo(
-        await this.routeJson(`${base}/streams/${encodeURIComponent(id)}`), id)));
+      jobs.push(this.firstInstanceVideo(
+        'piped', bases, deadlineMs,
+        async (base, signal) => parsePipedVideo(
+          await this.routeJson(
+            `${base}/streams/${encodeURIComponent(id)}`,
+            { signal, timeoutMs: deadlineMs }), id)));
     }
-    if (!jobs.length) return details;
-    // 12s, not 7s: the one API-enabled Invidious instance took 7.2s
-    // for QGIY1frbVik live (2026-12-11), so a 7s deadline discarded
-    // its HLS/pot formats and left a single data: DASH candidate.
-    const deadline = new Promise<null>((resolve) => {
-      setTimeout(() => resolve(null), 12_000);
-    });
-    const extras = await Promise.all(jobs.map((j) => Promise.race([j, deadline])));
-    let merged = details;
+    if (!jobs.length) return null;
+    const extras = await Promise.all(jobs);
+    let merged: VideoDetails | null = null;
     // Piped first (proxied muxed + description), then Invidious (its
-    // HLS manifest is preserved by the merge either way).
+    // HLS manifest is preserved by the merge either way; candidate
+    // ordering stays pot-first in the player builders).
     for (const extra of [...extras].reverse()) {
       if (extra && (extra.formats.length || extra.manifests?.length
         || extra.description.trim())) {
-        merged = mergeVideoDetails(merged, extra);
+        merged = mergeVideoDetails(merged ?? details, extra);
       }
     }
     return merged;
   }
 
+  private isInstanceGone(key: string, err: unknown): boolean {
+    if (key.startsWith('local:')) return false;
+    const status = (err as { status?: number } | null)?.status ?? 0;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return status === 403 || status === 521
+      || /endpoint disabled/i.test(msg) || /\bHTTP (403|521)\b/.test(msg);
+  }
+
   private async firstInstanceVideo(
+    kind: 'invidious' | 'piped',
     bases: string[],
-    fetchOne: (base: string) => Promise<VideoDetails>,
+    deadlineMs: number,
+    fetchOne: (base: string, signal: AbortSignal) => Promise<VideoDetails>,
   ): Promise<VideoDetails | null> {
+    // Respect circuit cooldowns (incl. persisted long cooldowns):
+    // enrichment must not keep hammering a dead instance the ladder
+    // has already given up on.
+    const usable = bases.filter(
+      (base) => this.stateFor(`${kind}:${base}`).openUntil <= this.now());
+    if (!usable.length) return null;
     // Race instances in parallel: sequential tries meant one hanging
-    // instance (12s route timeout) ate the whole enrichment deadline
-    // before the next base was even attempted.
-    const attempts = bases.map(async (base) => {
-      const details = await fetchOne(base);
-      if (!details.formats.length && !details.manifests?.length
-        && !details.description.trim()) {
-        throw new Error('empty instance response');
-      }
-      return details;
+    // instance ate the whole enrichment deadline before the next base
+    // was even attempted. Each attempt is aborted at the deadline.
+    const failures: { key: string; err: unknown; latencyMs: number }[] = [];
+    const attempts = usable.map(async (base) => {
+      const key = `${kind}:${base}`;
+      const started = this.now();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), deadlineMs);
+      (timer as { unref?: () => void }).unref?.();
+      try {
+        const details = await fetchOne(base, ctrl.signal);
+        if (!details.formats.length && !details.manifests?.length
+          && !details.description.trim()) {
+          throw new Error('empty instance response');
+        }
+        this.record(key, true, this.now() - started);
+        return details;
+      } catch (err) {
+        const latencyMs = this.now() - started;
+        // Endpoint-disabled/403/521 is recorded immediately (long
+        // cooldown) even if another instance wins the race; ordinary
+        // failures are only recorded if every instance failed, so a
+        // slow loser cannot poison its own health.
+        if (this.isInstanceGone(key, err)) {
+          this.record(key, false, latencyMs, err);
+        } else {
+          failures.push({ key, err, latencyMs });
+        }
+        throw err;
+      } finally { clearTimeout(timer); }
     });
     try {
       return await Promise.any(attempts);
     } catch {
+      for (const f of failures) this.record(f.key, false, f.latencyMs, f.err);
       return null;
     }
   }
@@ -1876,8 +2362,9 @@ export class ExtractionService {
           description: str(meta.description) || undefined,
         };
       },
-      async (base) => {
-        const c = rec(await this.routeJson(`${base}/api/v1/channels/${encodeURIComponent(id)}`));
+      async (base, signal) => {
+        const c = rec(await this.routeJson(
+          `${base}/api/v1/channels/${encodeURIComponent(id)}`, { signal }));
         const thumbs = Array.isArray(c.authorThumbnails) ? c.authorThumbnails : [];
         return {
           id: str(c.authorId) || id, name: str(c.author),
@@ -1888,8 +2375,9 @@ export class ExtractionService {
           description: str(c.description) || undefined,
         };
       },
-      async (base) => {
-        const c = rec(await this.routeJson(`${base}/channel/${encodeURIComponent(id)}`));
+      async (base, signal) => {
+        const c = rec(await this.routeJson(
+          `${base}/channel/${encodeURIComponent(id)}`, { signal }));
         return {
           id, name: str(c.name), avatar: str(c.avatarUrl),
           subscriberCount: num(c.subscriberCount),
@@ -1897,7 +2385,8 @@ export class ExtractionService {
             ? `${c.subscriberCount} subscribers` : undefined,
           description: str(c.description) || undefined,
         };
-      });
+      },
+      { deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS });
   }
 
   async getChannelVideos(id: string): Promise<VideoSummary[]> {
@@ -1907,21 +2396,26 @@ export class ExtractionService {
         const videosTab = ch.has_videos ? await ch.getVideos() : ch;
         return summariesFrom(videosTab.videos);
       },
-      async (base) => {
+      async (base, signal) => {
         const data = rec(await this.routeJson(
-          `${base}/api/v1/channels/${encodeURIComponent(id)}/videos`));
+          `${base}/api/v1/channels/${encodeURIComponent(id)}/videos`,
+          { signal }));
         const items = Array.isArray(data.videos) ? data.videos
           : Array.isArray(data) ? data : [];
         return items.map((i: unknown) => parseInvidiousSummary(i, base))
           .filter((i): i is VideoSummary => i !== null);
       },
-      async (base) => {
-        const c = rec(await this.routeJson(`${base}/channel/${encodeURIComponent(id)}`));
+      async (base, signal) => {
+        const c = rec(await this.routeJson(
+          `${base}/channel/${encodeURIComponent(id)}`, { signal }));
         const items = Array.isArray(c.relatedStreams) ? c.relatedStreams : [];
         return items.map((i: unknown) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
       },
-      { isEmpty: (videos) => videos.length === 0 });
+      {
+        isEmpty: (videos) => videos.length === 0,
+        deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+      });
   }
 
   /* ------------------------------------------------------------ comments */
@@ -2086,7 +2580,10 @@ export class ExtractionService {
 
   private async fetchInstanceComments(
     route: 'invidious' | 'piped', base: string, videoId: string,
-    opts: { sort: CommentSort; rawToken?: string; replies?: boolean },
+    opts: {
+      sort: CommentSort; rawToken?: string; replies?: boolean;
+      signal?: AbortSignal;
+    },
   ): Promise<RawCommentPage> {
     const id = encodeURIComponent(videoId);
     if (route === 'invidious') {
@@ -2097,14 +2594,16 @@ export class ExtractionService {
       // sends; plain next-page continuations must not carry it.
       if (opts.replies) params.set('action', 'action_get_comment_replies');
       const data = await this.routeJson(
-        `${base}/api/v1/comments/${id}?${params.toString()}`);
+        `${base}/api/v1/comments/${id}?${params.toString()}`,
+        { signal: opts.signal });
       return parseInvidiousComments(data, base);
     }
     const params = new URLSearchParams();
     if (opts.rawToken) params.set('nextpage', opts.rawToken);
     const query = params.toString();
     const data = await this.routeJson(
-      `${base}/comments/${id}${query ? `?${query}` : ''}`);
+      `${base}/comments/${id}${query ? `?${query}` : ''}`,
+      { signal: opts.signal });
     return parsePipedComments(data);
   }
 
@@ -2157,13 +2656,13 @@ export class ExtractionService {
           videoId, requestedSort === 'newest' ? 'NEWEST_FIRST' : 'TOP_COMMENTS');
         return this.localCommentPage(page, videoId, requestedSort);
       },
-      async (base) => this.instanceCommentPage(
+      async (base, signal) => this.instanceCommentPage(
         await this.fetchInstanceComments('invidious', base, videoId,
-          { sort: requestedSort }),
+          { sort: requestedSort, signal }),
         base, 'invidious', videoId, requestedSort, requestedSort),
-      async (base) => this.instanceCommentPage(
+      async (base, signal) => this.instanceCommentPage(
         await this.fetchInstanceComments('piped', base, videoId,
-          { sort: requestedSort }),
+          { sort: requestedSort, signal }),
         base, 'piped', videoId, 'top', requestedSort),
       // Empty-but-has-continuation / explicitly-disabled pages are real
       // answers; a bare empty page is a miss and falls through. Only when
@@ -2171,6 +2670,7 @@ export class ExtractionService {
       {
         isEmpty: (page) => page.comments.length === 0
           && !page.hasMore && !page.disabled,
+        deadlineMs: 15_000,
       });
   }
 
@@ -2253,19 +2753,25 @@ export class ExtractionService {
   async getTrending(): Promise<VideoSummary[]> {
     return this.ladder('getTrending',
       async (yt) => summariesFrom((await yt.getTrending()).videos),
-      async (base) => {
-        const data = await this.routeJson(`${base}/api/v1/trending`);
+      async (base, signal) => {
+        const data = await this.routeJson(
+          `${base}/api/v1/trending`, { signal });
         return (Array.isArray(data) ? data : [])
           .map((i) => parseInvidiousSummary(i, base))
           .filter((i): i is VideoSummary => i !== null);
       },
-      async (base) => {
-        const data = await this.routeJson(`${base}/trending?region=US`);
+      async (base, signal) => {
+        const data = await this.routeJson(
+          `${base}/trending?region=US`, { signal });
         return (Array.isArray(data) ? data : [])
           .map((i) => parsePipedSummary(i))
           .filter((i): i is VideoSummary => i !== null);
       },
-      { isEmpty: (videos) => videos.length === 0 });
+      {
+        isEmpty: (videos) => videos.length === 0,
+        deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        hedge: true,
+      });
   }
 
   /**

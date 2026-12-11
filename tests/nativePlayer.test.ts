@@ -284,6 +284,10 @@ describe('bridge helpers', () => {
     expect(options.title).toBe('T');
     expect(options.artist).toBe('Chan');
     expect(options.artworkUrl).toBe('https://img.example/t.jpg');
+    // Artwork is notification-sized: maxres rewrites to hq on any host.
+    expect(toNativeLoadOptions(details({
+      thumbnail: 'https://proxy.example/vi/abc/maxresdefault.jpg',
+    })).artworkUrl).toBe('https://proxy.example/vi/abc/hqdefault.jpg');
     expect(options.audioOnly).toBe(true);
     expect(options.startPositionMs).toBe(12_346);
     expect(options.candidates.length).toBeGreaterThan(0);
