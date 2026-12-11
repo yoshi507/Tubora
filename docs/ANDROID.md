@@ -11,7 +11,7 @@ applied by script/plugin, not by hand-editing the generated project.
 
 `.github/workflows/android.yml` (push to `main` + manual dispatch):
 
-1. JDK 17 (Temurin) + Android SDK, Node 22 + pnpm 10.
+1. JDK 21 (Temurin) + Android SDK, Node 22 + pnpm 10.
 2. `pnpm install --frozen-lockfile && pnpm build:web`
 3. `npx cap add android` (only if `android/` is absent) then `npx cap sync android`
 4. `./gradlew assembleDebug assembleRelease` in `android/`
@@ -46,7 +46,7 @@ Plugins already in `package.json`: `@capacitor/core`, `@capacitor/filesystem`
 (downloads), `@capacitor/splash-screen`, `@capacitor/status-bar`, plus
 `@capacitor/android` / `@capacitor/ios` / `@capacitor/cli` as devDependencies.
 
-Local flow (needs Android Studio / SDK + JDK 17):
+Local flow (needs Android Studio / SDK + JDK 21):
 
 ```bash
 pnpm install
@@ -56,62 +56,38 @@ npx cap sync android       # after every web build / plugin change
 npx cap open android       # or: cd android && ./gradlew assembleDebug
 ```
 
-## Background audio: foreground-service plugin (planned)
+## Background audio: foreground-service plugin (implemented)
 
-Status: **not implemented yet.** The WebView will keep audio playing while the
-app is backgrounded on many devices, but Android can kill the process and
-there are no lock-screen controls. The planned fix is a small local Capacitor
-plugin (working name `TuboraBackgroundAudio`) with a foreground service of
-type `mediaPlayback` and a `MediaSession`.
+Status: **implemented** as the local Capacitor plugin in
+`plugins/background-audio/` (`@tubora/background-audio`, a `file:`
+dependency, so `cap sync` discovers it in CI). The web player remains the
+single source of truth for playback; the native side mirrors state and
+forwards controls.
 
-Because `android/` is generated, the plugin must live outside it — as a local
-plugin package in the repo (e.g. `plugins/background-audio/` with its own
-`android/` source folder, registered via Capacitor's plugin discovery) so
-`cap sync` picks it up in CI. Do not hand-edit the generated project.
+Android (`io.tubora.backgroundaudio`):
 
-Planned TypeScript interface (renderer side):
+- Foreground service with `android:foregroundServiceType="mediaPlayback"`;
+  permissions `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK`,
+  `POST_NOTIFICATIONS` (runtime-requested on first play, API 33+).
+- Platform `MediaSession` + `Notification.MediaStyle` notification with
+  artwork, title/artist and previous/play-pause/next/stop actions;
+  lock-screen and headset controls arrive in JS as `mediaAction` events.
+- Audio focus: pause on transient loss/duck, resume on gain if it was
+  playing; abandon on user pause/stop. Headphone-unplug
+  (`ACTION_AUDIO_BECOMING_NOISY`) pauses. Service stops on task removal,
+  playback end, or the stop action; sticky only while playing.
+- If screen-off playback still stops on a device, exempt Tubora from
+  battery optimisation (Settings → Apps → Tubora → Battery → Unrestricted)
+  — some OEM skins kill foreground services aggressively.
 
-```ts
-export interface NowPlayingInfo {
-  title: string;
-  artist?: string;        // channel name
-  artworkUrl?: string;
-  durationSec?: number;
-  positionSec?: number;
-  playing: boolean;
-}
+iOS: the plugin sets `AVAudioSession` `.playback`, Now Playing info and
+remote commands; CI patches `UIBackgroundModes: audio` into the generated
+`Info.plist`. iOS remains simulator-CI only, no signed build.
 
-export interface BackgroundAudioPlugin {
-  /** Start/refresh the foreground service + notification. */
-  setNowPlaying(info: NowPlayingInfo): Promise<void>;
-  /** Update position/play state without rebuilding the notification. */
-  setPlaybackState(state: { playing: boolean; positionSec?: number }): Promise<void>;
-  /** Stop the service and remove the notification. */
-  stop(): Promise<void>;
-  /** Lock-screen / notification / headset actions. Returns listener handle. */
-  addListener(
-    event: 'mediaAction',
-    cb: (e: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek'; positionSec?: number }) => void,
-  ): Promise<{ remove: () => Promise<void> }>;
-}
-```
-
-Native side sketch (Kotlin):
-
-- `Service` with `startForeground(id, notification, FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)`
-  (API 29+; declare `android:foregroundServiceType="mediaPlayback"` and the
-  `FOREGROUND_SERVICE` + `FOREGROUND_SERVICE_MEDIA_PLAYBACK` permissions in the
-  plugin's `AndroidManifest.xml`, plus `POST_NOTIFICATIONS` runtime permission
-  handling on API 33+).
-- `MediaSessionCompat` (or platform `MediaSession`) fed from `setNowPlaying`,
-  with a `MediaStyle` notification showing play/pause/next/previous.
-- Actions are forwarded to JS via `notifyListeners('mediaAction', …)`; the
-  web player remains the single source of truth for playback.
-- The service must stop itself when playback ends or the task is swiped away
-  (`onTaskRemoved`), and must not hold a wake lock beyond what playback needs.
-
-The web layer should feature-detect: `Capacitor.isPluginAvailable('TuboraBackgroundAudio')`
-and fall back to the Media Session API (`navigator.mediaSession`) on web/desktop.
+TypeScript bridge: `src/core/playback/backgroundAudio.ts` (typed plugin
+interface, Media Session API web fallback, feature-detected, never throws),
+wired in `PlayerController` — load/play/pause/seek/throttled position sync
+out, `mediaAction` controls in.
 
 ## mDNS discovery plugin (planned, for LAN sync)
 

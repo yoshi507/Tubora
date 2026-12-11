@@ -106,8 +106,8 @@ cd android && ./gradlew assembleDebug
 
 One Vue codebase, thin native shells. Details in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); sync design in
-[docs/SYNC.md](docs/SYNC.md); Android/iOS specifics and planned native
-plugins (background-audio foreground service, mDNS) in
+[docs/SYNC.md](docs/SYNC.md); Android/iOS specifics and native plugins
+(background-audio foreground service; mDNS still planned) in
 [docs/ANDROID.md](docs/ANDROID.md).
 
 ## Privacy
@@ -121,10 +121,13 @@ plugins (background-audio foreground service, mDNS) in
 
 ## Honest status / known gaps
 
-- Early (0.1.0) ground-up rewrite; expect rough edges.
-- iOS has no signed/installable build; background-audio foreground service
-  and mDNS discovery plugins are designed but not implemented yet, so
-  background playback and sync discovery are limited on mobile.
+- Early (0.1.x) ground-up rewrite; expect rough edges.
+- Android background audio uses a native foreground-service/MediaSession
+  plugin (`plugins/background-audio`): lock-screen/notification controls,
+  audio-focus and headphone-unplug handling. If playback stops with the
+  screen off, exempt Tubora from battery optimisation in system settings.
+- iOS has no signed/installable build (simulator CI only); the mDNS
+  discovery plugin is still planned, so sync discovery is limited on mobile.
 - Desktop builds are unsigned/unnotarised.
 - PO token generation depends on YouTube's BotGuard attestation accepting
   the environment; it can fail, in which case a degraded cold-start token is
