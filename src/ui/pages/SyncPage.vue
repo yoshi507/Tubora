@@ -6,6 +6,7 @@ import { useSessionStore } from '@/stores/session';
 import { decodePairing, encodePairing, syncEngine, type PairingPayload } from '@/stores/services';
 import { fmtDate } from '../format';
 import EmptyState from '../components/EmptyState.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 interface PairedDevice { id: string; name: string; pairedAt: number; lastSyncAt?: number; }
 const DEVICES_KEY = 'tubora.sync.devices.v1';
@@ -172,7 +173,7 @@ onMounted(refreshPairing);
       <EmptyState
         v-if="!devices.length"
         title="No paired devices"
-        icon="⇄"
+        icon="sync"
         body="Pair another device above and your subscriptions, playlists and history can travel between them."
       />
       <div
@@ -183,7 +184,7 @@ onMounted(refreshPairing);
         <span
           class="dev-ic glass"
           aria-hidden="true"
-        >▣</span>
+        ><AppIcon name="device" :size="21" /></span>
         <div class="grow">
           <div class="dev-name">
             {{ d.name }}

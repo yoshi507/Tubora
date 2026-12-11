@@ -2,13 +2,20 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import type { CommentItem, VideoDetails } from '@/core/types';
-import { attachPlayer, svcComments, svcVideo } from '@/stores/services';
-import { buildPlaybackCandidates, type PlaybackCandidate } from '@/core/playback';
+import {
+  attachPlayer, hideNativeOverlay, isNativePlayback, nativePause,
+  nativePlay, nativeSeek, nativeSetMuted, svcComments, svcVideo,
+} from '@/stores/services';
+import {
+  buildPlaybackCandidates, clampSeekSec, formatTime,
+  type PlaybackCandidate,
+} from '@/core/playback';
 import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingsStore } from '@/stores/settings';
 import { useSessionStore } from '@/stores/session';
-import { fmtViews } from '../format';
+import { fmtViews, formatCount, formatExact, parseCountText } from '../format';
+import AppIcon from '../components/AppIcon.vue';
 import VideoCard from '../components/VideoCard.vue';
 import ErrorSurface from '../components/ErrorSurface.vue';
 import SkeletonGrid from '../components/SkeletonGrid.vue';
@@ -34,9 +41,21 @@ const newPlaylist = ref('');
 const audioOnly = ref(settings.settings.audioOnlyDefault);
 const playbackError = ref<string | null>(null);
 const streamLabel = ref('');
+/** Android native engine: <video> is a poster/bounds placeholder and the
+ *  glass controls bar below the stage drives ExoPlayer. */
+const native = isNativePlayback();
+const muted = ref(false);
+const scrubSec = ref<number | null>(null);
 let saveTimer: ReturnType<typeof setInterval> | null = null;
 let attachedForId = '';
+/** attachPlayer succeeded: services owns ended/next (no double-advance). */
+let controllerAttached = false;
 let candidateCursor = 0;
+let attachSeq = 0;
+
+const displayPosition = computed(() => scrubSec.value ?? player.positionSec);
+const displayDuration = computed(() =>
+  player.durationSec || details.value?.durationSec || 0);
 
 const summary = computed(() => details.value ? { ...details.value } : null);
 const candidates = computed<PlaybackCandidate[]>(() => {
@@ -48,8 +67,13 @@ const candidates = computed<PlaybackCandidate[]>(() => {
 
 async function load() {
   const id = String(route.params.id);
+  // Watch owns playback from here: leaving music mode stops the music
+  // engine racing this page for the same track (native: one player, the
+  // watch load supersedes; web: PersistentAudio pauses its element).
+  player.setMusicMode(false);
   loading.value = true; error.value = null; details.value = null; comments.value = []; commentsState.value = 'idle';
   playbackError.value = null; streamLabel.value = ''; attachedForId = ''; candidateCursor = 0;
+  controllerAttached = false; scrubSec.value = null;
   try {
     details.value = await svcVideo(id);
     player.play(details.value, details.value.related.length ? [details.value, ...details.value.related] : undefined);
@@ -67,21 +91,39 @@ async function loadComments(id: string) {
   try { comments.value = await svcComments(id); commentsState.value = 'done'; }
   catch { commentsState.value = 'error'; }
 }
-// Watch BOTH details and the element: the old watch(details) fired while
-// the skeleton was still up (videoEl null) and never re-ran once the
-// <video> rendered, so no src was ever set and the player sat at 0:00.
-watch([details, videoEl], async ([d, el]) => {
-  if (!d || !el || attachedForId === d.id) return;
+async function attachCurrent(startAtSec = 0): Promise<void> {
+  const d = details.value, el = videoEl.value;
+  if (!d || !el) return;
+  const seq = ++attachSeq;
   attachedForId = d.id;
-  const attached = await attachPlayer(el, d, { audioOnly: audioOnly.value });
+  const attached = await attachPlayer(el, d, {
+    audioOnly: audioOnly.value, kind: 'watch', startAtSec,
+  });
+  if (seq !== attachSeq || details.value?.id !== d.id) return;
+  controllerAttached = attached;
   if (!attached) {
+    if (native) {
+      // No plain-src fallback on native: it would fight the overlay.
+      // The controller already reported the honest candidate summary.
+      playbackError.value ??= player.playbackError
+        ?? 'Native playback failed for this video.';
+      return;
+    }
     // PlayerController unavailable or every candidate failed: walk the
     // candidate list directly so the user still gets playback or an
     // honest error with a next-stream retry.
     tryNextCandidate(true);
     return;
   }
-  el.play().catch(() => { /* autoplay policy: user presses play */ });
+  playbackError.value = null;
+  if (!native) el.play().catch(() => { /* autoplay policy: user presses play */ });
+}
+// Watch BOTH details and the element: the old watch(details) fired while
+// the skeleton was still up (videoEl null) and never re-ran once the
+// <video> rendered, so no src was ever set and the player sat at 0:00.
+watch([details, videoEl], async ([d, el]) => {
+  if (!d || !el || attachedForId === d.id) return;
+  await attachCurrent();
 });
 function onPlaybackStatus(e: Event) {
   const detail = (e as CustomEvent<{ error: string | null; candidateLabel: string | null }>).detail;
@@ -111,30 +153,57 @@ function tryNextCandidate(fromStart = false) {
 }
 async function retryPlayback() {
   playbackError.value = null;
-  attachedForId = '';
   await nextTick();
-  if (details.value && videoEl.value) {
-    attachedForId = details.value.id;
-    const attached = await attachPlayer(videoEl.value, details.value, { audioOnly: audioOnly.value });
-    if (!attached) tryNextCandidate(true);
-    else videoEl.value.play().catch(() => undefined);
-  }
+  await attachCurrent(player.positionSec);
 }
-function toggleAudioOnly() {
+async function toggleAudioOnly() {
+  const position = native
+    ? player.positionSec : (videoEl.value?.currentTime ?? player.positionSec);
   audioOnly.value = !audioOnly.value;
   player.audioOnly = audioOnly.value;
   // Actually switch streams (audio candidate <-> video candidate),
-  // keeping position, instead of only hiding the picture.
+  // keeping position, instead of only hiding the picture. Re-attach
+  // through the controller in both modes (native overlay hides/shows
+  // with the audio-only flag); plain-src is only the web fallback.
   candidateCursor = 0;
-  void nextTick(() => tryNextCandidate(true));
+  await nextTick();
+  await attachCurrent(position);
+}
+/* ---- native controls bar (below the stage, clear of the overlay) ---- */
+async function toggleNativePlay() {
+  if (player.playing) { player.playing = false; await nativePause(); }
+  else { player.playing = true; await nativePlay(); }
+}
+function onScrub(e: Event) {
+  scrubSec.value = clampSeekSec(
+    Number((e.target as HTMLInputElement).value), displayDuration.value);
+}
+async function commitScrub() {
+  if (scrubSec.value === null) return;
+  const target = scrubSec.value;
+  scrubSec.value = null;
+  player.positionSec = target;
+  await nativeSeek(target);
+}
+async function toggleMuted() {
+  muted.value = !muted.value;
+  await nativeSetMuted(muted.value);
 }
 function onTime() {
+  if (native) return; // position arrives via services callbacks
   const el = videoEl.value; if (!el) return;
   player.positionSec = el.currentTime;
   player.durationSec = (Number.isFinite(el.duration) && el.duration > 0)
     ? el.duration : details.value?.durationSec || player.durationSec || 0;
 }
+function onPlayEvent() { if (!native) player.playing = true; }
+function onPauseEvent() {
+  if (native) return;
+  player.playing = false;
+  persistPosition();
+}
 function onVideoError() {
+  if (native) return; // placeholder has no stream to error
   // Candidate fallthrough inside PlayerController handles load-time
   // errors; this catches post-load failures for the overlay UI.
   if (!playbackError.value && videoEl.value?.error) {
@@ -143,12 +212,21 @@ function onVideoError() {
 }
 function persistPosition() {
   const d = details.value, el = videoEl.value;
-  if (!d || !el || el.currentTime < 5) return;
+  if (!d) return;
+  const position = native ? player.positionSec : (el?.currentTime ?? 0);
+  if (position < 5) return;
+  const duration = native
+    ? (player.durationSec || d.durationSec)
+    : (el?.duration || d.durationSec);
   library.recordHistory({ videoId: d.id, title: d.title, channelName: d.channelName, thumbnail: d.thumbnail,
-    positionSec: el.currentTime, durationSec: el.duration || d.durationSec, watchedAt: Date.now() });
+    positionSec: position, durationSec: duration, watchedAt: Date.now() });
 }
 function onEnded() {
   persistPosition();
+  // Controller-attached playback (incl. all native): services already
+  // advances/navigates from the controller callback. Only the plain-src
+  // fallback advances here.
+  if (controllerAttached) return;
   const next = player.next(true);
   if (next && next.id !== details.value?.id) router.push(`/watch/${next.id}`);
 }
@@ -173,9 +251,20 @@ function createAndAdd() {
   newPlaylist.value = '';
   addTo(p.id);
 }
+const commentLikeCount = (c: CommentItem) => c.likeCount ?? parseCountText(c.likeText);
+const commentLikeLabel = (c: CommentItem) => {
+  const n = commentLikeCount(c);
+  return n !== undefined ? formatCount(n) : (c.likeText ?? '');
+};
 watch(() => route.params.id, load);
 onMounted(() => { load(); saveTimer = setInterval(persistPosition, 10000); });
-onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTimer); });
+onBeforeUnmount(() => {
+  persistPosition();
+  if (saveTimer) clearInterval(saveTimer);
+  // Native overlay must never stick over other pages; playback itself
+  // keeps going behind the mini-player (existing behaviour).
+  if (native) hideNativeOverlay(videoEl.value ?? undefined);
+});
 </script>
 <template>
   <div class="page watch">
@@ -201,16 +290,18 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
               alt=""
               class="audio-art"
             >
+            <!-- Native: poster placeholder; ExoPlayer overlay sits exactly
+                 over this 16:9 rect, controls live below the stage. -->
             <video
               ref="videoEl"
               :poster="details.thumbnail"
-              controls
+              :controls="!native"
               playsinline
               :class="{ hidden: audioOnly }"
               @timeupdate="onTime"
               @loadedmetadata="onTime"
-              @play="player.playing = true"
-              @pause="player.playing = false; persistPosition()"
+              @play="onPlayEvent"
+              @pause="onPauseEvent"
               @ended="onEnded"
               @error="onVideoError"
               @tubora:playback-status="onPlaybackStatus"
@@ -229,7 +320,7 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
                   Retry playback
                 </button>
                 <button
-                  v-if="candidates.length > 1"
+                  v-if="!native && candidates.length > 1"
                   class="btn btn-ghost"
                   @click="tryNextCandidate()"
                 >
@@ -238,6 +329,54 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
               </div>
             </div>
           </div>
+          <div
+            v-if="native"
+            class="native-controls glass"
+            aria-label="Playback controls"
+          >
+            <button
+              class="icon-btn"
+              :aria-label="player.playing ? 'Pause' : 'Play'"
+              @click="toggleNativePlay"
+            >
+              <AppIcon :name="player.playing ? 'pause' : 'play'" :filled="!player.playing" :size="24" />
+            </button>
+            <span class="small time">{{ formatTime(displayPosition) }}</span>
+            <input
+              type="range"
+              min="0"
+              :max="displayDuration || 0"
+              step="1"
+              :value="displayPosition"
+              aria-label="Seek"
+              @input="onScrub"
+              @change="commitScrub"
+            >
+            <span class="small time">{{ formatTime(displayDuration) }}</span>
+            <button
+              class="icon-btn"
+              :aria-label="muted ? 'Unmute' : 'Mute'"
+              :aria-pressed="muted"
+              @click="toggleMuted"
+            >
+              <AppIcon :name="muted ? 'mute' : 'volume'" :size="22" />
+            </button>
+            <button
+              class="icon-btn"
+              :class="{ on: audioOnly }"
+              aria-label="Audio only"
+              :aria-pressed="audioOnly"
+              @click="toggleAudioOnly"
+            >
+              <AppIcon name="audio-only" :size="22" />
+            </button>
+          </div>
+          <p
+            v-if="native && streamLabel && !playbackError"
+            class="muted small stream-label"
+          >
+            {{ streamLabel }}
+          </p>
           <h1 class="title">
             {{ details.title }}
           </h1>
@@ -247,7 +386,10 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
               :to="`/channel/${details.channelId}`"
               class="chan"
             >{{ details.channelName }}</RouterLink>
-            <span class="muted small">{{ [fmtViews(details.viewCount), details.publishedText].filter(Boolean).join(' · ') }}</span>
+            <span
+              class="muted small"
+              :title="details.viewCount !== undefined ? `${formatExact(details.viewCount)} views` : undefined"
+            >{{ [fmtViews(details.viewCount), details.publishedText].filter(Boolean).join(' · ') }}</span>
             <span class="spacer" />
             <button
               class="btn"
@@ -258,47 +400,52 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
             </button>
           </div>
           <div class="row wrap actions">
+            <span
+              v-if="details.likeCount !== undefined"
+              class="chip note"
+              :title="`${formatExact(details.likeCount)} likes`"
+            ><AppIcon name="like" :size="17" /> {{ formatCount(details.likeCount) }}</span>
             <button
               class="chip"
               :aria-pressed="audioOnly"
               @click="toggleAudioOnly"
             >
-              ♪ Audio only
+              <AppIcon name="audio-only" :size="17" /> Audio only
             </button>
             <button
               class="chip"
               :aria-pressed="library.inWatchLater(details.id)"
               @click="summary && session.toast(library.toggleWatchLater(summary) ? 'Saved to Watch Later' : 'Removed from Watch Later', 'ok')"
             >
-              ◷ Watch Later
+              <AppIcon name="watch-later" :size="17" :filled="library.inWatchLater(details.id)" /> Watch Later
             </button>
             <button
               class="chip"
               @click="playlistSheet = true"
             >
-              ＋ Playlist
+              <AppIcon name="playlist" :size="17" /> Playlist
             </button>
             <button
               class="chip"
               @click="summary && (player.enqueue(summary), session.toast('Added to queue', 'ok'))"
             >
-              ☰ Queue
+              <AppIcon name="queue" :size="17" /> Queue
             </button>
             <button
               class="chip"
               @click="download"
             >
-              ⬇ Download
+              <AppIcon name="download" :size="17" /> Download
             </button>
             <span
               v-if="settings.settings.sponsorBlock"
               class="chip note"
               title="SponsorBlock segments are skipped automatically when available"
-            >⛨ SponsorBlock on</span>
+            ><AppIcon name="shield" :size="17" /> SponsorBlock on</span>
             <span
               v-if="details.captions.length"
               class="chip note"
-            >{{ details.captions.length }} caption track{{ details.captions.length === 1 ? '' : 's' }}</span>
+            ><AppIcon name="captions" :size="17" /> {{ details.captions.length }} caption track{{ details.captions.length === 1 ? '' : 's' }}</span>
           </div>
 
           <section class="glass glass-card desc">
@@ -352,16 +499,22 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
                 class="c-avatar"
                 loading="lazy"
               >
+              <span
+                v-else
+                class="c-avatar c-fallback"
+                aria-hidden="true"
+              ><AppIcon name="profile" :size="20" /></span>
               <div>
                 <div class="small">
                   <strong>{{ c.author }}</strong> <span class="muted">{{ c.publishedText }}</span>
                 </div>
                 <p>{{ c.text }}</p>
                 <div
-                  v-if="c.likeText"
-                  class="muted small"
+                  v-if="commentLikeLabel(c)"
+                  class="muted small likes"
+                  :title="commentLikeCount(c) !== undefined ? `${formatExact(commentLikeCount(c))} likes` : undefined"
                 >
-                  ♥ {{ c.likeText }}
+                  <AppIcon name="heart" :size="15" /> {{ commentLikeLabel(c) }}
                 </div>
               </div>
             </article>
@@ -432,6 +585,12 @@ onBeforeUnmount(() => { persistPosition(); if (saveTimer) clearInterval(saveTime
 .playback-error p { margin: 0 0 var(--space-3); overflow-wrap: anywhere; }
 video { width: 100%; aspect-ratio: 16/9; display: block; background: #000; }
 video.hidden { height: 0; aspect-ratio: auto; }
+.native-controls { display: flex; align-items: center; gap: var(--space-2);
+  margin-top: var(--space-3); padding: 6px 10px; border-radius: var(--radius-l); }
+.native-controls input[type='range'] { flex: 1; min-width: 0; accent-color: var(--accent); height: 36px; }
+.native-controls .time { font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; }
+.native-controls .on { color: var(--accent); }
+.stream-label { margin: var(--space-2) 2px 0; }
 .audio-art { width: 100%; aspect-ratio: 16/9; object-fit: cover; }
 .title { font-size: var(--text-l); margin: var(--space-4) 0 var(--space-2); }
 .chan { font-weight: 700; } .chan:hover { color: var(--accent); }
@@ -442,6 +601,8 @@ video.hidden { height: 0; aspect-ratio: auto; }
 .comment { display: flex; gap: var(--space-3); padding: var(--space-3) 0; border-bottom: 1px solid var(--glass-border); }
 .comment p { margin: 2px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .c-avatar { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; flex: none; }
+.c-fallback { display: grid; place-items: center; background: var(--glass-tint-strong); color: var(--ink-2); }
+.likes { display: flex; align-items: center; gap: 5px; margin-top: 2px; }
 .stack { display: grid; gap: var(--space-4); }
 .pick { width: 100%; text-align: left; font-weight: 600; }
 </style>

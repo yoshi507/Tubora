@@ -33,7 +33,7 @@ onMounted(load);
     <EmptyState
       v-if="!library.subscriptions.length"
       title="No subscriptions yet"
-      icon="▦"
+      icon="subscriptions"
       body="Channels you subscribe to live on this device only. Find some via search, or import an existing list in Settings."
     >
       <button
@@ -115,7 +115,7 @@ onMounted(load);
       <EmptyState
         v-else
         title="Community posts"
-        icon="✎"
+        icon="edit"
         body="Posts from your channels will appear here once the extraction route returns them for your subscriptions."
       />
     </template>
