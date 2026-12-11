@@ -804,6 +804,7 @@ export function parsePipedSummary(raw: unknown): VideoSummary | null {
     viewCount: num(v.views),
     publishedText: str(v.uploadedDate) || undefined,
     isLive: v.isShort ? false : undefined,
+    isShort: v.isShort ? true : undefined,
   };
 }
 export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
@@ -1054,6 +1055,7 @@ function mapLocalSummary(raw: unknown): VideoSummary | null {
     viewCount: parseCountText(textOf(n.view_count) || textOf(n.short_view_count)),
     publishedText: textOf(n.published) || undefined,
     isLive: Boolean(n.is_live) || undefined,
+    isShort: n.content_type === 'SHORT' ? true : undefined,
   };
 }
 function summariesFrom(nodes: unknown): VideoSummary[] {

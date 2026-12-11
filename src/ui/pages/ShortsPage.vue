@@ -10,7 +10,7 @@ import {
 } from '@/core/playback/nativePlayer';
 import {
   claimNativePlaybackOwnership, invalidateNativePlaybackOwnership,
-  isNativePlaybackOwner, nativeBoundsForRect, shortsOverlayInsets,
+  isNativePlaybackOwner, shortsNativeBounds,
 } from '@/core/playback';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
@@ -104,6 +104,7 @@ async function loadFeed() {
   detailsCache.clear();
   if (native) {
     nativeLoadedId = '';
+    nativeFrameReady.value = false;
     nativeIntent = false;
     hideNativeOverlay();
     if (nativeOwner()) void TuboraNativePlayer.pause().catch(() => undefined);
@@ -191,6 +192,7 @@ function resolveStream(video: VideoSummary, force = false): Promise<void> {
       // from cache after they started answering 403.
       details = await svcVideo(video.id, { force });
       detailsCache.set(video.id, details);
+      backfillFromDetails(video, details);
       if (native) {
         if (!buildNativePlaybackCandidates(details).length) {
           throw new Error('No playable stream was returned for this short.');
@@ -230,6 +232,29 @@ function resolveStream(video: VideoSummary, force = false): Promise<void> {
   })();
   streamPromises.set(video.id, promise);
   return promise;
+}
+/**
+ * Search routes sometimes omit channel name/id (the screenshot bug:
+ * title with no channel row). Details routes carry them, so patch the
+ * feed item in place once resolved — the overlay meta then shows the
+ * real channel above the title. Dimensions from the largest video
+ * format likewise record the true aspect for later ordering.
+ */
+function backfillFromDetails(video: VideoSummary, details: VideoDetails) {
+  const item = feed.value.find((v) => v.id === video.id) ?? video;
+  if (!item.channelName && details.channelName) item.channelName = details.channelName;
+  if (!item.channelId && details.channelId) item.channelId = details.channelId;
+  if ((!item.title || item.title === 'Untitled') && details.title) item.title = details.title;
+  if (item.durationSec === undefined && details.durationSec) {
+    item.durationSec = details.durationSec;
+  }
+  if (details.isShort) item.isShort = true;
+  if (item.width === undefined || item.height === undefined) {
+    const sized = details.formats
+      .filter((f) => f.hasVideo && f.width && f.height)
+      .sort((a, b) => (b.width! * b.height!) - (a.width! * a.height!))[0];
+    if (sized) { item.width = sized.width; item.height = sized.height; }
+  }
 }
 function retryStream(video: VideoSummary) {
   streamState.delete(video.id);
@@ -272,6 +297,9 @@ function observeSections() {
 /* ---- native shorts engine (direct bridge; one player, current short) ---- */
 let nativeToken = 0;
 let nativeLoadedId = '';
+/** True once the loaded short has rendered (else poster, not the
+ *  previous short's retained TextureView frame, covers the switch). */
+const nativeFrameReady = ref(false);
 let nativeIntent = false;
 let nativeStopped = false;
 let nativeListeners: PluginListenerHandle[] = [];
@@ -284,21 +312,18 @@ function nativeOwner(): boolean {
 }
 function syncNativeBounds(force = false) {
   if (!nativeOwner()) return;
-  const section = sectionEls.get(currentIndex.value);
-  const stage = section?.querySelector('.stage') as HTMLElement | null;
   const current = feed.value[currentIndex.value];
-  const show = Boolean(stage && current && !customising.value
-    && !userPaused.value
+  // Full-bleed behind the transparent WebView (see shortsNativeBounds):
+  // header/rail/meta/progress are web UI over the video, so no insets
+  // shrink or offset the picture. Paused keeps the frame visible under
+  // the big-play button; only loading/error/customise hide it (poster).
+  const show = Boolean(current && !customising.value && nativeFrameReady.value
+    && nativeLoadedId === current.id
     && streamState.get(current.id)?.status === 'ready');
-  const rect = stage?.getBoundingClientRect();
-  const bounds = show && rect
-    ? nativeBoundsForRect(
-      { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      { width: window.innerWidth, height: window.innerHeight },
-      { insets: shortsOverlayInsets(window.innerWidth) })
-    : { x: 0, y: 0, width: 0, height: 0, visible: false };
-  const key = [bounds.x, bounds.y, bounds.width, bounds.height, bounds.visible]
-    .map((v) => Math.round(Number(v))).join(':');
+  const bounds = shortsNativeBounds(
+    { width: window.innerWidth, height: window.innerHeight }, show);
+  const key = [bounds.x, bounds.y, bounds.width, bounds.height,
+    bounds.visible, bounds.resizeMode, bounds.behindWebView].join(':');
   if (!force && key === lastBoundsKey) return;
   lastBoundsKey = key;
   void TuboraNativePlayer.setBounds(bounds).catch(() => undefined);
@@ -306,8 +331,10 @@ function syncNativeBounds(force = false) {
 function hideNativeOverlay() {
   lastBoundsKey = '';
   if (nativeOwner()) {
-    void TuboraNativePlayer.setBounds(
-      { x: 0, y: 0, width: 0, height: 0, visible: false })
+    // Keep behind/zoom mode while hidden so the plugin does not restore
+    // the opaque WebView background under the (transparent) feed.
+    void TuboraNativePlayer.setBounds(shortsNativeBounds(
+      { width: window.innerWidth, height: window.innerHeight }, false))
       .catch(() => undefined);
   }
 }
@@ -318,6 +345,7 @@ async function loadNativeShort(video: VideoSummary): Promise<void> {
   nativeFailures = [];
   const token = nativeToken;
   nativeLoadedId = video.id;
+  nativeFrameReady.value = false;
   nativeStopped = false;
   nativeIntent = !userPaused.value;
   progress[video.id] = 0;
@@ -331,6 +359,7 @@ async function loadNativeShort(video: VideoSummary): Promise<void> {
       autoplay: !userPaused.value,
     }));
     if (!isNativePlaybackOwner(token)) return;
+    nativeFrameReady.value = true;
     syncNativeBounds(true);
   } catch (e) {
     if (!isNativePlaybackOwner(token)) return;
@@ -365,11 +394,15 @@ function subscribeNative() {
     if (event.durationMs > 0) {
       progress[current.id] = Math.min(1, event.positionMs / event.durationMs);
     }
-    if (event.state === 'playing') nativeIntent = true;
+    if (event.state === 'playing') {
+      nativeIntent = true;
+      if (!nativeFrameReady.value) { nativeFrameReady.value = true; syncNativeBounds(true); }
+    }
     else if (event.state === 'paused' || event.state === 'ended') {
       nativeIntent = false;
     } else if (event.state === 'error') {
       nativeIntent = false;
+      nativeFrameReady.value = false;
       streamState.set(current.id, { status: 'error' });
       hideNativeOverlay();
     }
@@ -405,6 +438,7 @@ function subscribeNative() {
     else if (event.action === 'play') { userPaused.value = false; nativeIntent = true; }
     else if (event.action === 'stop') {
       userPaused.value = true; nativeIntent = false; nativeStopped = true;
+      nativeFrameReady.value = false;
       hideNativeOverlay();
     }
   }));
@@ -462,6 +496,7 @@ function activate(index: number) {
     // Previous short must not keep sounding over the next poster while
     // it resolves; the new load supersedes it once ready.
     nativeIntent = false;
+    nativeFrameReady.value = false;
     hideNativeOverlay();
     if (nativeOwner()) void TuboraNativePlayer.pause().catch(() => undefined);
   }
@@ -486,7 +521,7 @@ function togglePlay() {
     if (nativeIntent && nativeLoadedId === video.id) {
       userPaused.value = true;
       nativeIntent = false;
-      hideNativeOverlay(); // poster + big-play button show through
+      // Frame stays full-bleed behind the big-play button (no poster jump).
       void TuboraNativePlayer.pause().catch(() => undefined);
     } else {
       userPaused.value = false;
@@ -504,6 +539,21 @@ function setMuted(value: boolean) {
   for (const el of videoEls.values()) el.muted = value;
   if (native) void TuboraNativePlayer.setMuted({ muted: value }).catch(() => undefined);
   persist({ ...prefs.value, muted: value });
+}
+/* The native video sits behind the WebView, so taps/swipes land here:
+ * feed scroll-snap handles swipes; a genuine tap (not a swipe, not a
+ * rail/meta control) toggles play. */
+let stagePointer: { x: number; y: number } | null = null;
+function onStagePointerDown(event: PointerEvent) {
+  stagePointer = { x: event.clientX, y: event.clientY };
+}
+function onStageClick(event: MouseEvent, index: number) {
+  if (index !== currentIndex.value) return;
+  if ((event.target as HTMLElement).closest('button, a')) return;
+  if (stagePointer
+    && Math.hypot(event.clientX - stagePointer.x,
+      event.clientY - stagePointer.y) > 12) return;
+  togglePlay();
 }
 function onTimeUpdate(video: VideoSummary, event: Event) {
   const el = event.target as HTMLVideoElement;
@@ -541,6 +591,15 @@ function onKey(event: KeyboardEvent) {
   else if (event.key === 'm' || event.key === 'M') setMuted(!muted.value);
 }
 
+const showFeed = computed(() => !showPicker.value && !loading.value
+  && !error.value && feed.value.length > 0);
+watch(showFeed, (show) => {
+  // Transparent page background only while the feed (and the native
+  // video behind it) is on screen; setup/loading/error stay opaque.
+  document.documentElement.classList.toggle(
+    'tubora-shorts-native', native && show);
+}, { immediate: true });
+
 watch(customising, (open) => {
   if (open) {
     for (const el of videoEls.values()) el.pause();
@@ -565,6 +624,7 @@ onMounted(() => {
   if (!showPicker.value) void loadFeed();
 });
 onBeforeUnmount(() => {
+  document.documentElement.classList.remove('tubora-shorts-native');
   removeEventListener('keydown', onKey);
   observer?.disconnect();
   for (const el of videoEls.values()) el.pause();
@@ -660,6 +720,7 @@ onBeforeUnmount(() => {
     v-else
     ref="feedEl"
     class="shorts-feed"
+    :class="{ 'is-native-behind': native }"
     aria-label="Shorts feed"
     @scroll.passive="syncNativeBounds()"
   >
@@ -694,11 +755,19 @@ onBeforeUnmount(() => {
       :data-index="index"
       :aria-label="video.title"
     >
-      <div class="stage">
-        <!-- Native: poster stays as the placeholder behind the overlay
-             (shrunk clear of rail/meta); no web <video> is created. -->
+      <div
+        class="stage"
+        @pointerdown.passive="onStagePointerDown"
+        @click="onStageClick($event, index)"
+      >
+        <!-- Native: video renders full-bleed behind the WebView, so the
+             current ready short needs no poster (it would cover the
+             video); poster covers loading/error and off-screen shorts. -->
         <img
-          v-if="native || streamState.get(video.id)?.status !== 'ready'"
+          v-if="!native
+            ? streamState.get(video.id)?.status !== 'ready'
+            : index !== currentIndex || !nativeFrameReady
+              || streamState.get(video.id)?.status !== 'ready'"
           :src="`https://i.ytimg.com/vi/${video.id}/oardefault.jpg`"
           alt=""
           class="poster"
@@ -933,6 +1002,21 @@ onBeforeUnmount(() => {
   scroll-snap-type: y mandatory; overscroll-behavior: contain;
   scrollbar-width: none; background: #000;
 }
+/* Native video renders behind the WebView: page/feed/stage backgrounds
+ * must be transparent over it or they would paint over the picture.
+ * Header, rail, meta and progress (web UI) then sit over the video. */
+:global(html.tubora-shorts-native body) { background: transparent; }
+:global(html.tubora-shorts-native body::before) { display: none; }
+.shorts-feed.is-native-behind { background: transparent; }
+.shorts-feed.is-native-behind .stage { background: transparent; }
+/* Legibility scrims over the video, under the header/meta/rail. */
+.shorts-feed::before {
+  content: ''; position: fixed; z-index: 2; pointer-events: none;
+  top: 0; left: 0; right: 0;
+  height: calc(var(--topbar-h) + var(--safe-top) + 96px);
+  background: linear-gradient(to bottom, rgba(0,0,0,.45), transparent);
+}
+@media (min-width: 820px) { .shorts-feed::before { left: var(--rail-w); } }
 .shorts-feed::-webkit-scrollbar { display: none; }
 @media (min-width: 820px) { .shorts-feed { left: var(--rail-w); } }
 
@@ -950,7 +1034,9 @@ onBeforeUnmount(() => {
 .warn-chip { background: rgba(120,72,0,.65); color: #fff; border-color: rgba(255,255,255,.25); }
 
 .short {
-  height: 100dvh; scroll-snap-align: start; scroll-snap-stop: always;
+  /* Exactly the feed viewport (not 100dvh, which can exceed it and push
+   * meta/progress below the visible bottom edge). */
+  height: 100%; scroll-snap-align: start; scroll-snap-stop: always;
   display: grid; place-items: center;
 }
 .stage {
@@ -960,18 +1046,23 @@ onBeforeUnmount(() => {
 @media (min-width: 820px) {
   .stage { height: min(100%, 920px); border-radius: var(--radius-l); }
 }
+.stage::after {
+  content: ''; position: absolute; z-index: 2; pointer-events: none;
+  left: 0; right: 0; bottom: 0; height: 42%;
+  background: linear-gradient(to top, rgba(0,0,0,.55), transparent);
+}
 .poster, .stage video {
   position: absolute; inset: 0; width: 100%; height: 100%;
   object-fit: cover; display: block; background: #000;
 }
 .big-play {
-  position: absolute; inset: 0; margin: auto; width: 76px; height: 76px;
+  position: absolute; z-index: 3; inset: 0; margin: auto; width: 76px; height: 76px;
   border-radius: 50%; color: #fff; display: grid; place-items: center;
   background: rgba(10,14,22,.5); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,.3);
 }
 .stage-note {
-  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  position: absolute; z-index: 3; left: 50%; top: 50%; transform: translate(-50%, -50%);
   color: #fff; text-align: center; padding: var(--space-4);
   background: rgba(10,14,22,.55); border-radius: var(--radius-m); backdrop-filter: blur(12px);
   max-width: calc(100% - 32px);
@@ -981,12 +1072,13 @@ onBeforeUnmount(() => {
 
 .meta {
   position: absolute; z-index: 3; left: 14px; right: 84px;
-  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 30px);
+  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 40px);
   color: #fff; text-shadow: 0 1px 8px rgba(0,0,0,.65); pointer-events: none;
 }
-@media (min-width: 820px) { .meta { bottom: 34px; } }
+@media (min-width: 820px) { .meta { bottom: 44px; } }
 .meta a { pointer-events: auto; }
-.channel { display: flex; align-items: center; gap: 9px; font-weight: 750; margin: 0 0 8px; color: #fff; }
+.channel { display: flex; align-items: center; gap: 9px; font-weight: 750; margin: 0 0 8px; color: #fff; min-width: 0; }
+.channel > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-avatar {
   width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
   background: linear-gradient(140deg, var(--accent), #7c3aed); color: #fff;
@@ -999,10 +1091,10 @@ onBeforeUnmount(() => {
 
 .rail-actions {
   position: absolute; z-index: 3; right: 10px;
-  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 34px);
+  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 44px);
   display: grid; gap: 14px; justify-items: center;
 }
-@media (min-width: 820px) { .rail-actions { bottom: 40px; } }
+@media (min-width: 820px) { .rail-actions { bottom: 50px; } }
 .action {
   display: grid; justify-items: center; gap: 3px; color: #fff;
   font-size: .72rem; font-weight: 700; text-shadow: 0 1px 6px rgba(0,0,0,.65);
@@ -1017,10 +1109,12 @@ onBeforeUnmount(() => {
 
 .progress-track {
   position: absolute; z-index: 4; left: 0; right: 0;
-  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 14px);
+  /* Above the floating bottom nav (its top edge is bottombar-h + 10px
+   * + safe-bottom from the screen bottom), never at the screen edge. */
+  bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 22px);
   height: 3px; background: rgba(255,255,255,.25);
 }
-@media (min-width: 820px) { .progress-track { bottom: 0; } }
+@media (min-width: 820px) { .progress-track { bottom: 12px; left: 12px; right: 12px; border-radius: 3px; } }
 .progress-track > i { display: block; height: 100%; background: var(--accent); }
 
 .loading-more {

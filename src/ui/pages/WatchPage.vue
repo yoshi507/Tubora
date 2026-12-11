@@ -639,41 +639,75 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
-.watch { max-width: 1500px; }
-.layout { display: grid; gap: var(--space-5); }
+.watch { max-width: 1500px; min-width: 0; }
+/* minmax(0,1fr), not an implicit auto column: an auto grid column sizes
+   to its widest child's min-content (up-next row, long title/URL), which
+   at 360-412px pushed the stage, title and Subscribe past the right
+   edge. Every level below also gets min-width:0 so flex/grid children
+   can actually shrink instead of forcing the column wide. */
+.layout { display: grid; gap: var(--space-5); grid-template-columns: minmax(0, 1fr);
+  min-width: 0; max-width: 100%; }
 @media (min-width: 1080px) { .layout { grid-template-columns: minmax(0, 1fr) 380px; } }
-.stage { border-radius: var(--radius-l); overflow: hidden; padding: 0; background: #000; position: relative; }
+.main, .upnext { min-width: 0; max-width: 100%; }
+.stage { border-radius: var(--radius-l); overflow: hidden; padding: 0; background: #000; position: relative;
+  width: 100%; max-width: 100%; min-width: 0; }
 .playback-error { position: absolute; inset: auto 12px 12px; padding: var(--space-3) var(--space-4);
+  max-width: calc(100% - 24px);
   border-radius: var(--radius-m); background: color-mix(in srgb, #000 72%, transparent); color: #fff; }
 .playback-error p { margin: 0 0 var(--space-3); overflow-wrap: anywhere; }
-video { width: 100%; aspect-ratio: 16/9; display: block; background: #000; }
+/* Long stream labels ("Try next stream (now: ...)") wrap inside the pill. */
+.playback-error .btn { white-space: normal; text-align: center; overflow-wrap: anywhere; }
+/* The native overlay is positioned from this element's rect (clamped to
+   the viewport in nativeBoundsForRect), so the rect itself must fit. */
+video { width: 100%; max-width: 100%; min-width: 0; aspect-ratio: 16/9; display: block; background: #000; }
 video.hidden { height: 0; aspect-ratio: auto; }
 .native-controls { display: flex; align-items: center; gap: var(--space-2);
-  margin-top: var(--space-3); padding: 6px 10px; border-radius: var(--radius-l); }
+  margin-top: var(--space-3); padding: 6px 10px; border-radius: var(--radius-l);
+  min-width: 0; max-width: 100%; }
 .native-controls input[type='range'] { flex: 1; min-width: 0; accent-color: var(--accent); height: 36px; }
-.native-controls .time { font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; }
+.native-controls .time { font-variant-numeric: tabular-nums; min-width: 38px; text-align: center; flex: none; }
 .native-controls .on { color: var(--accent); }
-.stream-label { margin: var(--space-2) 2px 0; }
-.audio-art { width: 100%; aspect-ratio: 16/9; object-fit: cover; }
-.title { font-size: var(--text-l); margin: var(--space-4) 0 var(--space-2); }
-.chan { font-weight: 700; } .chan:hover { color: var(--accent); }
+@media (max-width: 480px) {
+  .native-controls { gap: 4px; padding: 6px; }
+  .native-controls .time { min-width: 32px; }
+}
+.stream-label { margin: var(--space-2) 2px 0; overflow-wrap: anywhere; }
+.audio-art { width: 100%; max-width: 100%; aspect-ratio: 16/9; object-fit: cover; }
+.title { font-size: var(--text-l); margin: var(--space-4) 0 var(--space-2); overflow-wrap: anywhere; }
+/* Channel / views shrink and wrap; Subscribe keeps its full label and
+   wraps to its own line rather than being clipped off the right edge. */
+.meta .chan { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.chan:hover { color: var(--accent); }
+.meta .btn { flex: none; white-space: nowrap; }
 .actions { margin: var(--space-3) 0 var(--space-4); } .note { cursor: default; }
-.desc p { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
+/* Action chips wrap their text inside the pill if one is wider than the
+   row (e.g. caption-track count at larger text sizes). */
+.actions .chip { white-space: normal; text-align: center; overflow-wrap: anywhere; }
+.desc { min-width: 0; max-width: 100%; }
+.desc p { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; word-break: break-word; }
 .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .more { color: var(--accent); font-weight: 700; padding: 6px 0 0; }
-.comments-button { display: block; width: 100%; text-align: left; margin-top: var(--space-4);
+.comments-button { display: block; width: 100%; max-width: 100%; min-width: 0; text-align: left; margin-top: var(--space-4);
   transition: transform .15s var(--ease), background .15s; }
 .comments-button:active { transform: scale(.99); }
-.cb-head { display: flex; align-items: center; gap: var(--space-2); }
-.cb-preview, .cb-skeleton { display: flex; gap: var(--space-3); align-items: flex-start; margin-top: var(--space-3); }
+.cb-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.cb-head strong { min-width: 0; overflow-wrap: anywhere; }
+.cb-preview, .cb-skeleton { display: flex; gap: var(--space-3); align-items: flex-start; margin-top: var(--space-3); min-width: 0; max-width: 100%; }
 .cb-avatar { width: 32px; height: 32px; border-radius: 50%; object-fit: cover; flex: none; }
 .cb-fallback { display: grid; place-items: center; background: var(--glass-tint-strong); color: var(--ink-2); }
 .cb-text { display: grid; gap: 1px; min-width: 0; }
+.cb-text strong { overflow-wrap: anywhere; }
 .cb-body { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere; color: var(--ink-2); }
-.cb-empty { display: block; margin-top: var(--space-2); }
+.cb-empty { display: block; margin-top: var(--space-2); overflow-wrap: anywhere; }
 .cb-skel-avatar { width: 32px; height: 32px; border-radius: 50%; flex: none; }
-.cb-skel-line { height: 16px; flex: 1; align-self: center; }
-.stack { display: grid; gap: var(--space-4); }
-.pick { width: 100%; text-align: left; font-weight: 600; }
+.cb-skel-line { height: 16px; flex: 1; min-width: 0; align-self: center; }
+.stack { display: grid; gap: var(--space-4); grid-template-columns: minmax(0, 1fr); min-width: 0; max-width: 100%; }
+.pick { width: 100%; max-width: 100%; text-align: left; font-weight: 600; }
+.pick span { overflow-wrap: anywhere; }
+/* Playlist sheet: input shrinks (or the row wraps) instead of pushing
+   Create off the sheet's right edge. */
+form.row { flex-wrap: wrap; }
+form.row .field { flex: 1 1 160px; min-width: 0; }
+form.row .btn { flex: none; }
 </style>

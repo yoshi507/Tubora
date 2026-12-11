@@ -4,6 +4,25 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-11
+
+### Fixed
+- Shorts play full-bleed: the native video now sits behind the WebView
+  filling the viewport with aspect-fill cropping, so header, action rail,
+  channel/title and progress draw over the video instead of the video
+  being shrunk into an offset letterboxed rect. Feed prefers flagged/
+  vertical shorts and drops known-landscape clips when alternatives exist;
+  missing channel names are backfilled from resolved details.
+- Music home sections actually render their results: section state was
+  mutated through a raw object bypassing Vue reactivity, so the timeout
+  fired but skeletons never cleared. Sections now have a 12s deadline
+  with staggered fallbacks (interest mix, trending) and diagnostic
+  error/retry cards. Same reactivity fix applied to Home sections.
+- Watch page no longer overflows horizontally at phone widths: layout
+  columns can shrink below min-content, up-next rows/chips wrap, long
+  titles and URLs break, and an overflow-x guard stops right-edge
+  cropping (Subscribe, titles) at 360-412px.
+
 ## [0.1.8] - 2026-12-11
 
 ### Fixed

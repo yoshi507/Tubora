@@ -208,3 +208,202 @@ export function withSectionTimeout<T>(
     );
   });
 }
+
+/**
+ * Get-or-create a record entry, returning the value *read back* from the
+ * record. This matters when the record is a Vue `reactive()` proxy:
+ * `record[key] ??= {...}` evaluates to the raw object just assigned, so
+ * mutating that reference bypasses the proxy and never triggers a
+ * re-render — a section that flips loading/error/tracks on the raw
+ * object stays on its skeleton forever even though its timeout fired.
+ * Reading `record[key]` back returns the proxy, whose mutations render.
+ */
+export function ensureRecordEntry<T>(
+  record: Record<string, T>, key: string, create: () => T,
+): T {
+  if (!record[key]) record[key] = create();
+  return record[key];
+}
+
+/* ------------------------------------------------------ music sections */
+
+/**
+ * Music sections get a much tighter budget than home sections: the
+ * extraction ladder is local-first and sequential (local clients, then
+ * instances), so one search can legitimately take minutes when local
+ * routes hang. 12s is the hard deadline for the whole section; fallback
+ * candidates are staggered in while the primary is still pending so a
+ * hung primary doesn't eat the entire budget before anything else tries.
+ */
+export const MUSIC_SECTION_TIMEOUT_MS = 12_000;
+export const MUSIC_FALLBACK_STAGGER_MS = 3_000;
+
+export interface MusicCandidate {
+  kind: 'search' | 'trending';
+  /** Human-readable label for diagnostics, e.g. `search "Tech music"`. */
+  label: string;
+  query?: string;
+  /** True for the section's own query/trending; false for fallbacks. */
+  primary: boolean;
+}
+
+/**
+ * Ordered candidates for a music section: its own query first, then a
+ * broader mix query, then trending (or, for the trending section,
+ * trending first and music searches behind it). De-duplicated by label.
+ */
+export function musicSectionCandidates(section: MusicSection): MusicCandidate[] {
+  const search = (query: string, primary = false): MusicCandidate => ({
+    kind: 'search', label: `search "${query}"`, query, primary,
+  });
+  const trending = (primary = false): MusicCandidate => ({
+    kind: 'trending', label: 'trending', primary,
+  });
+  const raw = section.kind === 'interest-music'
+    ? [
+      search(section.query ?? interestMusicQuery(section.interest ?? ''), true),
+      search(section.interest ? `${section.interest} music mix` : 'music mix'),
+      search('music mix'),
+      trending(),
+    ]
+    : [trending(true), search('trending music'), search('music mix')];
+  const seen = new Set<string>();
+  return raw.filter((c) => {
+    if (seen.has(c.label)) return false;
+    seen.add(c.label);
+    return true;
+  });
+}
+
+export interface MusicSectionDeps<T> {
+  search: (query: string) => Promise<T[]>;
+  trending: () => Promise<T[]>;
+  /** Extra diagnostics for a failed candidate (e.g. routes tried). */
+  describeError?: (err: unknown) => string[];
+}
+export interface MusicSectionResult<T> {
+  tracks: T[];
+  /** Label of the candidate that supplied the tracks. */
+  source: string;
+  /** True when a fallback (not the section's own query) supplied them. */
+  usedFallback: boolean;
+  /** Per-candidate outcome lines, for diagnostics. */
+  attempts: string[];
+}
+
+/** Section failure carrying per-candidate diagnostics for the error card. */
+export class MusicSectionError extends Error {
+  readonly attempts: string[];
+  constructor(message: string, attempts: string[]) {
+    super(message);
+    this.name = 'MusicSectionError';
+    this.attempts = attempts;
+  }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Load one music section with staggered parallel candidates and a hard
+ * deadline. The primary starts immediately; each fallback starts
+ * `staggerMs` after the previous one *only if nothing has succeeded
+ * yet*, so the common fast path costs exactly one request while a hung
+ * or empty primary still gets help well inside the deadline. The first
+ * non-empty result wins; empty results and failures are recorded as
+ * attempts and the remaining candidates keep racing. Rejects with a
+ * MusicSectionError (diagnostics attached) when every candidate has
+ * settled empty/failed, or at the deadline — whichever comes first —
+ * so the caller can always swap the skeleton for error+retry.
+ * Late-settling candidates are handled, never unhandled rejections.
+ */
+export function loadMusicSection<T>(
+  section: MusicSection,
+  deps: MusicSectionDeps<T>,
+  opts: { timeoutMs?: number; staggerMs?: number } = {},
+): Promise<MusicSectionResult<T>> {
+  const timeoutMs = opts.timeoutMs ?? MUSIC_SECTION_TIMEOUT_MS;
+  const staggerMs = opts.staggerMs ?? MUSIC_FALLBACK_STAGGER_MS;
+  const candidates = musicSectionCandidates(section);
+  return new Promise<MusicSectionResult<T>>((resolve, reject) => {
+    const attempts: string[] = [];
+    let done = false;
+    let launched = 0;
+    let settled = 0;
+    let staggerTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const deadlineTimer = setTimeout(() => {
+      const pending = candidates.slice(0, launched).map((c) => c.label);
+      finish(() => reject(new MusicSectionError(
+        `"${section.title}" timed out after ${Math.round(timeoutMs / 1000)}s.`,
+        [...attempts, `still waiting on: ${pending.join(', ') || 'nothing launched'}`])));
+    }, timeoutMs);
+
+    function finish(fn: () => void) {
+      if (done) return;
+      done = true;
+      clearTimeout(deadlineTimer);
+      if (staggerTimer) clearTimeout(staggerTimer);
+      fn();
+    }
+    function failIfExhausted() {
+      if (launched === candidates.length && settled === launched) {
+        finish(() => reject(new MusicSectionError(
+          `No tracks loaded for "${section.title}".`, attempts)));
+      }
+    }
+    /** Launch the next candidate now and re-arm the stagger for the one after. */
+    function launchNext() {
+      if (done || launched >= candidates.length) return;
+      if (staggerTimer) clearTimeout(staggerTimer);
+      const candidate = candidates[launched];
+      launched += 1;
+      if (launched < candidates.length && staggerMs > 0)
+        staggerTimer = setTimeout(launchNext, staggerMs);
+      let run: Promise<T[]>;
+      try {
+        run = candidate.kind === 'search'
+          ? deps.search(candidate.query ?? '')
+          : deps.trending();
+      } catch (err) {
+        run = Promise.reject(err);
+      }
+      Promise.resolve(run).then(
+        (tracks) => {
+          settled += 1;
+          if (done) return;
+          if (tracks.length) {
+            attempts.push(`${candidate.label}: ${tracks.length} tracks`);
+            finish(() => resolve({
+              tracks,
+              source: candidate.label,
+              usedFallback: !candidate.primary,
+              attempts,
+            }));
+          } else {
+            attempts.push(`${candidate.label}: returned no tracks`);
+            launchNext(); // empty primary: don't wait out the stagger
+            failIfExhausted();
+          }
+        },
+        (err: unknown) => {
+          settled += 1;
+          if (done) return;
+          const extra = deps.describeError?.(err) ?? [];
+          attempts.push(
+            `${candidate.label}: ${errorText(err)}`
+            + (extra.length ? ` (${extra.join('; ')})` : ''));
+          launchNext(); // failed primary: fall back immediately
+          failIfExhausted();
+        },
+      );
+    }
+
+    if (staggerMs <= 0) {
+      while (launched < candidates.length && !done) launchNext();
+    } else {
+      launchNext();
+    }
+  });
+}

@@ -62,7 +62,7 @@ html.larger-text { font-size: 118%; }
 html[data-glass="off"] .glass { backdrop-filter: none; -webkit-backdrop-filter: none; }
 .glass-strong { background: var(--glass-tint-strong); }
 .glass-pill { border-radius: var(--radius-pill); }
-.glass-card { border-radius: var(--radius-l); padding: var(--space-4); }
+.glass-card { border-radius: var(--radius-l); padding: var(--space-4); min-width: 0; max-width: 100%; }
 
 /*
  * Performance: backdrop-filter is the single most expensive thing we ask

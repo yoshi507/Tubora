@@ -147,37 +147,76 @@ function knownDuration(video: Pick<VideoSummary, 'durationSec'>): number | null 
   return typeof d === 'number' && Number.isFinite(d) && d > 0 ? d : null;
 }
 
+export type ShortAspect = 'vertical' | 'square' | 'landscape' | 'unknown';
+
 /**
- * Likely a short: not live, and either a known duration within the shorts
- * limit, or an unknown duration with a shorts hint in the title. Known-long
- * videos are never shorts, whatever the title says.
+ * Aspect from route-reported dimensions, when available. A small dead
+ * zone around 1:1 counts as square (near-square crops fine either way);
+ * absent/invalid dimensions are `unknown`, never guessed from the
+ * thumbnail (routes serve 16:9 thumbnails for vertical shorts too).
+ */
+export function shortAspect(
+  video: Pick<VideoSummary, 'width' | 'height'>,
+): ShortAspect {
+  const { width, height } = video;
+  if (typeof width !== 'number' || typeof height !== 'number'
+    || !Number.isFinite(width) || !Number.isFinite(height)
+    || width <= 0 || height <= 0) return 'unknown';
+  if (height >= width * 1.05) return 'vertical';
+  if (width >= height * 1.05) return 'landscape';
+  return 'square';
+}
+
+/** Route-flagged or genuinely vertical — the real Shorts shape. */
+export function isVerticalShort(video: VideoSummary): boolean {
+  return video.isShort === true || shortAspect(video) === 'vertical';
+}
+
+/**
+ * Likely a short: not live, never known-long, and either route-flagged /
+ * vertical, a known duration within the shorts limit, or an unknown
+ * duration with a shorts hint in the title.
  */
 export function isLikelyShort(video: VideoSummary): boolean {
   if (!video.id || video.isLive) return false;
   const duration = knownDuration(video);
-  if (duration !== null) return duration <= MAX_SHORT_DURATION_SEC;
+  if (duration !== null && duration > MAX_SHORT_DURATION_SEC) return false;
+  if (isVerticalShort(video)) return true;
+  if (duration !== null) return true;
   return SHORTS_HEURISTIC.test(video.title);
 }
 
-/** Ordering tier inside a bucket: classic shorts first, unknown last. */
-function shortTier(video: VideoSummary): number {
+/**
+ * Ordering tier inside a bucket, best first: real vertical/flagged
+ * shorts, then classic-length, then longer/unknown, with known
+ * landscape last (it only ever fills a feed that has nothing better —
+ * aspect-fill cropping makes it watchable, not preferable).
+ */
+export function shortTier(video: VideoSummary): number {
+  if (shortAspect(video) === 'landscape' && video.isShort !== true) return 3;
+  if (isVerticalShort(video)) return 0;
   const duration = knownDuration(video);
-  if (duration === null) return 2;
-  return duration <= PREFERRED_SHORT_DURATION_SEC ? 0 : 1;
+  if (duration !== null && duration <= PREFERRED_SHORT_DURATION_SEC) return 1;
+  return 2;
 }
 
 /**
  * Filter one interest's search results down to shorts, best first.
- * If strict filtering would empty the bucket, unknown-duration results
- * (never known-long ones) are kept so a route that omits durations does
- * not blank the feed.
+ * Known-landscape results are dropped whenever the bucket has anything
+ * else (a 16:9 clip is not a short, whatever its duration); if they are
+ * all a route returned they are kept, so the feed never empties over
+ * aspect alone. Likewise, if strict filtering would empty the bucket,
+ * unknown-duration results (never known-long ones) are kept so a route
+ * that omits durations does not blank the feed.
  */
 export function filterShorts(videos: readonly VideoSummary[]): VideoSummary[] {
   const strict = videos.filter(isLikelyShort);
   const kept = strict.length
     ? strict
     : videos.filter((v) => v.id && !v.isLive && knownDuration(v) === null);
-  return kept
+  const nonLandscape = kept.filter((v) => shortTier(v) < 3);
+  const pool = nonLandscape.length ? nonLandscape : kept;
+  return pool
     .map((video, index) => ({ video, index }))
     .sort((a, b) => shortTier(a.video) - shortTier(b.video) || a.index - b.index)
     .map(({ video }) => video);
@@ -212,7 +251,16 @@ export function buildShortsFeed(
   const seen = new Set(options.excludeIds ?? []);
   const prepared = buckets.map((bucket) => {
     const filtered = filterShorts(bucket);
-    return options.rng ? shuffled(filtered, options.rng) : filtered;
+    if (!options.rng) return filtered;
+    // Shuffle within each tier only: a plain shuffle would undo the
+    // vertical-first ordering filterShorts just applied.
+    const tiers = new Map<number, VideoSummary[]>();
+    for (const video of filtered) {
+      const tier = shortTier(video);
+      tiers.set(tier, [...(tiers.get(tier) ?? []), video]);
+    }
+    return [...tiers.keys()].sort((a, b) => a - b)
+      .flatMap((tier) => shuffled(tiers.get(tier) ?? [], options.rng!));
   });
   const out: VideoSummary[] = [];
   const limit = options.limit ?? Number.POSITIVE_INFINITY;

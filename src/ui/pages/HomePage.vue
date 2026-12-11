@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
-import { dedupeSectionVideos, initialFetchSectionIds, needsOnboarding, planHomeSections, sectionItemCap, withSectionTimeout, type HomeSection } from '@/core/homeFeed';
+import { dedupeSectionVideos, ensureRecordEntry, initialFetchSectionIds, needsOnboarding, planHomeSections, sectionItemCap, withSectionTimeout, type HomeSection } from '@/core/homeFeed';
 import { getCached, setCached } from '@/core/resultCache';
 import { svcSearch, svcSubscriptionFeed, svcTrending } from '@/stores/services';
 import { useLibraryStore } from '@/stores/library';
@@ -66,7 +66,7 @@ function sectionCacheKey(section: HomeSection): string {
 }
 /** Seed a section from cache; returns true when fresh enough to skip fetching. */
 function seedFromCache(section: HomeSection): boolean {
-  const state = (sections[section.id] ??= { loading: false, started: false, error: null, videos: [] });
+  const state = ensureRecordEntry(sections, section.id, () => ({ loading: false, started: false, error: null, videos: [] }));
   const cached = getCached<VideoSummary[]>(sectionCacheKey(section), HOME_FRESH_MS);
   if (!cached?.value.length) return false;
   if (!state.videos.length) state.videos = cached.value;
@@ -75,7 +75,7 @@ function seedFromCache(section: HomeSection): boolean {
 
 /** Load (or retry) one section; a failure only affects that section. */
 async function loadSection(section: HomeSection, gen = generation, force = false) {
-  const state = (sections[section.id] ??= { loading: false, started: false, error: null, videos: [] });
+  const state = ensureRecordEntry(sections, section.id, () => ({ loading: false, started: false, error: null, videos: [] }));
   state.started = true;
   const fresh = seedFromCache(section);
   if (fresh && !force) { state.loading = false; state.error = null; return; }
@@ -141,7 +141,7 @@ function loadAll() {
   const initial = initialFetchSectionIds(plan.value);
   for (const section of plan.value) {
     if (section.kind === 'continue') continue;
-    const state = (sections[section.id] ??= { loading: false, started: false, error: null, videos: [] });
+    const state = ensureRecordEntry(sections, section.id, () => ({ loading: false, started: false, error: null, videos: [] }));
     if (initial.has(section.id)) {
       void loadSection(section, gen); // parallel, not a waterfall
     } else {

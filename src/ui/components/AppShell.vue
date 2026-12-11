@@ -184,6 +184,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
 </template>
 <style scoped>
 .topbar { position: sticky; top: calc(8px + var(--safe-top)); z-index: 70; margin: calc(8px + var(--safe-top)) 12px 0;
+  max-width: calc(100% - 24px); min-width: 0;
   height: var(--topbar-h); border-radius: var(--radius-pill); display: flex; align-items: center; gap: var(--space-3);
   padding: 0 10px 0 16px; }
 @media (min-width: 820px) { .topbar { margin-left: calc(var(--rail-w) + 24px); margin-right: 24px; } }
@@ -196,7 +197,9 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
 .search-btn { width: 44px; height: 44px; }
 .search-btn.active { background: var(--accent); color: var(--accent-ink); }
 .avatar { width: 40px; height: 40px; border-radius: 50%; color: #fff; font-weight: 800; flex: none; box-shadow: var(--glass-specular), var(--glass-shadow); }
-.content { min-height: 60dvh; }
+/* overflow-x:clip here is sticky-safe: the sticky .topbar is a sibling
+   of .content, not inside it, and clip creates no scroll container. */
+.content { min-height: 60dvh; min-width: 0; max-width: 100%; overflow-x: clip; }
 @media (min-width: 820px) { .content { margin-left: var(--rail-w); } }
 
 .rail { display: none; }

@@ -2,9 +2,12 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
-import { dedupeSectionVideos, planMusicSections, withSectionTimeout, type MusicSection } from '@/core/homeFeed';
+import {
+  MUSIC_SECTION_TIMEOUT_MS, dedupeSectionVideos, ensureRecordEntry,
+  loadMusicSection, planMusicSections, withSectionTimeout, type MusicSection,
+} from '@/core/homeFeed';
 import { getCached, setCached } from '@/core/resultCache';
-import { svcSearch, svcTrending } from '@/stores/services';
+import { routesTriedOf, svcSearch, svcTrending } from '@/stores/services';
 import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
 import { useSettingsStore } from '@/stores/settings';
@@ -20,22 +23,41 @@ const settings = useSettingsStore();
 const query = ref('');
 
 const plan = computed(() => planMusicSections(settings.settings.interests));
-interface SectionState { loading: boolean; error: unknown; tracks: VideoSummary[] }
+interface SectionState {
+  loading: boolean;
+  error: unknown;
+  tracks: VideoSummary[];
+  /** Set when fallback candidates supplied the tracks (shown as a note). */
+  note: string;
+}
 const sections = reactive<Record<string, SectionState>>({});
 let generation = 0;
+const attempts = new Map<string, number>();
 
-async function fetchSection(section: MusicSection): Promise<VideoSummary[]> {
-  if (section.kind === 'interest-music')
-    return (await svcSearch(section.query ?? '', { type: 'video' })).videos.slice(0, 10);
-  return (await svcTrending()).slice(0, 15);
-}
-/** Load (or retry) one section; a failure only affects that section. */
+/*
+ * Load (or retry) one section; a failure only affects that section.
+ *
+ * Two fixes for sections skeletoning forever:
+ * 1. State must be read back through the reactive proxy
+ *    (ensureRecordEntry). `sections[id] ??= {...}` yields the raw object,
+ *    and mutating that bypasses Vue reactivity — the 25s timeout fired
+ *    and set error/loading=false, but nothing ever re-rendered, so the
+ *    skeleton (and never the retry card) stayed up indefinitely.
+ * 2. The fetch itself is loadMusicSection: 12s hard deadline, fallback
+ *    queries + trending staggered in behind a hung/empty primary, and
+ *    diagnostics on failure instead of a silent blank.
+ * Cached tracks paint instantly (stale-while-revalidate, like Home);
+ * fresh cache skips the network. First run with an empty cache goes
+ * straight to the bounded fetch and always resolves to tracks or
+ * error+retry.
+ */
 const MUSIC_FRESH_MS = 60_000;
 async function loadSection(section: MusicSection, gen = generation, force = false) {
-  const state = (sections[section.id] ??= { loading: false, error: null, tracks: [] });
-  // Cached tracks paint instantly (stale-while-revalidate, like Home);
-  // fresh cache skips the network. Previously Music had neither cache
-  // nor timeout, so a slow ladder left skeleton cards up indefinitely.
+  const state = ensureRecordEntry(sections, section.id,
+    () => ({ loading: false, error: null, tracks: [], note: '' }));
+  const attempt = (attempts.get(section.id) ?? 0) + 1;
+  attempts.set(section.id, attempt);
+  const current = () => gen === generation && attempts.get(section.id) === attempt;
   const cached = getCached<VideoSummary[]>(`music:${section.id}`, MUSIC_FRESH_MS);
   if (cached?.value.length && !state.tracks.length) state.tracks = cached.value;
   if (cached?.fresh && cached.value.length && !force) {
@@ -43,22 +65,42 @@ async function loadSection(section: MusicSection, gen = generation, force = fals
   }
   state.loading = true; state.error = null;
   try {
-    const tracks = await withSectionTimeout(fetchSection(section));
-    if (gen === generation) {
-      state.tracks = tracks;
-      if (tracks.length) setCached(`music:${section.id}`, tracks);
-    }
+    const result = await loadMusicSection(section, {
+      search: async (q) => (await svcSearch(q, { type: 'video' })).videos.slice(0, 12),
+      trending: async () => (await svcTrending()).slice(0, 15),
+      describeError: routesTriedOf,
+    });
+    if (!current()) return;
+    state.tracks = result.tracks;
+    state.note = result.usedFallback
+      ? `Showing ${result.source} instead — the usual picks didn't load.`
+      : '';
+    // Only the section's own picks are cached; fallback tracks would
+    // otherwise pose as this section's fresh cache on the next visit.
+    if (!result.usedFallback) setCached(`music:${section.id}`, result.tracks);
   } catch (e) {
-    if (gen === generation) state.error = e;
+    if (current()) state.error = e;
   } finally {
-    if (gen === generation) state.loading = false;
+    if (current()) state.loading = false;
   }
 }
 function loadAll() {
   const gen = ++generation;
+  // All sections in parallel; each is independently deadline-bounded.
   for (const section of plan.value) void loadSection(section, gen);
 }
 watch(() => plan.value.map((s) => s.id).join('|'), loadAll, { immediate: true });
+
+/** Diagnostics lines for a failed section/search (never "[object Object]"). */
+function diagnosticsOf(err: unknown): string[] {
+  const lines: string[] = [];
+  if (err instanceof Error && err.message) lines.push(err.message);
+  const attemptsList = (err as { attempts?: unknown } | null)?.attempts;
+  if (Array.isArray(attemptsList))
+    lines.push(...attemptsList.filter((a): a is string => typeof a === 'string'));
+  lines.push(...routesTriedOf(err));
+  return [...new Set(lines)];
+}
 
 const display = computed<Record<string, VideoSummary[]>>(() => {
   const deduped = dedupeSectionVideos(plan.value.map((s) => sections[s.id]?.tracks ?? []));
@@ -74,7 +116,7 @@ const searchError = ref<unknown>(null);
 async function search() {
   const q = query.value.trim(); if (!q) return;
   searching.value = true; searchError.value = null; searchedFor.value = q;
-  try { results.value = (await withSectionTimeout(svcSearch(`${q} audio`, { type: 'video' }))).videos; }
+  try { results.value = (await withSectionTimeout(svcSearch(`${q} audio`, { type: 'video' }), MUSIC_SECTION_TIMEOUT_MS)).videos; }
   catch (e) { searchError.value = e; results.value = []; }
   finally { searching.value = false; }
 }
@@ -138,9 +180,18 @@ onMounted(() => player.setMusicMode(true));
         v-else-if="searchError"
         class="glass glass-card section-error"
       >
-        <p class="muted">
-          That search didn’t load — your mixes below are unaffected.
-        </p>
+        <div>
+          <p class="muted">
+            That search didn’t load — your mixes below are unaffected.
+          </p>
+          <p
+            v-for="line in diagnosticsOf(searchError)"
+            :key="line"
+            class="muted small diag"
+          >
+            {{ line }}
+          </p>
+        </div>
         <button
           class="btn btn-ghost"
           @click="search"
@@ -193,9 +244,18 @@ onMounted(() => player.setMusicMode(true));
           {{ section.title }}
         </h2>
         <div class="glass glass-card section-error">
-          <p class="muted">
-            Couldn’t load this section right now — the rest of Music still works.
-          </p>
+          <div>
+            <p class="muted">
+              Couldn’t load this section right now — the rest of Music still works.
+            </p>
+            <p
+              v-for="line in diagnosticsOf(sections[section.id]?.error)"
+              :key="line"
+              class="muted small diag"
+            >
+              {{ line }}
+            </p>
+          </div>
           <button
             class="btn btn-ghost"
             @click="loadSection(section, generation, true)"
@@ -208,6 +268,24 @@ onMounted(() => player.setMusicMode(true));
         <h2 class="section-title">
           {{ section.title }}
         </h2>
+        <p
+          v-if="sections[section.id]?.note"
+          class="muted small diag"
+        >
+          {{ sections[section.id]?.note }}
+        </p>
+        <p
+          v-if="sections[section.id]?.error"
+          class="muted small diag"
+        >
+          Couldn’t refresh just now — showing saved picks.
+          <button
+            class="btn btn-ghost"
+            @click="loadSection(section, generation, true)"
+          >
+            Retry
+          </button>
+        </p>
         <div class="tracks">
           <button
             v-for="t in display[section.id]"
@@ -260,5 +338,7 @@ onMounted(() => player.setMusicMode(true));
 .meta { display: grid; flex: 1; min-width: 0; }
 .t { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .section-error { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; max-width: 860px; }
-.section-error p { margin: 0; flex: 1; min-width: 200px; }
+.section-error p { margin: 0; }
+.section-error > div { flex: 1; min-width: 200px; }
+.diag { margin: 2px 0; overflow-wrap: anywhere; }
 </style>

@@ -103,6 +103,8 @@ export interface NativeMediaActionEvent {
   positionMs?: number;
 }
 
+export type NativeResizeMode = 'fit' | 'zoom';
+
 export interface NativeBounds {
   /** CSS pixels (= dp) relative to the WebView viewport, as from
    *  `getBoundingClientRect()`. Native multiplies by display density. */
@@ -111,6 +113,21 @@ export interface NativeBounds {
   width: number;
   height: number;
   visible: boolean;
+  /**
+   * How the video fills the bounds rect. `fit` (default, Watch) letterboxes
+   * inside the rect; `zoom` (Shorts) aspect-fills and centre-crops, so a
+   * landscape clip in a vertical rect has no black bars.
+   */
+  resizeMode?: NativeResizeMode;
+  /**
+   * Render behind a transparent WebView instead of above it (Shorts
+   * full-bleed): web chrome — header, action rail, channel/title,
+   * progress — then draws and receives touches over the video, so the
+   * bounds can cover the whole viewport with no occlusion insets
+   * shrinking/offsetting the picture. The page must make its own
+   * background transparent over the bounds. Default false (above).
+   */
+  behindWebView?: boolean;
 }
 
 /** Native plugin contract; implemented in `plugins/native-player`. */

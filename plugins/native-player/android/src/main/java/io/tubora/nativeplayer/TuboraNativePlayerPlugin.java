@@ -4,16 +4,21 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.WebSettings;
 import android.widget.FrameLayout;
 import androidx.core.content.ContextCompat;
 import androidx.media3.ui.AspectRatioFrameLayout;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.ui.PlayerView;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
@@ -31,11 +36,22 @@ import org.json.JSONObject;
  * {@link NativePlayerService}).
  *
  * The service owns playback; this plugin owns the JS contract and the video
- * overlay: a {@link PlayerView} added to the Activity content view above the
- * WebView, positioned from JS with {@code setBounds} in CSS pixels (= dp,
- * multiplied by display density here). The overlay never toggles playback
- * itself — taps are forwarded as {@code tap} events and JS decides what they
- * mean (show/hide controls, play/pause, …).
+ * overlay, positioned from JS with {@code setBounds} in CSS pixels (= dp,
+ * multiplied by display density here). Two modes:
+ * <ul>
+ *   <li>Above the WebView (default, Watch): a {@link PlayerView} over the
+ *   in-page placeholder, resize-mode fit. Taps are forwarded as {@code tap}
+ *   events and JS decides what they mean.</li>
+ *   <li>Behind a transparent WebView ({@code behindWebView:true}, Shorts):
+ *   a TextureView (composites/clips like a normal view, unlike a
+ *   SurfaceView) inserted below the WebView at full-viewport bounds with
+ *   resize-mode zoom (aspect-fill/centre-crop). Web chrome — header,
+ *   action rail, channel/title, progress, bottom nav — draws and takes
+ *   touches over the video, so no occlusion insets shrink or offset the
+ *   picture. The page makes its background transparent over the bounds;
+ *   this plugin makes the WebView itself transparent and restores it
+ *   when bounds return to above mode or playback stops.</li>
+ * </ul>
  *
  * Lifecycle: {@code stop()} removes overlay + service. Activity destroy
  * detaches the overlay but the service keeps playing (audio-only and
@@ -68,6 +84,8 @@ public class TuboraNativePlayerPlugin extends Plugin {
     private static double boundsY;
     private static double boundsWidth;
     private static double boundsHeight;
+    private static boolean boundsBehindWebView;
+    private static boolean boundsZoom;
     // Overlay hidden independently of bounds (comments sheet open).
     // Bounds sync from JS must not resurrect it; only
     // setOverlayVisible(true) (or stop) clears this.
@@ -81,6 +99,24 @@ public class TuboraNativePlayerPlugin extends Plugin {
 
     private FrameLayout overlay;
     private PlayerView playerView;
+    // Behind-WebView (Shorts) overlay pieces; only one mode's views exist
+    // at a time, recreated when the mode flips.
+    private boolean overlayBehindWebView;
+    private AspectRatioFrameLayout aspectLayout;
+    private TextureView textureView;
+    private Player videoSizePlayer;
+    private final Player.Listener videoSizeListener = new Player.Listener() {
+        @Override
+        public void onVideoSizeChanged(VideoSize videoSize) {
+            applyVideoAspect(videoSize);
+        }
+    };
+    // Backgrounds saved before making the WebView transparent (behind
+    // mode), restored verbatim on return to above mode / stop.
+    private boolean webViewTransparent;
+    private Drawable savedWebViewBackground;
+    private Drawable savedWebViewParentBackground;
+    private Drawable savedDecorBackground;
 
     @Override
     public void load() {
@@ -119,6 +155,10 @@ public class TuboraNativePlayerPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         removeOverlay();
+        webViewTransparent = false;
+        savedWebViewBackground = null;
+        savedWebViewParentBackground = null;
+        savedDecorBackground = null;
         if (instance != null && instance.get() == this) {
             instance.clear();
         }
@@ -365,6 +405,8 @@ public class TuboraNativePlayerPlugin extends Plugin {
             boundsWidth = data.optDouble("width", 0);
             boundsHeight = data.optDouble("height", 0);
             boundsVisible = data.optBoolean("visible", true);
+            boundsBehindWebView = data.optBoolean("behindWebView", false);
+            boundsZoom = "zoom".equals(data.optString("resizeMode", "fit"));
             attachOverlayIfNeeded();
             call.resolve();
         });
@@ -394,8 +436,11 @@ public class TuboraNativePlayerPlugin extends Plugin {
             }
             hasBounds = false;
             boundsVisible = false;
+            boundsBehindWebView = false;
+            boundsZoom = false;
             overlaySuppressed = false;
             removeOverlay();
+            restoreWebViewBackground();
             NativePlayerService service = NativePlayerService.getInstance();
             if (service != null) {
                 service.stopPlayback();
@@ -487,6 +532,16 @@ public class TuboraNativePlayerPlugin extends Plugin {
     private void attachOverlayIfNeeded() {
         NativePlayerService service = NativePlayerService.getInstance();
         Activity activity = getActivity();
+        // Transparency follows the requested mode even while the overlay
+        // itself is hidden/not yet created (Shorts poster over black),
+        // and is restored as soon as above-mode bounds arrive.
+        if (activity != null && hasBounds) {
+            if (boundsBehindWebView) {
+                makeWebViewTransparent(activity);
+            } else {
+                restoreWebViewBackground();
+            }
+        }
         if (service == null || activity == null || service.isAudioOnly()
             || !service.hasMedia() || !hasBounds || !boundsVisible
             || overlaySuppressed
@@ -496,53 +551,109 @@ public class TuboraNativePlayerPlugin extends Plugin {
             }
             return;
         }
+        if (overlay != null && overlayBehindWebView != boundsBehindWebView) {
+            removeOverlay(); // mode flipped: rebuild with the other surface
+        }
         if (overlay == null) {
             overlay = new FrameLayout(activity);
             overlay.setBackgroundColor(Color.BLACK);
-            playerView = new PlayerView(activity);
-            playerView.setUseController(false);
-            playerView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
-            playerView.setShutterBackgroundColor(Color.BLACK);
-            playerView.setKeepScreenOn(true);
-            overlay.addView(playerView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-            // Transparent tap catcher above the surface: PlayerView would
-            // otherwise swallow touches for its (disabled) controller.
-            View tapView = new View(activity);
-            tapView.setClickable(true);
-            // Tap vs vertical swipe: the overlay sits above the WebView, so
-            // without this Shorts swipes over the video would be swallowed.
-            // Short press -> "tap"; vertical fling -> "swipe" {direction}.
-            final float[] downY = new float[1];
-            final long[] downAt = new long[1];
-            tapView.setOnTouchListener((view, event) -> {
-                float density = view.getResources().getDisplayMetrics().density;
-                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    downY[0] = event.getY();
-                    downAt[0] = event.getEventTime();
-                    return true;
-                }
-                if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                    float dy = event.getY() - downY[0];
-                    long dt = Math.max(1, event.getEventTime() - downAt[0]);
-                    if (Math.abs(dy) > 64 * density) {
-                        JSObject data = new JSObject();
-                        data.put("direction", dy < 0 ? "next" : "previous");
-                        notifyListeners("swipe", data);
-                    } else if (dt < 500) {
-                        notifyListeners("tap", new JSObject());
+            overlayBehindWebView = boundsBehindWebView;
+            if (boundsBehindWebView) {
+                // TextureView, not PlayerView's SurfaceView: it composites
+                // in normal view z-order under the transparent WebView.
+                // AspectRatioFrameLayout zoom = aspect-fill/centre-crop,
+                // so landscape clips fill the vertical viewport instead
+                // of letterboxing with black bars.
+                aspectLayout = new AspectRatioFrameLayout(activity);
+                aspectLayout.setResizeMode(
+                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM);
+                aspectLayout.setAspectRatio(9f / 16f);
+                textureView = new TextureView(activity);
+                textureView.setKeepScreenOn(true);
+                aspectLayout.addView(textureView,
+                    new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams aspectParams =
+                    new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+                // Zoom may measure larger than the viewport; centre it
+                // so the crop is symmetric, parent clips the overflow.
+                aspectParams.gravity = Gravity.CENTER;
+                overlay.addView(aspectLayout, aspectParams);
+                // No tap catcher: the WebView is on top and handles
+                // taps/swipes (feed scroll-snap + tap-to-pause).
+            } else {
+                playerView = new PlayerView(activity);
+                playerView.setUseController(false);
+                playerView.setShutterBackgroundColor(Color.BLACK);
+                playerView.setKeepScreenOn(true);
+                overlay.addView(playerView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+                // Transparent tap catcher above the surface: PlayerView
+                // would otherwise swallow touches for its (disabled)
+                // controller. Short press -> "tap"; vertical fling ->
+                // "swipe" {direction}.
+                View tapView = new View(activity);
+                tapView.setClickable(true);
+                final float[] downY = new float[1];
+                final long[] downAt = new long[1];
+                tapView.setOnTouchListener((view, event) -> {
+                    float density =
+                        view.getResources().getDisplayMetrics().density;
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        downY[0] = event.getY();
+                        downAt[0] = event.getEventTime();
+                        return true;
                     }
-                    view.performClick();
-                    return true;
-                }
-                return event.getActionMasked() == MotionEvent.ACTION_MOVE;
-            });
-            overlay.addView(tapView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
+                    if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                        float dy = event.getY() - downY[0];
+                        long dt = Math.max(1,
+                            event.getEventTime() - downAt[0]);
+                        if (Math.abs(dy) > 64 * density) {
+                            JSObject data = new JSObject();
+                            data.put("direction",
+                                dy < 0 ? "next" : "previous");
+                            notifyListeners("swipe", data);
+                        } else if (dt < 500) {
+                            notifyListeners("tap", new JSObject());
+                        }
+                        view.performClick();
+                        return true;
+                    }
+                    return event.getActionMasked()
+                        == MotionEvent.ACTION_MOVE;
+                });
+                overlay.addView(tapView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            }
         }
-        playerView.setPlayer(service.getPlayer());
+        int resizeMode = boundsZoom
+            ? AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            : AspectRatioFrameLayout.RESIZE_MODE_FIT;
+        if (overlayBehindWebView) {
+            aspectLayout.setResizeMode(resizeMode);
+            Player player = service.getPlayer();
+            if (videoSizePlayer != player) {
+                if (videoSizePlayer != null) {
+                    videoSizePlayer.removeListener(videoSizeListener);
+                }
+                videoSizePlayer = player;
+                if (player != null) {
+                    player.addListener(videoSizeListener);
+                    applyVideoAspect(player.getVideoSize());
+                }
+            }
+            if (player != null) {
+                player.setVideoTextureView(textureView);
+            }
+        } else {
+            playerView.setResizeMode(resizeMode);
+            playerView.setPlayer(service.getPlayer());
+        }
         ViewGroup content = activity.findViewById(android.R.id.content);
         if (content == null) {
             return;
@@ -555,26 +666,144 @@ public class TuboraNativePlayerPlugin extends Plugin {
             Math.round((float) boundsHeight * density));
         params.leftMargin = Math.round((float) boundsX * density);
         params.topMargin = Math.round((float) boundsY * density);
+        // Bounds are WebView-viewport coordinates, but margins are
+        // relative to the content view. When Capacitor/Android applies
+        // system-bar insets (edge-to-edge), the WebView's viewport origin
+        // is offset inside the content view — align to it (location +
+        // padding) instead of assuming both origins coincide, which
+        // shifted the overlay over the header / off the stage.
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                View webView = getBridge().getWebView();
+                int[] contentLoc = new int[2];
+                int[] webViewLoc = new int[2];
+                content.getLocationOnScreen(contentLoc);
+                webView.getLocationOnScreen(webViewLoc);
+                params.leftMargin += (webViewLoc[0] - contentLoc[0])
+                    + webView.getPaddingLeft();
+                params.topMargin += (webViewLoc[1] - contentLoc[1])
+                    + webView.getPaddingTop();
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to content-origin margins.
+        }
         if (overlay.getParent() != content) {
             if (overlay.getParent() instanceof ViewGroup) {
                 ((ViewGroup) overlay.getParent()).removeView(overlay);
             }
-            content.addView(overlay, params);
+            // Behind mode goes under the WebView's container (index 0);
+            // above mode on top of everything.
+            if (overlayBehindWebView) {
+                content.addView(overlay, 0, params);
+            } else {
+                content.addView(overlay, params);
+            }
         } else {
             overlay.setLayoutParams(params);
+            if (overlayBehindWebView) {
+                if (content.indexOfChild(overlay) != 0) {
+                    content.removeView(overlay);
+                    content.addView(overlay, 0, params);
+                }
+            } else {
+                overlay.bringToFront();
+            }
         }
         overlay.setVisibility(View.VISIBLE);
-        overlay.bringToFront();
+    }
+
+    /** Aspect ratio for the behind-mode layout, rotation accounted for. */
+    private void applyVideoAspect(VideoSize videoSize) {
+        if (aspectLayout == null || videoSize == null
+            || videoSize.width <= 0 || videoSize.height <= 0) {
+            return;
+        }
+        float ratio = (videoSize.width * videoSize.pixelWidthHeightRatio)
+            / videoSize.height;
+        if (videoSize.unappliedRotationDegrees == 90
+            || videoSize.unappliedRotationDegrees == 270) {
+            ratio = 1f / ratio;
+        }
+        if (ratio > 0 && Float.isFinite(ratio)) {
+            aspectLayout.setAspectRatio(ratio);
+        }
+    }
+
+    /**
+     * Behind mode: WebView (+ its container) transparent so the video
+     * shows through where the page paints nothing; decor black so any
+     * uncovered area (poster loading, narrower stage) is black, not the
+     * window theme. Originals are saved for verbatim restore.
+     */
+    private void makeWebViewTransparent(Activity activity) {
+        if (webViewTransparent) {
+            return;
+        }
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) {
+                return;
+            }
+            View webView = getBridge().getWebView();
+            savedWebViewBackground = webView.getBackground();
+            webView.setBackgroundColor(Color.TRANSPARENT);
+            if (webView.getParent() instanceof View) {
+                View parent = (View) webView.getParent();
+                savedWebViewParentBackground = parent.getBackground();
+                parent.setBackgroundColor(Color.TRANSPARENT);
+            }
+            View decor = activity.getWindow().getDecorView();
+            savedDecorBackground = decor.getBackground();
+            decor.setBackgroundColor(Color.BLACK);
+            webViewTransparent = true;
+        } catch (RuntimeException ignored) {
+            // Transparency is presentation; never break playback for it.
+        }
+    }
+
+    private void restoreWebViewBackground() {
+        if (!webViewTransparent) {
+            return;
+        }
+        webViewTransparent = false;
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                View webView = getBridge().getWebView();
+                webView.setBackground(savedWebViewBackground);
+                if (webView.getParent() instanceof View) {
+                    ((View) webView.getParent())
+                        .setBackground(savedWebViewParentBackground);
+                }
+            }
+            Activity activity = getActivity();
+            if (activity != null) {
+                activity.getWindow().getDecorView()
+                    .setBackground(savedDecorBackground);
+            }
+        } catch (RuntimeException ignored) {
+            // See makeWebViewTransparent.
+        }
+        savedWebViewBackground = null;
+        savedWebViewParentBackground = null;
+        savedDecorBackground = null;
     }
 
     private void removeOverlay() {
         if (playerView != null) {
             playerView.setPlayer(null);
         }
+        if (videoSizePlayer != null) {
+            videoSizePlayer.removeListener(videoSizeListener);
+            if (textureView != null) {
+                videoSizePlayer.clearVideoTextureView(textureView);
+            }
+            videoSizePlayer = null;
+        }
         if (overlay != null && overlay.getParent() instanceof ViewGroup) {
             ((ViewGroup) overlay.getParent()).removeView(overlay);
         }
         overlay = null;
         playerView = null;
+        aspectLayout = null;
+        textureView = null;
     }
 }

@@ -61,6 +61,11 @@ export interface NativeBounds {
   width: number;
   height: number;
   visible: boolean;
+  /** 'fit' (default) letterboxes; 'zoom' aspect-fills/centre-crops. */
+  resizeMode?: 'fit' | 'zoom';
+  /** Render behind a transparent WebView (Shorts full-bleed) instead of
+   *  above it; web UI then draws/takes touches over the video. */
+  behindWebView?: boolean;
 }
 
 export interface TuboraNativePlayerPlugin {

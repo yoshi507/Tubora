@@ -1,4 +1,10 @@
-export interface VideoSummary { id: string; title: string; channelId: string; channelName: string; thumbnail: string; durationSec?: number; viewCount?: number; publishedText?: string; isLive?: boolean; }
+export interface VideoSummary { id: string; title: string; channelId: string; channelName: string; thumbnail: string; durationSec?: number; viewCount?: number; publishedText?: string; isLive?: boolean;
+  /** Route explicitly flagged this as a Short (Piped `isShort`, local
+   *  SHORT node), when it reports one. Absent = unknown, not "not short". */
+  isShort?: boolean;
+  /** Source video dimensions when a route reports them (Shorts feed
+   *  prefers genuinely vertical items; absent = aspect unknown). */
+  width?: number; height?: number; }
 export interface ChannelSummary { id: string; name: string; avatar: string; subscriberText?: string; subscriberCount?: number; description?: string; }
 /** Route/client that minted a stream URL. URLs can be bound to the client
  *  (and network) that minted them, so playback must know which route each

@@ -65,7 +65,7 @@ play() / pause() / stop(): Promise<void>
 seekTo({ positionMs }): Promise<void>
 setRate({ rate }) / setVolume({ volume }) / setMuted({ muted })
 setLoop({ loop }): Promise<void>
-setBounds({ x, y, width, height, visible }): Promise<void>
+setBounds({ x, y, width, height, visible, resizeMode?, behindWebView? }): Promise<void>
 setOverlayVisible({ visible }): Promise<void>
 getState(): Promise<{ state, positionMs, durationMs, candidateIndex,
                       muted, volume, rate, error? }>
@@ -108,9 +108,8 @@ Notes:
 
 ## Bounds / overlay behaviour
 
-Video mode renders into a `PlayerView` (resize mode fit, black background,
-no built-in controller) added to the Activity content view above the
-WebView. JS positions it over the in-page player placeholder:
+Video mode renders into a native overlay added to the Activity content
+view. JS positions it with `setBounds`:
 
 ```ts
 const r = placeholder.getBoundingClientRect();
@@ -119,22 +118,39 @@ await TuboraNativePlayer.setBounds({
 });
 ```
 
-Coordinates are CSS pixels (= dp); native multiplies by display density to
-get device pixels for layout. Call `setBounds` on scroll/resize/route
-changes and whenever the placeholder moves. `visible: false` hides the
-overlay without stopping playback (mini-player, background, navigating
-away); audio-only loads never create an overlay.
+Coordinates are CSS pixels (= dp); native multiplies by display density
+to get device pixels for layout, and aligns the overlay to the WebView
+viewport origin inside the content view (system-bar insets can offset
+the two). Call `setBounds` on scroll/resize/route changes and whenever
+the placeholder moves. `visible: false` hides the overlay without
+stopping playback (mini-player, background, navigating away);
+audio-only loads never create an overlay.
 `setOverlayVisible({ visible: false })` hides the overlay independently
 of bounds (comments sheet open) — bounds updates do not resurrect it —
 and `visible: true` restores it at the last bounds, playback untouched.
-Overlay taps emit `tap`
-and do nothing natively. Activity destroy detaches the overlay but the
-service keeps playing; on resume it reattaches if bounds were visible.
 
-Because the overlay is a native view above the WebView, web UI cannot draw
-over the video area — controls must live outside the bounds rect (or hide
-the overlay while shown). This is the main layout constraint vs. the
-WebView player.
+Two overlay modes:
+
+- **Above the WebView (default, Watch)** — a `PlayerView` (resize mode
+  `fit`, black background, no built-in controller) over the placeholder.
+  Overlay taps emit `tap` (vertical flings emit `swipe`) and do nothing
+  natively. Web UI cannot draw over the video area in this mode —
+  controls must live outside the bounds rect (or hide the overlay while
+  shown).
+- **Behind the WebView (`behindWebView: true`, Shorts)** — a
+  `TextureView` in an `AspectRatioFrameLayout` inserted below the
+  WebView, which the plugin makes transparent (restoring its original
+  background when above-mode bounds arrive or on `stop()`). With
+  full-viewport bounds and `resizeMode: 'zoom'` (aspect-fill,
+  centre-crop) the video is full-bleed with no letterbox bars, and web
+  chrome — header, action rail, channel/title, progress, bottom nav —
+  draws and receives touches over it, so no occlusion insets shrink or
+  offset the picture. The page must paint nothing (transparent
+  backgrounds) over the bounds. Taps/swipes land on the WebView in this
+  mode, not the plugin.
+
+Activity destroy detaches the overlay but the service keeps playing; on
+resume it reattaches if bounds were visible.
 
 ## Permissions
 
@@ -157,5 +173,6 @@ background playback; the background-audio bridge is for the WebView player.
   via `mediaAction` next/previous and the `ended` state.
 - Stall fallthrough is time-based (15s to first ready, 20s buffering); a
   very slow network can burn through candidates that would eventually work.
-- The overlay cannot be composited under web UI (see bounds notes) and does
-  not follow WebView scrolling by itself — JS must keep bounds in sync.
+- The above-WebView overlay cannot be composited under web UI (the
+  behind-WebView mode exists for that) and neither mode follows WebView
+  scrolling by itself — JS must keep bounds in sync.

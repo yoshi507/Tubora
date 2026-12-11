@@ -129,6 +129,9 @@ export function toVideo(v: unknown): VideoSummary | null {
     viewCount: typeof r.viewCount === 'number' ? r.viewCount : undefined,
     publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined,
     isLive: r.isLive === true,
+    isShort: r.isShort === true ? true : undefined,
+    width: typeof r.width === 'number' && r.width > 0 ? r.width : undefined,
+    height: typeof r.height === 'number' && r.height > 0 ? r.height : undefined,
   };
 }
 export const toVideos = (v: unknown): VideoSummary[] =>

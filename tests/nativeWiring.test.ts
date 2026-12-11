@@ -3,7 +3,7 @@ import {
   PlayerController, claimNativePlaybackOwnership, clampSeekSec,
   invalidateNativePlaybackOwnership, isNativePlaybackOwner,
   nativeBoundsForRect, nativeStateIntent, nativeStatePlaying,
-  shortsOverlayInsets,
+  shortsNativeBounds,
 } from '../src/core/playback';
 import type {
   NativeLoadOptions, NativePlayerPlugin, NativePlayerStateEvent,
@@ -44,17 +44,38 @@ describe('nativeBoundsForRect', () => {
       { occlusionTop: 76, occlusionBottom: 88 });
     expect(low).toEqual({ x: 0, y: 650, width: 400, height: 62, visible: true });
   });
-  it('applies insets (Shorts rail / bottom info)', () => {
-    const insets = shortsOverlayInsets(400);
+  it('applies insets and forwards resize/behind mode', () => {
     const bounds = nativeBoundsForRect(
-      { x: 0, y: 0, width: 400, height: 800 }, viewport, { insets });
-    expect(bounds.visible).toBe(true);
-    expect(bounds.y).toBe(insets.top);
-    expect(bounds.x + bounds.width).toBe(400 - insets.right);
-    expect(bounds.y + bounds.height).toBe(800 - insets.bottom);
-    // Desktop insets leave more height (no bottom bar).
-    expect(shortsOverlayInsets(1200).bottom)
-      .toBeLessThan(shortsOverlayInsets(400).bottom);
+      { x: 0, y: 0, width: 400, height: 800 }, viewport,
+      { insets: { top: 10, right: 20, bottom: 30 },
+        resizeMode: 'zoom', behindWebView: true });
+    expect(bounds).toEqual({
+      x: 0, y: 10, width: 380, height: 760, visible: true,
+      resizeMode: 'zoom', behindWebView: true,
+    });
+    // Defaults stay above-WebView fit (Watch): no mode keys at all.
+    expect(nativeBoundsForRect(
+      { x: 0, y: 0, width: 400, height: 225 }, viewport))
+      .not.toHaveProperty('behindWebView');
+  });
+  it('shorts bounds are full-viewport, zoom, behind the WebView', () => {
+    // No occlusion insets: header/rail/meta are web UI over the video,
+    // so the picture is neither offset nor narrower than the screen.
+    expect(shortsNativeBounds({ width: 412, height: 915 })).toEqual({
+      x: 0, y: 0, width: 412, height: 915, visible: true,
+      resizeMode: 'zoom', behindWebView: true,
+    });
+    // Hidden keeps the mode so the plugin does not restore the opaque
+    // WebView background under the transparent feed.
+    expect(shortsNativeBounds({ width: 412, height: 915 }, false))
+      .toEqual({
+        x: 0, y: 0, width: 0, height: 0, visible: false,
+        resizeMode: 'zoom', behindWebView: true,
+      });
+    expect(shortsNativeBounds({ width: 0, height: 915 }).visible)
+      .toBe(false);
+    expect(shortsNativeBounds(
+      { width: Number.NaN, height: 915 }).visible).toBe(false);
   });
 });
 

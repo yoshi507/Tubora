@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { VideoSummary } from '../src/core/types';
 import {
@@ -7,6 +8,9 @@ import {
   defaultShortsPrefs,
   filterShorts,
   isLikelyShort,
+  isVerticalShort,
+  shortAspect,
+  shortTier,
   loadShortsPrefs,
   needsShortsOnboarding,
   parseShortsPrefs,
@@ -140,6 +144,61 @@ describe('isLikelyShort / filterShorts', () => {
   });
 });
 
+describe('short aspect / vertical preference', () => {
+  it('classifies aspect from dimensions, unknown when absent', () => {
+    expect(shortAspect(video('a', { width: 1080, height: 1920 }))).toBe('vertical');
+    expect(shortAspect(video('b', { width: 1920, height: 1080 }))).toBe('landscape');
+    expect(shortAspect(video('c', { width: 1080, height: 1080 }))).toBe('square');
+    expect(shortAspect(video('d'))).toBe('unknown');
+    expect(shortAspect(video('e', { width: 0, height: 1920 }))).toBe('unknown');
+    expect(isVerticalShort(video('f', { isShort: true }))).toBe(true);
+    expect(isVerticalShort(video('g', { width: 1920, height: 1080 }))).toBe(false);
+  });
+
+  it('flagged/vertical counts as a short; known-long never does', () => {
+    expect(isLikelyShort(video('a', { isShort: true }))).toBe(true);
+    expect(isLikelyShort(video('b', { width: 720, height: 1280 }))).toBe(true);
+    expect(isLikelyShort(video('c', {
+      isShort: true, durationSec: 900,
+    }))).toBe(false);
+    expect(isLikelyShort(video('d', {
+      width: 720, height: 1280, isLive: true,
+    }))).toBe(false);
+  });
+
+  it('drops known-landscape when anything else exists, never empties', () => {
+    const landscape = video('land', {
+      durationSec: 30, width: 1920, height: 1080,
+    });
+    const vertical = video('vert', {
+      durationSec: 45, width: 1080, height: 1920,
+    });
+    const unknown = video('unk', { durationSec: 20 });
+    expect(filterShorts([landscape, unknown, vertical]).map((v) => v.id))
+      .toEqual(['vert', 'unk']);
+    // All a route returned is landscape: keep it (aspect-fill crops).
+    expect(filterShorts([landscape]).map((v) => v.id)).toEqual(['land']);
+    expect(shortTier(vertical)).toBeLessThan(shortTier(unknown));
+    expect(shortTier(landscape)).toBe(3);
+  });
+
+  it('shuffle keeps vertical shorts ahead of landscape/unknown tiers', () => {
+    const bucket = [
+      video('land', { durationSec: 30, width: 1920, height: 1080 }),
+      video('unk1', { durationSec: 30 }),
+      video('vert1', { durationSec: 30, width: 1080, height: 1920 }),
+      video('unk2', { durationSec: 30 }),
+      video('vert2', { durationSec: 30, isShort: true }),
+    ];
+    const feed = buildShortsFeed([bucket], { rng: () => 0 });
+    // Landscape dropped (alternatives exist); verticals lead despite rng.
+    expect(feed.map((v) => v.id).sort())
+      .toEqual(['unk1', 'unk2', 'vert1', 'vert2']);
+    expect(feed.slice(0, 2).map((v) => v.id).sort())
+      .toEqual(['vert1', 'vert2']);
+  });
+});
+
 describe('buildShortsFeed', () => {
   const short = (id: string) => video(id, { durationSec: 30 });
 
@@ -216,5 +275,34 @@ describe('reactions and stream picking', () => {
 
   it('builds share URLs', () => {
     expect(shortShareUrl('abc123')).toBe('https://www.youtube.com/shorts/abc123');
+  });
+});
+
+describe('ShortsPage overlay contract', () => {
+  // No DOM harness: assert the shipped CSS/template contract directly.
+  const page = readFileSync(
+    new URL('../src/ui/pages/ShortsPage.vue', import.meta.url), 'utf8');
+
+  it('native video is full-bleed behind the WebView, not inset-shrunk', () => {
+    expect(page).toContain('shortsNativeBounds');
+    expect(page).not.toContain('shortsOverlayInsets');
+    expect(page).toContain('html.tubora-shorts-native body');
+    expect(page).toContain('.shorts-feed.is-native-behind { background: transparent; }');
+  });
+
+  it('meta/progress/rail sit above the bottom nav, section = viewport', () => {
+    expect(page).toContain(
+      'bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 40px)');
+    expect(page).toContain(
+      'bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 22px)');
+    expect(page).toContain(
+      'bottom: calc(var(--bottombar-h) + var(--safe-bottom) + 44px)');
+    expect(page).toContain('height: 100%; scroll-snap-align: start');
+    expect(page).not.toContain('height: 100dvh; scroll-snap-align');
+  });
+
+  it('channel is backfilled from details when search omitted it', () => {
+    expect(page).toContain('backfillFromDetails(video, details)');
+    expect(page).toContain('item.channelName = details.channelName');
   });
 });

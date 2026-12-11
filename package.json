@@ -1,6 +1,6 @@
 {
   "name": "tubora",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "Tubora \u2014 privacy-focused YouTube client with liquid-glass UI, music mode, encrypted LAN sync and downloads",
   "license": "MIT",

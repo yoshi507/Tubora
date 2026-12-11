@@ -365,6 +365,9 @@ export interface NativeBoundsOptions {
    */
   occlusionTop?: number;
   occlusionBottom?: number;
+  /** Forwarded to the plugin (see NativeBounds). */
+  resizeMode?: NativeBounds['resizeMode'];
+  behindWebView?: boolean;
 }
 
 /**
@@ -395,22 +398,40 @@ export function nativeBoundsForRect(
   const width = right - left;
   const height = bottom - top;
   if (width <= 0 || height <= 0) return hidden;
-  return { x: left, y: top, width, height, visible: true };
+  return {
+    x: left, y: top, width, height, visible: true,
+    ...(opts.resizeMode ? { resizeMode: opts.resizeMode } : {}),
+    ...(opts.behindWebView ? { behindWebView: true } : {}),
+  };
 }
 
 /**
- * Insets that keep the Shorts overlay clear of the web UI drawn around the
- * stage: the fixed top bar + feed chips, the right action rail, and the
- * bottom info block above the bottom bar. The overlay is a native view
- * above the WebView, so anything under it is unclickable.
+ * Full-bleed Shorts bounds: the whole viewport, aspect-fill (`zoom`,
+ * centre-crop — no letterbox bars for landscape clips) rendered *behind*
+ * the transparent WebView. That z-order is the occlusion mechanism: the
+ * app header, feed chips, right action rail, channel/title block,
+ * progress bar and bottom nav are web UI, so they draw (and take
+ * touches) over the video instead of the overlay having to shrink clear
+ * of them — the old inset rect (top 124 / right 76 / bottom 212) was
+ * visibly offset and narrower than the screen, with the rail floating
+ * over the poster/grey surround and the picture letterboxed inside it.
+ * No stage-rect measurement either, so bounds can never drift out of
+ * alignment with the viewport during snap scrolling.
  */
-export function shortsOverlayInsets(viewportWidth: number): Required<BoundsInsets> {
-  const desktop = viewportWidth >= 820;
+export function shortsNativeBounds(
+  viewport: { width: number; height: number },
+  visible = true,
+): NativeBounds {
+  const hidden: NativeBounds = {
+    x: 0, y: 0, width: 0, height: 0, visible: false,
+    resizeMode: 'zoom', behindWebView: true,
+  };
+  if (!visible || !Number.isFinite(viewport.width)
+    || !Number.isFinite(viewport.height)
+    || viewport.width <= 0 || viewport.height <= 0) return hidden;
   return {
-    top: desktop ? 132 : 124,
-    right: 76,
-    bottom: desktop ? 150 : 212,
-    left: 0,
+    x: 0, y: 0, width: viewport.width, height: viewport.height,
+    visible: true, resizeMode: 'zoom', behindWebView: true,
   };
 }
 
