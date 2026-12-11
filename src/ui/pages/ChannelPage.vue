@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router';
 import { svcChannel, type ChannelPage } from '@/stores/services';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
-import { initials } from '../format';
+import { fmtSubscribers, initials } from '../format';
 import VideoCard from '../components/VideoCard.vue';
 import EmptyState from '../components/EmptyState.vue';
 import ErrorSurface from '../components/ErrorSurface.vue';
@@ -54,10 +54,10 @@ onMounted(load);
         <div class="grow">
           <h1>{{ data.channel.name }}</h1>
           <p
-            v-if="data.channel.subscriberText"
+            v-if="fmtSubscribers(data.channel)"
             class="muted"
           >
-            {{ data.channel.subscriberText }}
+            {{ fmtSubscribers(data.channel) }}
           </p>
           <p
             v-if="data.channel.description"
@@ -148,10 +148,10 @@ onMounted(load);
       >
         <p>{{ data.channel.description || 'No channel description was returned.' }}</p>
         <p
-          v-if="data.channel.subscriberText"
+          v-if="fmtSubscribers(data.channel)"
           class="muted"
         >
-          {{ data.channel.subscriberText }}
+          {{ fmtSubscribers(data.channel) }}
         </p>
       </div>
     </template>

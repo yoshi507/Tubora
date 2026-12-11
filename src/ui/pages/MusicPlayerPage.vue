@@ -7,6 +7,7 @@ import { useSessionStore } from '@/stores/session';
 import { fmtDuration } from '../format';
 import EmptyState from '../components/EmptyState.vue';
 import SheetModal from '../components/SheetModal.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const player = usePlayerStore();
 const library = useLibraryStore();
@@ -45,7 +46,7 @@ async function download() {
     <EmptyState
       v-if="!player.current"
       title="Nothing playing"
-      icon="♪"
+      icon="music"
       body="Pick a track from Music home and it will play here — and keep playing in the mini-player while you browse."
     >
       <button
@@ -116,21 +117,21 @@ async function download() {
           :aria-pressed="player.shuffle"
           @click="player.shuffle = !player.shuffle"
         >
-          ⇄
+          <AppIcon name="shuffle" :size="24" />
         </button>
         <button
           class="icon-btn ctl"
           aria-label="Previous"
           @click="player.prev()"
         >
-          ⏮
+          <AppIcon name="skip-prev" :size="26" />
         </button>
         <button
           class="play"
           :aria-label="player.playing ? 'Pause' : 'Play'"
           @click="player.togglePlay()"
         >
-          {{ player.playing ? '❚❚' : '▶' }}
+          <AppIcon :name="player.playing ? 'pause' : 'play'" :filled="!player.playing" :size="32" />
         </button>
         <button
           class="icon-btn ctl"
@@ -138,7 +139,7 @@ async function download() {
           :disabled="!player.hasNext"
           @click="player.next()"
         >
-          ⏭
+          <AppIcon name="skip-next" :size="26" />
         </button>
         <button
           class="icon-btn ctl"
@@ -146,7 +147,7 @@ async function download() {
           :aria-label="`Repeat: ${player.repeat}`"
           @click="player.cycleRepeat()"
         >
-          ↻<sup v-if="player.repeat === 'one'">1</sup>
+          <AppIcon name="repeat" :size="24" /><sup v-if="player.repeat === 'one'">1</sup>
         </button>
       </div>
 
@@ -156,32 +157,32 @@ async function download() {
           :aria-pressed="player.audioOnly"
           @click="player.audioOnly = !player.audioOnly"
         >
-          ♪ Audio only {{ player.audioOnly ? 'on' : 'off' }}
+          <AppIcon name="audio-only" :size="17" /> Audio only {{ player.audioOnly ? 'on' : 'off' }}
         </button>
         <button
           class="chip"
           @click="queueOpen = true"
         >
-          ☰ Queue ({{ player.queue.length }})
+          <AppIcon name="queue" :size="17" /> Queue ({{ player.queue.length }})
         </button>
         <button
           class="chip"
           @click="sleepOpen = true"
         >
-          ☾ Sleep{{ sleepLeft !== null ? ` · ${sleepLeft}m` : '' }}
+          <AppIcon name="sleep" :size="17" /> Sleep{{ sleepLeft !== null ? ` · ${sleepLeft}m` : '' }}
         </button>
         <button
           class="chip"
           :aria-pressed="showLyrics"
           @click="showLyrics = !showLyrics"
         >
-          ✎ Lyrics
+          <AppIcon name="lyrics" :size="17" /> Lyrics
         </button>
         <button
           class="chip"
           @click="download"
         >
-          ⬇ Download audio
+          <AppIcon name="download" :size="17" /> Download audio
         </button>
         <label class="vol small muted">Volume
           <input
@@ -230,14 +231,14 @@ async function download() {
             <span
               v-if="i === player.index"
               aria-label="Now playing"
-            >♪</span>
+            ><AppIcon name="music" :size="18" /></span>
           </button>
           <button
             class="icon-btn"
             :aria-label="`Remove ${t.title} from queue`"
             @click="player.removeFromQueue(t.id)"
           >
-            ✕
+            <AppIcon name="close" :size="18" />
           </button>
         </div>
         <p
@@ -286,10 +287,10 @@ async function download() {
 .seek { display: flex; align-items: center; gap: var(--space-3); margin: var(--space-5) 0 var(--space-2); }
 .seek input { flex: 1; accent-color: var(--accent); height: 32px; }
 .controls { display: flex; align-items: center; justify-content: center; gap: var(--space-3); }
-.ctl { width: 52px; height: 52px; font-size: 1.25rem; color: var(--ink-2); }
+.ctl { width: 52px; height: 52px; color: var(--ink-2); }
 .ctl.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .play { width: 76px; height: 76px; border-radius: 50%; background: var(--accent); color: var(--accent-ink);
-  font-size: 1.6rem; box-shadow: 0 14px 34px color-mix(in srgb, var(--accent) 50%, transparent), inset 0 1px 0 rgba(255,255,255,.5); }
+  display: inline-grid; place-items: center; box-shadow: 0 14px 34px color-mix(in srgb, var(--accent) 50%, transparent), inset 0 1px 0 rgba(255,255,255,.5); }
 .play:active { transform: scale(.95); }
 .extras { justify-content: center; margin-top: var(--space-5); }
 .vol { display: inline-flex; align-items: center; gap: 8px; } .vol input { accent-color: var(--accent); width: 90px; }

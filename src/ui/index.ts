@@ -1,3 +1,4 @@
+export { default as AppIcon, type AppIconName } from './components/AppIcon.vue';
 export { default as AppShell } from './components/AppShell.vue';
 export { default as VideoCard } from './components/VideoCard.vue';
 export { default as ChannelCard } from './components/ChannelCard.vue';

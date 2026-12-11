@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import AppIcon from './AppIcon.vue';
 import { isBlockedError, routesTriedOf } from '@/stores/services';
 import { useSessionStore, downloadText } from '@/stores/session';
 
@@ -20,7 +21,7 @@ function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoute
       class="glyph"
       aria-hidden="true"
     >
-      ⚠
+      <AppIcon name="warning" :size="36" />
     </div>
     <h2>{{ title ?? 'That didn’t load' }}</h2>
     <p class="muted">
@@ -62,7 +63,7 @@ function exportLogs() { downloadText('tubora-logs.txt', `${message.value}\nRoute
 </template>
 <style scoped>
 .err { text-align: center; max-width: 600px; margin: var(--space-5) auto; padding: var(--space-6) var(--space-5); }
-.glyph { font-size: 2rem; color: var(--warn); }
+.glyph { color: var(--warn); display: grid; place-items: center; }
 h2 { margin: var(--space-2) 0; font-size: var(--text-l); }
 p { max-width: 48ch; margin: 0 auto var(--space-4); }
 .routes { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; align-items: center; margin-bottom: var(--space-4); }

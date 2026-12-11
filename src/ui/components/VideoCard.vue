@@ -3,7 +3,8 @@ import { computed } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
 import { cardThumbnail } from '@/core/homeFeed';
-import { fmtDuration, fmtViews } from '../format';
+import { fmtDuration, fmtViews, formatExact } from '../format';
+import AppIcon from './AppIcon.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
@@ -69,6 +70,7 @@ function later() { session.toast(library.toggleWatchLater(props.video) ? 'Saved 
       <div
         v-if="meta"
         class="muted small"
+        :title="video.viewCount !== undefined ? `${formatExact(video.viewCount)} views` : undefined"
       >
         {{ meta }}
       </div>
@@ -77,14 +79,14 @@ function later() { session.toast(library.toggleWatchLater(props.video) ? 'Saved 
           class="chip"
           @click="queue"
         >
-          ＋ Queue
+          <AppIcon name="queue" :size="16" /> Queue
         </button>
         <button
           class="chip"
           :aria-pressed="library.inWatchLater(video.id)"
           @click="later"
         >
-          ◷ Later
+          <AppIcon name="watch-later" :size="16" :filled="library.inWatchLater(video.id)" /> Later
         </button>
       </div>
     </div>

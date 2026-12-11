@@ -13,6 +13,7 @@ import ChannelCard from '../components/ChannelCard.vue';
 import EmptyState from '../components/EmptyState.vue';
 import ErrorSurface from '../components/ErrorSurface.vue';
 import SkeletonGrid from '../components/SkeletonGrid.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -222,7 +223,7 @@ onMounted(() => {
             <span
               class="sugg-icon"
               aria-hidden="true"
-            >{{ row.kind === 'history' ? '↺' : row.kind === 'interest' ? '✦' : '⌕' }}</span>
+            ><AppIcon :name="row.kind === 'history' ? 'history' : row.kind === 'interest' ? 'sparkles' : 'search'" :size="18" /></span>
             <span class="sugg-label">{{ row.label }}</span>
           </button>
           <div
@@ -304,7 +305,7 @@ onMounted(() => {
     <template v-if="!searched">
       <EmptyState
         title="Search anything"
-        icon="⌕"
+        icon="search"
         body="Recent searches and suggestions appear as you type — they stay on this device."
       />
     </template>
@@ -372,7 +373,7 @@ onMounted(() => {
   font-weight: 600;
 }
 .sugg-row.active, .sugg-row:hover { background: var(--glass-tint-strong); }
-.sugg-icon { color: var(--ink-3); flex: none; width: 1.2em; text-align: center; }
+.sugg-icon { color: var(--ink-3); flex: none; display: grid; place-items: center; }
 .sugg-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sugg-foot { padding: var(--space-2) var(--space-3) var(--space-1); }
 </style>

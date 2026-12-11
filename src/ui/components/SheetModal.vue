@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, watch } from 'vue';
+import AppIcon from './AppIcon.vue';
 const props = defineProps<{ open: boolean; title?: string }>();
 const emit = defineEmits<{ close: [] }>();
 function onKey(e: KeyboardEvent) { if (e.key === 'Escape') emit('close'); }
@@ -34,7 +35,7 @@ onBeforeUnmount(() => removeEventListener('keydown', onKey));
               aria-label="Close"
               @click="emit('close')"
             >
-              ✕
+              <AppIcon name="close" :size="20" />
             </button>
           </div>
           <slot />

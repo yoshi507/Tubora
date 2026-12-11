@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ChannelSummary } from '@/core/types';
 import { channelAvatar } from '@/core/homeFeed';
-import { initials } from '../format';
+import { fmtSubscribers, initials } from '../format';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
 const props = defineProps<{ channel: ChannelSummary }>();
@@ -34,9 +34,9 @@ function toggle() {
       >{{ initials(channel.name) }}</span>
       <span class="name">{{ channel.name }}</span>
       <span
-        v-if="channel.subscriberText"
+        v-if="fmtSubscribers(channel)"
         class="muted small"
-      >{{ channel.subscriberText }}</span>
+      >{{ fmtSubscribers(channel) }}</span>
     </RouterLink>
     <button
       class="btn"

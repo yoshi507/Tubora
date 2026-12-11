@@ -7,7 +7,7 @@ const router = useRouter();
   <div class="page">
     <EmptyState
       title="Page not found"
-      icon="⌂"
+      icon="home"
       body="That link doesn’t lead anywhere in Tubora."
     >
       <button

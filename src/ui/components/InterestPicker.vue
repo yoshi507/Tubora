@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { INTEREST_SUGGESTIONS, MAX_INTERESTS, sanitiseInterests } from '@/core/homeFeed';
+import AppIcon from './AppIcon.vue';
 
 const props = withDefaults(defineProps<{
   /** Currently saved interests, pre-selected. */
@@ -70,7 +71,7 @@ function addDraft() {
         <span
           v-if="isSelected(chip)"
           aria-hidden="true"
-        >✓</span>{{ chip }}
+        ><AppIcon name="check" :size="16" /></span>{{ chip }}
       </button>
     </div>
 

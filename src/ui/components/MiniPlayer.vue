@@ -3,6 +3,7 @@ import { computed } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { usePlayerStore } from '@/stores/player';
 import { fmtDuration } from '../format';
+import AppIcon from './AppIcon.vue';
 const player = usePlayerStore();
 const router = useRouter();
 const route = useRoute();
@@ -43,7 +44,7 @@ function next() { const v = player.next(); if (v && !player.musicMode) router.pu
         :aria-label="player.playing ? 'Pause' : 'Play'"
         @click="player.togglePlay()"
       >
-        {{ player.playing ? '❚❚' : '▶' }}
+        <AppIcon :name="player.playing ? 'pause' : 'play'" :filled="!player.playing" :size="22" />
       </button>
       <button
         class="icon-btn"
@@ -51,14 +52,14 @@ function next() { const v = player.next(); if (v && !player.musicMode) router.pu
         :disabled="!player.hasNext"
         @click="next"
       >
-        ⏭
+        <AppIcon name="skip-next" :size="22" />
       </button>
       <button
         class="icon-btn"
         aria-label="Close player"
         @click="player.stop()"
       >
-        ✕
+        <AppIcon name="close" :size="20" />
       </button>
       <span class="bar"><i :style="{ width: `${player.progress * 100}%` }" /></span>
     </div>

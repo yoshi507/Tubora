@@ -5,6 +5,7 @@ import { usePlayerStore } from '@/stores/player';
 import { useSessionStore } from '@/stores/session';
 import { initials } from '../format';
 import SheetModal from './SheetModal.vue';
+import AppIcon, { type AppIconName } from './AppIcon.vue';
 
 const router = useRouter();
 const route = useRoute();
@@ -21,32 +22,32 @@ const session = useSessionStore();
  * aria-label/title keep the full word. Every other label fits in full.
  */
 const phoneNav = [
-  { name: 'home', label: 'Home', ariaLabel: 'Home', icon: '⌂', to: '/' },
-  { name: 'shorts', label: 'Shorts', ariaLabel: 'Shorts', icon: '⚡', to: '/shorts' },
-  { name: 'subscriptions', label: 'Subs', ariaLabel: 'Subscriptions', icon: '▦', to: '/subscriptions' },
-  { name: 'library', label: 'Library', ariaLabel: 'Library', icon: '▤', to: '/library' },
+  { name: 'home', label: 'Home', ariaLabel: 'Home', icon: 'home', to: '/' },
+  { name: 'shorts', label: 'Shorts', ariaLabel: 'Shorts', icon: 'shorts', to: '/shorts' },
+  { name: 'subscriptions', label: 'Subs', ariaLabel: 'Subscriptions', icon: 'subscriptions', to: '/subscriptions' },
+  { name: 'library', label: 'Library', ariaLabel: 'Library', icon: 'library', to: '/library' },
 ] as const;
 const railNav = [
-  { name: 'home', label: 'Home', icon: '⌂', to: '/' },
-  { name: 'shorts', label: 'Shorts', icon: '⚡', to: '/shorts' },
-  { name: 'subscriptions', label: 'Subscriptions', icon: '▦', to: '/subscriptions' },
-  { name: 'library', label: 'Library', icon: '▤', to: '/library' },
-  { name: 'music', label: 'Music', icon: '♪', to: '/music' },
-  { name: 'downloads', label: 'Downloads', icon: '⬇', to: '/downloads' },
-  { name: 'history', label: 'History', icon: '↺', to: '/library?tab=history' },
-  { name: 'later', label: 'Watch Later', icon: '◷', to: '/library?tab=later' },
-  { name: 'sync', label: 'Sync', icon: '⇄', to: '/sync' },
-  { name: 'settings', label: 'Settings', icon: '⚙', to: '/settings' },
+  { name: 'home', label: 'Home', icon: 'home', to: '/' },
+  { name: 'shorts', label: 'Shorts', icon: 'shorts', to: '/shorts' },
+  { name: 'subscriptions', label: 'Subscriptions', icon: 'subscriptions', to: '/subscriptions' },
+  { name: 'library', label: 'Library', icon: 'library', to: '/library' },
+  { name: 'music', label: 'Music', icon: 'music', to: '/music' },
+  { name: 'downloads', label: 'Downloads', icon: 'download', to: '/downloads' },
+  { name: 'history', label: 'History', icon: 'history', to: '/library?tab=history' },
+  { name: 'later', label: 'Watch Later', icon: 'watch-later', to: '/library?tab=later' },
+  { name: 'sync', label: 'Sync', icon: 'sync', to: '/sync' },
+  { name: 'settings', label: 'Settings', icon: 'settings', to: '/settings' },
 ] as const;
 /* No Shorts here any more — it is on the bottom bar / rail. */
 const moreItems = [
-  { label: 'Settings', icon: '⚙', to: '/settings' },
-  { label: 'Sync devices', icon: '⇄', to: '/sync' },
-  { label: 'Downloads', icon: '⬇', to: '/downloads' },
-  { label: 'History', icon: '↺', to: '/library?tab=history' },
-  { label: 'Watch Later', icon: '◷', to: '/library?tab=later' },
-  { label: 'Music mode', icon: '♪', to: '/music' },
-];
+  { label: 'Settings', icon: 'settings', to: '/settings' },
+  { label: 'Sync devices', icon: 'sync', to: '/sync' },
+  { label: 'Downloads', icon: 'download', to: '/downloads' },
+  { label: 'History', icon: 'history', to: '/library?tab=history' },
+  { label: 'Watch Later', icon: 'watch-later', to: '/library?tab=later' },
+  { label: 'Music mode', icon: 'music', to: '/music' },
+] as const satisfies readonly { label: string; icon: AppIconName; to: string }[];
 const isActive = (name: string) => route.name === name
   || (name === 'library' && route.name === 'playlist')
   || (name === 'music' && route.name === 'music-player');
@@ -72,7 +73,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       <span
         class="orb"
         aria-hidden="true"
-      >{{ player.musicMode ? '♪' : '▶' }}</span>
+      ><AppIcon :name="player.musicMode ? 'music' : 'play'" :size="18" filled /></span>
       <span class="word">Tubora</span>
       <span
         v-if="player.musicMode"
@@ -87,7 +88,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       title="Search"
       @click="router.push('/search')"
     >
-      ⌕
+      <AppIcon name="search" :size="23" />
     </button>
     <button
       class="avatar"
@@ -113,7 +114,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       <span
         class="ic"
         aria-hidden="true"
-      >{{ item.icon }}</span><span>{{ item.label }}</span>
+      ><AppIcon :name="item.icon" :size="22" :filled="isActive(item.name)" /></span><span>{{ item.label }}</span>
     </RouterLink>
     <div class="rail-foot muted small">
       Private by default.<br>No account needed.
@@ -142,7 +143,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       <span
         class="ic"
         aria-hidden="true"
-      >{{ item.icon }}</span>
+      ><AppIcon :name="item.icon" :size="23" :filled="isActive(item.name)" /></span>
       <span class="tab-label">{{ item.label }}</span>
     </RouterLink>
     <button
@@ -154,7 +155,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       <span
         class="ic"
         aria-hidden="true"
-      >•••</span>
+      ><AppIcon name="more" :size="24" /></span>
       <span class="tab-label">More</span>
     </button>
   </nav>
@@ -173,11 +174,11 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
       <span
         class="more-ic glass"
         aria-hidden="true"
-      >{{ item.icon }}</span>
+      ><AppIcon :name="item.icon" :size="21" /></span>
       <span>{{ item.label }}</span><span class="spacer" /><span
         class="muted"
         aria-hidden="true"
-      >›</span>
+      ><AppIcon name="chevron-right" :size="18" /></span>
     </button>
   </SheetModal>
 </template>
@@ -187,12 +188,12 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
   padding: 0 10px 0 16px; }
 @media (min-width: 820px) { .topbar { margin-left: calc(var(--rail-w) + 24px); margin-right: 24px; } }
 .wordmark { display: flex; align-items: center; gap: 9px; padding: 6px 4px; flex: none; }
-.orb { width: 34px; height: 34px; border-radius: 12px; display: grid; place-items: center; color: #fff; font-size: .95rem;
+.orb { width: 34px; height: 34px; border-radius: 12px; display: grid; place-items: center; color: #fff;
   background: linear-gradient(140deg, var(--accent), #7c3aed); box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 50%, transparent), inset 0 1px 0 rgba(255,255,255,.5); }
 .word { font-size: 1.22rem; font-weight: 800; letter-spacing: -.03em; }
 .music-tag { font-size: .62rem; font-weight: 800; letter-spacing: .12em; color: var(--accent); border: 1px solid var(--accent); padding: 2px 6px; border-radius: var(--radius-pill); }
 @media (max-width: 480px) { .word { font-size: 1.05rem; } .music-tag { display: none; } }
-.search-btn { font-size: 1.45rem; width: 44px; height: 44px; }
+.search-btn { width: 44px; height: 44px; }
 .search-btn.active { background: var(--accent); color: var(--accent-ink); }
 .avatar { width: 40px; height: 40px; border-radius: 50%; color: #fff; font-weight: 800; flex: none; box-shadow: var(--glass-specular), var(--glass-shadow); }
 .content { min-height: 60dvh; }
@@ -204,6 +205,7 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
     left: 12px; top: calc(8px + var(--safe-top)); bottom: calc(12px + var(--safe-bottom));
     width: calc(var(--rail-w) - 24px); border-radius: var(--radius-l); padding: 84px 10px 14px; }
   .rail-item { display: flex; align-items: center; gap: 12px; min-height: 46px; padding: 0 14px; border-radius: var(--radius-pill); font-weight: 600; color: var(--ink-2); }
+  .rail-item .ic { display: grid; place-items: center; }
   .rail-item:hover { background: var(--glass-tint-strong); color: var(--ink); }
   .rail-item.active { background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 45%, transparent); }
   .rail-foot { margin-top: auto; padding: 0 14px; line-height: 1.5; }
@@ -215,10 +217,10 @@ function go(to: string) { session.moreSheetOpen = false; router.push(to); }
    aria-label) is the only shortened label; see phoneNav comment. */
 .tab { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
   border-radius: 20px; color: var(--ink-2); font-weight: 650; }
-.tab .ic { font-size: 1.18rem; line-height: 1.1; }
+.tab .ic { display: grid; place-items: center; line-height: 1; }
 .tab-label { font-size: 11px; letter-spacing: -.02em; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .tab.active { background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 45%, transparent), inset 0 1px 0 rgba(255,255,255,.45); }
 .more-row { display: flex; align-items: center; gap: var(--space-3); width: 100%; min-height: 58px; padding: 6px 8px; border-radius: var(--radius-m); font-weight: 650; text-align: left; }
 .more-row:hover { background: var(--glass-tint); }
-.more-ic { width: 42px; height: 42px; border-radius: 14px; display: grid; place-items: center; font-size: 1.1rem; }
+.more-ic { width: 42px; height: 42px; border-radius: 14px; display: grid; place-items: center; }
 </style>

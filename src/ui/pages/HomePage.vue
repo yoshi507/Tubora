@@ -13,6 +13,7 @@ import InterestPicker from '../components/InterestPicker.vue';
 import SheetModal from '../components/SheetModal.vue';
 import EmptyState from '../components/EmptyState.vue';
 import SkeletonGrid from '../components/SkeletonGrid.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const library = useLibraryStore();
 const settings = useSettingsStore();
@@ -196,7 +197,7 @@ async function onImport(e: Event) {
         class="btn btn-ghost"
         @click="customising = true"
       >
-        ✦ Customise
+        <AppIcon name="customise" :size="18" /> Customise
       </button>
     </div>
 
@@ -271,7 +272,7 @@ async function onImport(e: Event) {
     <EmptyState
       v-if="!onboarding && !anyLoading && !anyVideos"
       title="Let’s fill this page"
-      icon="✦"
+      icon="sparkles"
       body="Pick a few interests and Tubora will build sections around them, import subscriptions from another app, or search for something to watch."
     >
       <button

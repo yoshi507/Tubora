@@ -5,6 +5,7 @@ import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
 import VideoCard from '../components/VideoCard.vue';
 import EmptyState from '../components/EmptyState.vue';
+import AppIcon from '../components/AppIcon.vue';
 const route = useRoute();
 const router = useRouter();
 const library = useLibraryStore();
@@ -22,6 +23,7 @@ function playAll(music = false) {
     <EmptyState
       v-if="!playlist"
       title="Playlist not found"
+      icon="playlist"
       body="It may have been deleted, or this link is from another device."
     >
       <button
@@ -42,19 +44,20 @@ function playAll(music = false) {
           :disabled="!videos.length"
           @click="playAll()"
         >
-          ▶ Play all
+          <AppIcon name="play" :size="18" filled /> Play all
         </button>
         <button
           class="btn btn-ghost"
           :disabled="!videos.length"
           @click="playAll(true)"
         >
-          ♪ Play as music
+          <AppIcon name="music" :size="18" /> Play as music
         </button>
       </div>
       <EmptyState
         v-if="!videos.length"
         title="This playlist is empty"
+        icon="playlist"
         body="Add videos from any watch page with the Playlist button."
       />
       <div

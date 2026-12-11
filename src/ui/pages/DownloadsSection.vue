@@ -9,7 +9,7 @@ const label = (s: string) => ({ queued: 'Queued', downloading: 'Downloading', pa
   <EmptyState
     v-if="!library.downloads.length"
     title="No downloads"
-    icon="⬇"
+    icon="download"
     body="Download a video or its audio from the watch page and it will be managed here — progress, pause and resume included."
   />
   <div

@@ -7,6 +7,7 @@ import { fmtDate, fmtDuration } from '../format';
 import VideoCard from '../components/VideoCard.vue';
 import EmptyState from '../components/EmptyState.vue';
 import DownloadsSection from './DownloadsSection.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -65,7 +66,7 @@ function create() {
       <EmptyState
         v-if="!library.playlists.length"
         title="No playlists yet"
-        icon="▤"
+        icon="playlist"
         body="Create one above, then add videos from any watch page."
       />
       <div
@@ -91,7 +92,7 @@ function create() {
             <span
               v-else
               class="pl-thumb ph"
-            >▤</span>
+            ><AppIcon name="playlist" :size="34" /></span>
             <span class="pl-title">{{ p.title }}</span>
             <span class="muted small">{{ p.videoIds.length }} video{{ p.videoIds.length === 1 ? '' : 's' }}<template v-if="fmtDate(p.updatedAt)"> · updated {{ fmtDate(p.updatedAt) }}</template></span>
           </RouterLink>
@@ -120,7 +121,7 @@ function create() {
       <EmptyState
         v-if="!library.history.length"
         title="No watch history"
-        icon="↺"
+        icon="history"
         body="Videos you watch are remembered here, on this device only, so you can pick up where you left off."
       />
       <div
@@ -160,7 +161,7 @@ function create() {
       <EmptyState
         v-if="!library.watchLater.length"
         title="Watch Later is empty"
-        icon="◷"
+        icon="watch-later"
         body="Tap “Later” on any video and it will wait for you here."
       />
       <div
@@ -181,7 +182,7 @@ function create() {
 .create { margin-bottom: var(--space-5); max-width: 560px; } .create .field { flex: 1; }
 .pl { display: grid; gap: var(--space-3); } .pl-head { display: grid; gap: 4px; }
 .pl-thumb { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: var(--radius-m); }
-.ph { display: grid; place-items: center; background: var(--glass-tint-strong); font-size: 2rem; color: var(--accent); }
+.ph { display: grid; place-items: center; background: var(--glass-tint-strong); color: var(--accent); }
 .pl-title { font-weight: 700; font-size: var(--text-l); }
 .stack { display: grid; gap: var(--space-4); } .grow { flex: 1; min-width: 0; }
 .meta { display: grid; gap: 6px; justify-items: end; text-align: right; flex: none; }

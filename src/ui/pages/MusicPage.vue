@@ -10,6 +10,7 @@ import { useSettingsStore } from '@/stores/settings';
 import { fmtDuration } from '../format';
 import EmptyState from '../components/EmptyState.vue';
 import SkeletonGrid from '../components/SkeletonGrid.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const router = useRouter();
 const library = useLibraryStore();
@@ -72,7 +73,7 @@ onMounted(() => player.setMusicMode(true));
 </script>
 <template>
   <div class="page">
-    <h1>♪ Music</h1>
+    <h1 class="music-title"><AppIcon name="music" :size="30" /> Music</h1>
     <p class="muted intro">
       Audio-first listening. Tap the Tubora wordmark any time to leave music mode.
     </p>
@@ -107,7 +108,7 @@ onMounted(() => player.setMusicMode(true));
           :to="`/playlist/${p.id}`"
           class="chip big"
         >
-          ▤ {{ p.title }} · {{ p.videoIds.length }}</RouterLink>
+          <AppIcon name="playlist" :size="17" /> {{ p.title }} · {{ p.videoIds.length }}</RouterLink>
       </div>
     </template>
 
@@ -150,7 +151,7 @@ onMounted(() => player.setMusicMode(true));
             loading="lazy"
           >
           <span class="meta"><span class="t">{{ t.title }}</span><span class="muted small">{{ t.channelName }}</span></span>
-          <span class="muted small">{{ fmtDuration(t.durationSec) }}</span><span aria-hidden="true">▶</span>
+          <span class="muted small">{{ fmtDuration(t.durationSec) }}</span><AppIcon name="play" :size="18" filled />
         </button>
       </div>
       <p
@@ -207,7 +208,7 @@ onMounted(() => player.setMusicMode(true));
               loading="lazy"
             >
             <span class="meta"><span class="t">{{ t.title }}</span><span class="muted small">{{ t.channelName }}</span></span>
-            <span class="muted small">{{ fmtDuration(t.durationSec) }}</span><span aria-hidden="true">▶</span>
+            <span class="muted small">{{ fmtDuration(t.durationSec) }}</span><AppIcon name="play" :size="18" filled />
           </button>
         </div>
       </template>
@@ -216,7 +217,7 @@ onMounted(() => player.setMusicMode(true));
     <EmptyState
       v-if="!anyLoading && !anyTracks && !results.length"
       title="No tracks loaded yet"
-      icon="♪"
+      icon="music"
       body="Search above, play a playlist from your Library as music, or pick interests on the homepage so Music can build sections around them."
     >
       <button
@@ -235,6 +236,7 @@ onMounted(() => player.setMusicMode(true));
   </div>
 </template>
 <style scoped>
+.music-title { display: flex; align-items: center; gap: var(--space-2); }
 .intro { margin-top: calc(-1 * var(--space-3)); }
 .search { margin: var(--space-4) 0; max-width: 640px; } .grow { flex: 1; min-width: 0; }
 .big { min-height: 44px; padding: 0 18px; font-size: var(--text-m); }

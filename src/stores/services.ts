@@ -12,6 +12,9 @@
  */
 import { defaultSettings, type AppSettings, type ChannelSummary, type CommentItem, type VideoDetails, type VideoSummary } from '@/core/types';
 import { formatRouteAttempt, formatRouteAttempts } from '@/core/extraction/routeFormat';
+import { getActivePinia } from 'pinia';
+import { isNativePlayerAvailable } from '@/core/playback/nativePlayer';
+import { usePlayerStore } from './player';
 
 export { formatRouteAttempt, formatRouteAttempts };
 
@@ -134,6 +137,7 @@ export function toChannel(v: unknown): ChannelSummary | null {
   if (!id) return null;
   return { id, name: String(r.name ?? r.title ?? 'Channel'), avatar: String(r.avatar ?? r.avatarUrl ?? ''),
     subscriberText: typeof r.subscriberText === 'string' ? r.subscriberText : undefined,
+    subscriberCount: typeof r.subscriberCount === 'number' ? r.subscriberCount : undefined,
     description: typeof r.description === 'string' ? r.description : undefined };
 }
 export const toChannels = (v: unknown): ChannelSummary[] =>
@@ -187,6 +191,7 @@ export async function svcComments(videoId: string): Promise<CommentItem[]> {
   return listOf(raw, ['comments', 'items']).map((c) => { const r = asRecord(c);
     return { id: String(r.id ?? Math.random()), author: String(r.author ?? 'Someone'), avatar: String(r.avatar ?? ''),
       text: String(r.text ?? ''), likeText: typeof r.likeText === 'string' ? r.likeText : undefined,
+      likeCount: typeof r.likeCount === 'number' ? r.likeCount : undefined,
       publishedText: typeof r.publishedText === 'string' && !/1970/.test(r.publishedText) ? r.publishedText : undefined }; });
 }
 export async function svcTrending(): Promise<VideoSummary[]> {
@@ -197,16 +202,221 @@ export async function svcSubscriptionFeed(channelIds: string[]): Promise<VideoSu
   return toVideos(await call(await extraction(), ['getSubscriptionFeed', 'subscriptionFeed'], [channelIds]));
 }
 
-/* ---- playback: hand the <video> element + details to PlayerController if present ---- */
-export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, opts: { audioOnly?: boolean } = {}): Promise<boolean> {
+/* ---- playback: hand the <video> element + details to PlayerController ---- */
+
+/** True on Android with the native ExoPlayer plugin: Watch/Music playback
+ *  goes through it and pages must not fall back to plain-src on failure
+ *  (that would fight the native overlay). Web/Electron/iOS: false. */
+export function isNativePlayback(): boolean {
+  try { return isNativePlayerAvailable(); } catch { return false; }
+}
+
+export type PlayerKind = 'watch' | 'music';
+export interface AttachPlayerOptions {
+  audioOnly?: boolean;
+  startAtSec?: number;
+  autoplay?: boolean;
+  loop?: boolean;
+  /** Which surface owns playback; drives ended/next/previous handling. */
+  kind?: PlayerKind;
+}
+
+/** Structural view of PlayerController (core/playback). */
+interface ControllerLike {
+  attach(el: HTMLVideoElement): Promise<void>;
+  load(details: VideoDetails, opts: Record<string, unknown>): Promise<void>;
+  setSkipCategories(categories: string[], enabled: boolean): void;
+  play(): Promise<void>;
+  pause(): void;
+  seek(sec: number): void;
+  setVolume(volume: number): void;
+  setMuted(muted: boolean): void;
+  stop(): Promise<void>;
+  detach(): void;
+  hideNativeOverlay(): void;
+  readonly playing: boolean;
+  readonly isNativeOwner: boolean;
+}
+
+interface ActivePlayer {
+  controller: ControllerLike;
+  el: HTMLVideoElement;
+  kind: PlayerKind;
+  audioOnly: boolean;
+  detailsId: string;
+  /** Load resolved: callbacks may drive the store / queue. A failed load
+   *  leaves this false so a page's plain-src fallback owns ended/errors. */
+  loaded: boolean;
+}
+
+/*
+ * Exactly one active controller: the last attachPlayer() wins. Watch and
+ * PersistentAudio (music) each create their own controller, but only the
+ * registered one receives store/queue callbacks and exported controls —
+ * the superseded one is detached (listeners removed, overlay hidden; on
+ * native its playback is superseded by the new load, never double-played).
+ */
+let activePlayer: ActivePlayer | null = null;
+let lastEndedKey = '';
+let lastEndedAt = 0;
+
+export function activePlayerKind(): PlayerKind | null {
+  return activePlayer?.kind ?? null;
+}
+/** True when exported native controls reach the current native owner
+ *  (false on web, and after Shorts claimed the native player). */
+export function nativeControlsActive(): boolean {
+  return isNativePlayback() && Boolean(activePlayer?.controller.isNativeOwner);
+}
+export function nativeIsPlaying(): boolean {
+  return nativeControlsActive() ? Boolean(activePlayer?.controller.playing) : false;
+}
+
+function playerStore() {
+  try { return getActivePinia() ? usePlayerStore() : null; } catch { return null; }
+}
+
+/** Record watch history at end-of-video before navigating on (native
+ *  ended arrives here, not via the Watch page's element listener). */
+function recordEndedHistory(entry: ActivePlayer): void {
+  const player = playerStore();
+  const current = player?.current;
+  if (!player || !current || current.id !== entry.detailsId) return;
+  void import('./library').then(({ useLibraryStore }) => {
+    useLibraryStore().recordHistory({
+      videoId: current.id, title: current.title,
+      channelName: current.channelName, thumbnail: current.thumbnail,
+      positionSec: player.positionSec,
+      durationSec: player.durationSec || current.durationSec,
+      watchedAt: Date.now(),
+    });
+  }).catch(() => undefined);
+}
+
+function handleQueueEnded(entry: ActivePlayer): void {
+  const player = playerStore();
+  if (!player || activePlayer !== entry || !entry.loaded) return;
+  // Element 'ended' + controller callback can both fire on web; advance once.
+  const key = `${entry.kind}:${entry.detailsId}`;
+  const now = Date.now();
+  if (key === lastEndedKey && now - lastEndedAt < 3000) return;
+  lastEndedKey = key;
+  lastEndedAt = now;
+  const previousId = player.current?.id;
+  if (entry.kind === 'watch') recordEndedHistory(entry);
+  const next = player.next(true); // auto-advance (repeat-one replays)
+  if (!next) {
+    player.playing = false;
+    // Music queue exhausted: remove the notification. Watch keeps the
+    // ended frame up so replay is one tap.
+    if (entry.kind === 'music') void nativeStop();
+    return;
+  }
+  if (next.id === previousId) {
+    // Repeat-one / single-item repeat-all: same id, so no watcher or
+    // route change will reload it — restart in place.
+    entry.controller.seek(0);
+    void entry.controller.play().catch(() => undefined);
+    player.playing = true;
+    return;
+  }
+  if (entry.kind === 'watch') {
+    // Hash history router: navigating the hash reloads WatchPage, whose
+    // attach supersedes this controller. Music advances via the
+    // PersistentAudio watcher on player.current instead.
+    try { location.hash = `#/watch/${next.id}`; } catch { /* tests */ }
+  }
+}
+
+function handleQueueNext(entry: ActivePlayer): void {
+  const player = playerStore();
+  if (!player || activePlayer !== entry || !entry.loaded) return;
+  const previousId = player.current?.id;
+  const next = player.next(false); // manual: repeat-one still moves on
+  if (!next) { player.playing = false; return; }
+  if (next.id === previousId) {
+    entry.controller.seek(0);
+    void entry.controller.play().catch(() => undefined);
+    return;
+  }
+  if (entry.kind === 'watch') {
+    try { location.hash = `#/watch/${next.id}`; } catch { /* tests */ }
+  }
+}
+
+function handleQueuePrevious(entry: ActivePlayer): void {
+  const player = playerStore();
+  if (!player || activePlayer !== entry || !entry.loaded) return;
+  if (player.positionSec > 4) {
+    entry.controller.seek(0);
+    player.positionSec = 0;
+    return;
+  }
+  const previousId = player.current?.id;
+  const prev = player.prev();
+  if (!prev || prev.id === previousId) {
+    entry.controller.seek(0);
+    player.positionSec = 0;
+    return;
+  }
+  if (entry.kind === 'watch') {
+    try { location.hash = `#/watch/${prev.id}`; } catch { /* tests */ }
+  }
+}
+
+/**
+ * Attach + load `details` on `el`. Returns false only on failure (core
+ * unavailable or every stream failed); pages check isNativePlayback() to
+ * decide whether a plain-src fallback is allowed after a false.
+ */
+export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, opts: AttachPlayerOptions = {}): Promise<boolean> {
   const mod = await loadModule('playback');
-  const controller = instantiate(mod, ['PlayerController', 'createPlayerController'], [{}]);
+  const settings = settingsProvider();
+  const audioOnly = opts.audioOnly ?? settings.audioOnlyDefault;
+  const kind: PlayerKind = opts.kind ?? 'watch';
+  // Callbacks close over `entry`, assigned below before load() can fire.
+  let entry: ActivePlayer | null = null;
+  const isCurrent = () => entry !== null && activePlayer === entry;
+  const callbacks = {
+    onPosition: (positionSec: number, durationSec: number) => {
+      if (!isCurrent()) return;
+      const player = playerStore();
+      if (!player) return;
+      player.positionSec = positionSec;
+      if (durationSec > 0) player.durationSec = durationSec;
+    },
+    onStateChange: (playing: boolean) => {
+      if (!isCurrent()) return;
+      const player = playerStore();
+      if (player) player.playing = playing;
+    },
+    onEnded: () => { if (entry) handleQueueEnded(entry); },
+    onNext: () => { if (entry) handleQueueNext(entry); },
+    onPrevious: () => { if (entry) handleQueuePrevious(entry); },
+    onError: (error: Error) => {
+      if (!isCurrent() || !entry?.loaded) return;
+      playerStore()?.setPlaybackStatus(error.message);
+    },
+  };
+  const controller = instantiate(
+    mod, ['PlayerController', 'createPlayerController'], [callbacks],
+  ) as unknown as ControllerLike | null;
   if (!controller) return false;
+  entry = {
+    controller, el, kind, audioOnly, detailsId: details.id, loaded: false,
+  };
+  const superseded = activePlayer;
+  activePlayer = entry;
+  if (superseded && superseded.controller !== controller) {
+    // Last load wins: detach the old controller (web pauses its element;
+    // native hides its overlay and the new load supersedes playback).
+    try { superseded.controller.detach(); } catch { /* ignore */ }
+  }
   try {
-    if (typeof controller.attach === 'function') await call(controller, ['attach'], [el]);
-    const settings = settingsProvider();
-    if (typeof controller.setSkipCategories === 'function')
-      await call(controller, ['setSkipCategories'], [['sponsor','selfpromo','interaction','intro','outro','preview','music_offtopic'], settings.sponsorBlock]);
+    await controller.attach(el);
+    controller.setSkipCategories(
+      ['sponsor', 'selfpromo', 'interaction', 'intro', 'outro', 'preview', 'music_offtopic'],
+      settings.sponsorBlock);
     let sponsorSegments: unknown;
     if (settings.sponsorBlock) {
       const ex = await extraction();
@@ -214,9 +424,75 @@ export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, 
         try { sponsorSegments = await call(ex, ['getSponsorSegments'], [details.id]); } catch { sponsorSegments = undefined; }
       }
     }
-    await call(controller, ['load', 'setVideo'], [details, { audioOnly: opts.audioOnly ?? settings.audioOnlyDefault, sponsorSegments }]);
+    await controller.load(details, {
+      audioOnly,
+      sponsorSegments,
+      startAtSec: opts.startAtSec,
+      autoplay: opts.autoplay,
+      loop: opts.loop,
+    });
+    entry.loaded = true;
     return true;
-  } catch { return false; }
+  } catch {
+    entry.loaded = false;
+    return false;
+  }
+}
+
+/* Exported controls for the active controller. Native-only by contract:
+ * on web they return false and pages drive their element instead. */
+export async function nativePlay(): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  await activePlayer.controller.play();
+  return true;
+}
+export async function nativePause(): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  activePlayer.controller.pause();
+  return true;
+}
+export async function nativeSeek(sec: number): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  activePlayer.controller.seek(sec);
+  return true;
+}
+export async function nativeSetVolume(volume: number): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  activePlayer.controller.setVolume(volume);
+  return true;
+}
+export async function nativeSetMuted(muted: boolean): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  activePlayer.controller.setMuted(muted);
+  return true;
+}
+export async function nativeStop(): Promise<boolean> {
+  if (!nativeControlsActive() || !activePlayer) return false;
+  const entry = activePlayer;
+  entry.loaded = false;
+  await entry.controller.stop();
+  const player = playerStore();
+  if (player) player.playing = false;
+  return true;
+}
+
+/**
+ * Hide the native overlay without stopping playback (Watch unmount:
+ * audio continues behind the mini-player). No-op on web / when `el` is
+ * not the active placeholder.
+ */
+export function hideNativeOverlay(el?: HTMLVideoElement): void {
+  if (!activePlayer || (el && activePlayer.el !== el)) return;
+  try { activePlayer.controller.hideNativeOverlay(); } catch { /* ignore */ }
+}
+
+/** Fully detach the active controller (listeners removed, overlay hidden,
+ *  native playback left running). Used when a surface is torn down. */
+export function detachPlayer(el?: HTMLVideoElement): void {
+  if (!activePlayer || (el && activePlayer.el !== el)) return;
+  const entry = activePlayer;
+  activePlayer = null;
+  try { entry.controller.detach(); } catch { /* ignore */ }
 }
 
 /* ---- downloads ---- */

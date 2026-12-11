@@ -1,8 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import type { VideoSummary } from '@/core/types';
+import type { VideoDetails, VideoSummary } from '@/core/types';
 import { svcSearch, svcVideo } from '@/stores/services';
+import {
+  TuboraNativePlayer, buildNativePlaybackCandidates,
+  isNativePlayerAvailable, toNativeLoadOptions,
+  type PluginListenerHandle,
+} from '@/core/playback/nativePlayer';
+import {
+  claimNativePlaybackOwnership, invalidateNativePlaybackOwnership,
+  isNativePlaybackOwner, nativeBoundsForRect, shortsOverlayInsets,
+} from '@/core/playback';
 import { useLibraryStore } from '@/stores/library';
 import { useSessionStore } from '@/stores/session';
 import { usePlayerStore } from '@/stores/player';
@@ -23,6 +32,7 @@ import InterestPicker from '../components/InterestPicker.vue';
 import ErrorSurface from '../components/ErrorSurface.vue';
 import EmptyState from '../components/EmptyState.vue';
 import SheetModal from '../components/SheetModal.vue';
+import AppIcon from '../components/AppIcon.vue';
 
 const router = useRouter();
 const library = useLibraryStore();
@@ -86,6 +96,13 @@ async function loadFeed() {
   round = 0;
   emptyRounds = 0;
   streamState.clear();
+  detailsCache.clear();
+  if (native) {
+    nativeLoadedId = '';
+    nativeIntent = false;
+    hideNativeOverlay();
+    if (nativeOwner()) void TuboraNativePlayer.pause().catch(() => undefined);
+  }
   try {
     const { videos, failures, firstError } = await fetchRound();
     if (seq !== loadSeq) return;
@@ -142,6 +159,10 @@ function onPickerSkip() {
 interface StreamState { status: 'idle' | 'loading' | 'ready' | 'error'; src?: string }
 const streamState = reactive(new Map<string, StreamState>());
 const streamPromises = new Map<string, Promise<void>>();
+/** Android: one native ExoPlayer for the current short (looping), overlay
+ *  shrunk clear of the action rail / bottom info / app chrome. */
+const native = isNativePlayerAvailable();
+const detailsCache = new Map<string, VideoDetails>();
 
 function resolveStream(video: VideoSummary): Promise<void> {
   const existing = streamPromises.get(video.id);
@@ -152,6 +173,14 @@ function resolveStream(video: VideoSummary): Promise<void> {
   const promise = (async () => {
     try {
       const details = await svcVideo(video.id);
+      detailsCache.set(video.id, details);
+      if (native) {
+        if (!buildNativePlaybackCandidates(details).length) {
+          throw new Error('No playable stream was returned for this short.');
+        }
+        streamState.set(video.id, { status: 'ready' });
+        return;
+      }
       const src = pickShortStream(details);
       if (!src) throw new Error('No playable stream was returned for this short.');
       streamState.set(video.id, { status: 'ready', src });
@@ -166,6 +195,8 @@ function resolveStream(video: VideoSummary): Promise<void> {
 }
 function retryStream(video: VideoSummary) {
   streamState.delete(video.id);
+  detailsCache.delete(video.id);
+  if (nativeLoadedId === video.id) nativeLoadedId = '';
   void resolveStream(video).then(() => playCurrent());
 }
 
@@ -199,9 +230,143 @@ function observeSections() {
   for (const el of sectionEls.values()) observer.observe(el);
 }
 
+/* ---- native shorts engine (direct bridge; one player, current short) ---- */
+let nativeToken = 0;
+let nativeLoadedId = '';
+let nativeIntent = false;
+let nativeStopped = false;
+let nativeListeners: PluginListenerHandle[] = [];
+let boundsTimer: ReturnType<typeof setInterval> | null = null;
+let lastBoundsKey = '';
+
+function nativeOwner(): boolean {
+  return native && isNativePlaybackOwner(nativeToken);
+}
+function syncNativeBounds(force = false) {
+  if (!nativeOwner()) return;
+  const section = sectionEls.get(currentIndex.value);
+  const stage = section?.querySelector('.stage') as HTMLElement | null;
+  const current = feed.value[currentIndex.value];
+  const show = Boolean(stage && current && !customising.value
+    && !userPaused.value
+    && streamState.get(current.id)?.status === 'ready');
+  const rect = stage?.getBoundingClientRect();
+  const bounds = show && rect
+    ? nativeBoundsForRect(
+      { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      { width: window.innerWidth, height: window.innerHeight },
+      { insets: shortsOverlayInsets(window.innerWidth) })
+    : { x: 0, y: 0, width: 0, height: 0, visible: false };
+  const key = [bounds.x, bounds.y, bounds.width, bounds.height, bounds.visible]
+    .map((v) => Math.round(Number(v))).join(':');
+  if (!force && key === lastBoundsKey) return;
+  lastBoundsKey = key;
+  void TuboraNativePlayer.setBounds(bounds).catch(() => undefined);
+}
+function hideNativeOverlay() {
+  lastBoundsKey = '';
+  if (nativeOwner()) {
+    void TuboraNativePlayer.setBounds(
+      { x: 0, y: 0, width: 0, height: 0, visible: false })
+      .catch(() => undefined);
+  }
+}
+async function loadNativeShort(video: VideoSummary): Promise<void> {
+  const details = detailsCache.get(video.id);
+  if (!details || customising.value) return;
+  nativeToken = claimNativePlaybackOwnership();
+  const token = nativeToken;
+  nativeLoadedId = video.id;
+  nativeStopped = false;
+  nativeIntent = !userPaused.value;
+  progress[video.id] = 0;
+  syncNativeBounds(true);
+  try {
+    await TuboraNativePlayer.setMuted({ muted: muted.value });
+    await TuboraNativePlayer.load(toNativeLoadOptions(details, {
+      loop: true,
+      autoplay: !userPaused.value,
+    }));
+    if (!isNativePlaybackOwner(token)) return;
+    syncNativeBounds(true);
+  } catch {
+    if (!isNativePlaybackOwner(token)) return;
+    nativeIntent = false;
+    streamState.set(video.id, { status: 'error' });
+    hideNativeOverlay();
+  }
+}
+function subscribeNative() {
+  if (!native) return;
+  const keep = (p: Promise<PluginListenerHandle>) => {
+    void p.then((h) => nativeListeners.push(h)).catch(() => undefined);
+  };
+  keep(TuboraNativePlayer.addListener('stateChanged', (event) => {
+    if (!nativeOwner()) return;
+    const current = feed.value[currentIndex.value];
+    if (!current || nativeLoadedId !== current.id) return;
+    if (event.durationMs > 0) {
+      progress[current.id] = Math.min(1, event.positionMs / event.durationMs);
+    }
+    if (event.state === 'playing') nativeIntent = true;
+    else if (event.state === 'paused' || event.state === 'ended') {
+      nativeIntent = false;
+    } else if (event.state === 'error') {
+      nativeIntent = false;
+      streamState.set(current.id, { status: 'error' });
+      hideNativeOverlay();
+    }
+    // loop=true: 'ended' should not fire; if it does, replay in place.
+    if (event.state === 'ended' && !userPaused.value) {
+      void TuboraNativePlayer.seekTo({ positionMs: 0 })
+        .then(() => TuboraNativePlayer.play()).catch(() => undefined);
+    }
+  }));
+  keep(TuboraNativePlayer.addListener('tap', () => {
+    if (nativeOwner()) togglePlay();
+  }));
+  keep(TuboraNativePlayer.addListener('swipe', (event) => {
+    if (!nativeOwner()) return;
+    goTo(currentIndex.value + (event.direction === 'next' ? 1 : -1));
+  }));
+  keep(TuboraNativePlayer.addListener('mediaAction', (event) => {
+    if (!nativeOwner()) return;
+    // Next/previous are ignored: the feed is swipe-driven, not a queue.
+    if (event.action === 'pause') { userPaused.value = true; nativeIntent = false; }
+    else if (event.action === 'play') { userPaused.value = false; nativeIntent = true; }
+    else if (event.action === 'stop') {
+      userPaused.value = true; nativeIntent = false; nativeStopped = true;
+      hideNativeOverlay();
+    }
+  }));
+}
+function onNativeResize() { syncNativeBounds(true); }
+function onVisibilityChange() {
+  if (!native) return;
+  if (document.hidden) {
+    hideNativeOverlay();
+    if (nativeOwner() && nativeIntent) {
+      void TuboraNativePlayer.pause().catch(() => undefined);
+    }
+  } else if (!userPaused.value && !customising.value) {
+    void playCurrent();
+  }
+}
+
 async function playCurrent() {
   const video = feed.value[currentIndex.value];
   if (!video || userPaused.value || customising.value) return;
+  if (native) {
+    if (streamState.get(video.id)?.status !== 'ready') return;
+    if (nativeLoadedId === video.id && nativeOwner() && !nativeStopped) {
+      nativeIntent = true;
+      syncNativeBounds(true);
+      await TuboraNativePlayer.play().catch(() => undefined);
+      return;
+    }
+    await loadNativeShort(video);
+    return;
+  }
   const el = videoEls.get(video.id);
   if (!el || streamState.get(video.id)?.status !== 'ready') return;
   el.muted = muted.value;
@@ -224,6 +389,14 @@ function activate(index: number) {
   for (const [id, el] of videoEls) {
     if (id !== feed.value[index]?.id && !el.paused) el.pause();
   }
+  if (native && nativeLoadedId && nativeLoadedId !== feed.value[index]?.id) {
+    // Previous short must not keep sounding over the next poster while
+    // it resolves; the new load supersedes it once ready.
+    nativeIntent = false;
+    hideNativeOverlay();
+    if (nativeOwner()) void TuboraNativePlayer.pause().catch(() => undefined);
+  }
+  if (native) syncNativeBounds(true);
   const current = feed.value[index];
   const next = feed.value[index + 1];
   if (current) void resolveStream(current).then(() => playCurrent());
@@ -239,6 +412,19 @@ function goTo(index: number) {
 }
 function togglePlay() {
   const video = feed.value[currentIndex.value];
+  if (native) {
+    if (!video) return;
+    if (nativeIntent && nativeLoadedId === video.id) {
+      userPaused.value = true;
+      nativeIntent = false;
+      hideNativeOverlay(); // poster + big-play button show through
+      void TuboraNativePlayer.pause().catch(() => undefined);
+    } else {
+      userPaused.value = false;
+      void playCurrent();
+    }
+    return;
+  }
   const el = video && videoEls.get(video.id);
   if (!el) return;
   if (el.paused) { userPaused.value = false; void playCurrent(); }
@@ -247,6 +433,7 @@ function togglePlay() {
 function setMuted(value: boolean) {
   muted.value = value;
   for (const el of videoEls.values()) el.muted = value;
+  if (native) void TuboraNativePlayer.setMuted({ muted: value }).catch(() => undefined);
   persist({ ...prefs.value, muted: value });
 }
 function onTimeUpdate(video: VideoSummary, event: Event) {
@@ -286,19 +473,51 @@ function onKey(event: KeyboardEvent) {
 }
 
 watch(customising, (open) => {
-  if (open) for (const el of videoEls.values()) el.pause();
-  else void playCurrent();
+  if (open) {
+    for (const el of videoEls.values()) el.pause();
+    if (native) {
+      hideNativeOverlay();
+      nativeIntent = false;
+      if (nativeOwner()) void TuboraNativePlayer.pause().catch(() => undefined);
+    }
+  } else void playCurrent();
 });
 
 onMounted(() => {
   player.playing = false;
   addEventListener('keydown', onKey);
+  if (native) {
+    subscribeNative();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    addEventListener('resize', onNativeResize);
+    // Snap scrolling moves the stage without resize; keep overlay glued.
+    boundsTimer = setInterval(() => syncNativeBounds(), 250);
+  }
   if (!showPicker.value) void loadFeed();
 });
 onBeforeUnmount(() => {
   removeEventListener('keydown', onKey);
   observer?.disconnect();
   for (const el of videoEls.values()) el.pause();
+  if (native) {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    removeEventListener('resize', onNativeResize);
+    if (boundsTimer) clearInterval(boundsTimer);
+    boundsTimer = null;
+    for (const handle of nativeListeners) {
+      void handle.remove().catch(() => undefined);
+    }
+    nativeListeners = [];
+    // Leaving Shorts stops the short (music/watch were already
+    // superseded when it loaded; nothing to hand back to).
+    if (nativeOwner()) {
+      hideNativeOverlay();
+      void TuboraNativePlayer.stop().catch(() => undefined);
+    }
+    invalidateNativePlaybackOwnership(nativeToken);
+    nativeLoadedId = '';
+    nativeIntent = false;
+  }
 });
 </script>
 <template>
@@ -373,6 +592,7 @@ onBeforeUnmount(() => {
     ref="feedEl"
     class="shorts-feed"
     aria-label="Shorts feed"
+    @scroll.passive="syncNativeBounds()"
   >
     <div class="feed-top">
       <span class="feed-title">Shorts</span>
@@ -386,14 +606,14 @@ onBeforeUnmount(() => {
         class="chip overlay-chip"
         @click="customising = true"
       >
-        ⚙ Customise
+        <AppIcon name="customise" :size="17" /> Customise
       </button>
       <button
         class="chip overlay-chip"
         :aria-label="muted ? 'Unmute' : 'Mute'"
         @click="setMuted(!muted)"
       >
-        {{ muted ? '🔇 Sound off' : '🔊 Sound on' }}
+        <AppIcon :name="muted ? 'mute' : 'volume'" :size="17" /> {{ muted ? 'Sound off' : 'Sound on' }}
       </button>
     </div>
 
@@ -406,8 +626,10 @@ onBeforeUnmount(() => {
       :aria-label="video.title"
     >
       <div class="stage">
+        <!-- Native: poster stays as the placeholder behind the overlay
+             (shrunk clear of rail/meta); no web <video> is created. -->
         <img
-          v-if="streamState.get(video.id)?.status !== 'ready'"
+          v-if="native || streamState.get(video.id)?.status !== 'ready'"
           :src="`https://i.ytimg.com/vi/${video.id}/oardefault.jpg`"
           alt=""
           class="poster"
@@ -415,7 +637,7 @@ onBeforeUnmount(() => {
           @error="($event.target as HTMLImageElement).src = video.thumbnail"
         >
         <video
-          v-if="streamState.get(video.id)?.status === 'ready'"
+          v-if="!native && streamState.get(video.id)?.status === 'ready'"
           :ref="(el) => setVideoEl(video.id, el)"
           :src="streamState.get(video.id)?.src"
           :poster="video.thumbnail"
@@ -431,7 +653,7 @@ onBeforeUnmount(() => {
           aria-label="Play"
           @click="togglePlay"
         >
-          ▶
+          <AppIcon name="play" :size="34" filled />
         </button>
         <div
           v-if="streamState.get(video.id)?.status === 'loading' && index === currentIndex"
@@ -463,7 +685,7 @@ onBeforeUnmount(() => {
               class="btn btn-ghost"
               @click="goTo(index + 1)"
             >
-              Skip ›
+              Skip <AppIcon name="chevron-right" :size="16" />
             </button>
           </div>
         </div>
@@ -507,7 +729,7 @@ onBeforeUnmount(() => {
             aria-label="Like"
             @click="react(video, 'like')"
           >
-            <span aria-hidden="true">👍</span><span>Like</span>
+            <span aria-hidden="true"><AppIcon name="like" :size="25" :filled="prefs.reactions[video.id] === 'like'" /></span><span>Like</span>
           </button>
           <button
             class="action"
@@ -516,7 +738,7 @@ onBeforeUnmount(() => {
             aria-label="Dislike"
             @click="react(video, 'dislike')"
           >
-            <span aria-hidden="true">👎</span><span>Dislike</span>
+            <span aria-hidden="true"><AppIcon name="dislike" :size="25" :filled="prefs.reactions[video.id] === 'dislike'" /></span><span>Dislike</span>
           </button>
           <button
             class="action"
@@ -525,21 +747,21 @@ onBeforeUnmount(() => {
             aria-label="Save to Watch Later"
             @click="save(video)"
           >
-            <span aria-hidden="true">◷</span><span>Save</span>
+            <span aria-hidden="true"><AppIcon name="save" :size="25" :filled="library.inWatchLater(video.id)" /></span><span>Save</span>
           </button>
           <button
             class="action"
             aria-label="Share"
             @click="share(video)"
           >
-            <span aria-hidden="true">↗</span><span>Share</span>
+            <span aria-hidden="true"><AppIcon name="share" :size="25" /></span><span>Share</span>
           </button>
           <button
             class="action"
             :aria-label="muted ? 'Unmute' : 'Mute'"
             @click="setMuted(!muted)"
           >
-            <span aria-hidden="true">{{ muted ? '🔇' : '🔊' }}</span><span>{{ muted ? 'Unmute' : 'Mute' }}</span>
+            <span aria-hidden="true"><AppIcon :name="muted ? 'mute' : 'volume'" :size="25" /></span><span>{{ muted ? 'Unmute' : 'Mute' }}</span>
           </button>
         </div>
 
@@ -595,7 +817,7 @@ onBeforeUnmount(() => {
         :disabled="currentIndex === 0"
         @click="goTo(currentIndex - 1)"
       >
-        ↑
+        <AppIcon name="chevron-up" :size="24" />
       </button>
       <button
         class="step-btn glass"
@@ -603,7 +825,7 @@ onBeforeUnmount(() => {
         :disabled="currentIndex >= feed.length - 1 && exhausted"
         @click="goTo(currentIndex + 1)"
       >
-        ↓
+        <AppIcon name="chevron-down" :size="24" />
       </button>
     </div>
   </div>
@@ -668,7 +890,7 @@ onBeforeUnmount(() => {
 }
 .big-play {
   position: absolute; inset: 0; margin: auto; width: 76px; height: 76px;
-  border-radius: 50%; font-size: 1.8rem; color: #fff;
+  border-radius: 50%; color: #fff; display: grid; place-items: center;
   background: rgba(10,14,22,.5); backdrop-filter: blur(10px);
   border: 1px solid rgba(255,255,255,.3);
 }
@@ -711,7 +933,7 @@ onBeforeUnmount(() => {
 }
 .action > span:first-child {
   width: 50px; height: 50px; border-radius: 50%; display: grid; place-items: center;
-  font-size: 1.25rem; background: rgba(10,14,22,.5); backdrop-filter: blur(12px);
+  background: rgba(10,14,22,.5); backdrop-filter: blur(12px);
   border: 1px solid rgba(255,255,255,.22);
 }
 .action:active > span:first-child { transform: scale(.92); }
@@ -736,7 +958,7 @@ onBeforeUnmount(() => {
     display: grid; gap: 10px;
   }
   .step-btn {
-    width: 52px; height: 52px; border-radius: 50%; font-size: 1.3rem; font-weight: 800;
+    width: 52px; height: 52px; border-radius: 50%;
     display: grid; place-items: center; color: var(--ink);
   }
   .step-btn[disabled] { opacity: .35; pointer-events: none; }

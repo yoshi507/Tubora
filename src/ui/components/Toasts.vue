@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useSessionStore } from '@/stores/session';
+import AppIcon from './AppIcon.vue';
 const session = useSessionStore();
 </script>
 <template>
@@ -27,7 +28,7 @@ const session = useSessionStore();
           aria-label="Dismiss"
           @click="session.dismiss(t.id)"
         >
-          ✕
+          <AppIcon name="close" :size="16" />
         </button>
       </div>
     </TransitionGroup>
