@@ -155,7 +155,18 @@ async function enterFullscreen() {
     }
     return;
   }
-  try { await stageEl.value?.requestFullscreen(); } catch { /* denied */ }
+  try {
+    if (stageEl.value?.requestFullscreen) await stageEl.value.requestFullscreen();
+    else {
+      // iPhone/WKWebView: element fullscreen unsupported; the video
+      // element's native fullscreen is the only route.
+      const v = videoEl.value as (HTMLVideoElement & {
+        webkitEnterFullscreen?: () => void;
+      }) | null;
+      if (!v?.webkitEnterFullscreen) throw new Error('fullscreen unsupported');
+      v.webkitEnterFullscreen();
+    }
+  } catch { setFullscreenUi(false); return; }
   try {
     await (screen.orientation as ScreenOrientation & {
       lock?: (o: string) => Promise<void>;
@@ -194,7 +205,8 @@ function onStageClick(event: MouseEvent) {
 }
 const candidates = computed<PlaybackCandidate[]>(() => {
   const d = details.value; if (!d) return [];
-  const nativeHls = Boolean(d.hlsManifestUrl) && Boolean(videoEl.value)
+  const nativeHls = Boolean(d.hlsManifestUrl
+    || (d.manifests ?? []).some((m) => m.kind === 'hls')) && Boolean(videoEl.value)
     && videoEl.value!.canPlayType('application/vnd.apple.mpegurl') !== '';
   return buildPlaybackCandidates(d, { audioOnly: audioOnly.value, nativeHls });
 });

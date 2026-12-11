@@ -13,6 +13,7 @@
  *   touches `window` (tests, SSR).
  */
 import type shaka from 'shaka-player';
+import { Capacitor } from '@capacitor/core';
 import type {
   StreamFormat, StreamManifest, StreamSource, VideoDetails, VideoSummary,
 } from '@/core/types';
@@ -1343,9 +1344,14 @@ export class PlayerController {
     }
   }
 
-  /** Ask once, on the first native play (never on web/desktop). */
+  /** Ask once, on the first native play. Android only: iOS Now Playing
+   *  needs no notification permission and nothing posts notifications
+   *  there, so prompting would be a permission nothing uses. */
   private requestNotificationPermissionOnce(): void {
     if (this.notificationPermissionRequested || !this.bg.isNativeAvailable()) return;
+    try {
+      if (Capacitor.getPlatform() === 'ios') return;
+    } catch { /* unknown platform: bridge availability already gated */ }
     this.notificationPermissionRequested = true;
     void this.bg.requestNotificationPermission().then(({ granted }) => {
       // The now-playing notification may have been suppressed pre-grant;
@@ -1446,7 +1452,8 @@ export class PlayerController {
       return;
     }
 
-    const nativeHls = Boolean(details.hlsManifestUrl)
+    const nativeHls = Boolean(details.hlsManifestUrl
+      || (details.manifests ?? []).some((m) => m.kind === 'hls'))
       && this.video.canPlayType('application/vnd.apple.mpegurl') !== '';
     // Electron desktop: main process makes googlevideo CORS-readable,
     // so lead with Shaka pot/HLS/DASH instead of 360p muxed. Plain web

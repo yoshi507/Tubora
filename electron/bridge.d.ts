@@ -16,7 +16,13 @@ export interface AppInfo {
   packaged: boolean;
 }
 
-export type MediaKeyAction = 'play-pause' | 'next' | 'previous' | 'stop';
+export interface DownloadsBridge {
+  writeChunk(id: string, base64Chunk: string, offset: number): Promise<void>;
+  read(id: string): Promise<string | null>;
+  delete(id: string): Promise<void>;
+  list(): Promise<string[]>;
+  fileUrl(id: string): Promise<string | null>;
+}
 
 export interface DownloadResult {
   canceled: boolean;
@@ -79,7 +85,7 @@ export interface TuboraBridge {
   openExternal(url: string): Promise<boolean>;
   downloadFile(url: string, filename?: string): Promise<DownloadResult>;
   getAppInfo(): Promise<AppInfo>;
-  onMediaKey(callback: (action: MediaKeyAction) => void): () => void;
+  downloads: DownloadsBridge;
   onDownloadProgress(callback: (progress: DownloadProgress) => void): () => void;
 }
 

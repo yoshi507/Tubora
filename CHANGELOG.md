@@ -4,6 +4,36 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.2] - 2026-12-11
+
+### Fixed
+- Cross-platform parity pass (Android / iOS / Windows / macOS / Linux /
+  web audited feature by feature):
+  - Desktop in-app downloads actually persist: the Electron downloads
+    bridge (`userData/downloads`) is implemented in main+preload; before
+    this they silently fell back to in-memory storage on every desktop OS.
+  - Media keys no longer stolen system-wide by globalShortcut (which
+    also double-toggled); Media Session (SMTC/Now Playing/MPRIS) owns them.
+  - Windows notification identity (AppUserModelId); macOS local-network
+    usage description for sync.
+  - Sync: desktop-as-client goes through the Electron HTTP bridge (no
+    CORS/Private-Network-Access block), sync server answers PNA
+    preflight, pairing endpoints prefer real LAN addresses, Sync page
+    explains Windows Private-network/firewall, macOS Local Network and
+    Linux firewall steps, and warns that phone/web codes can't host.
+  - iOS: generated Info.plist now declares background audio, the narrow
+    ATS local-networking exception and local-network usage description
+    (LAN sync was ATS-blocked as shipped); iOS simulator CI is blocking;
+    fullscreen falls back to
+    webkitEnterFullscreen and reverts UI on rejection; native-HLS
+    detection reads manifests[]; notification permission is no longer
+    prompted on iOS where nothing uses it.
+  - Capacitor download file URLs go through convertFileSrc so offline
+    playback can load them from the WebView.
+  - Release workflow is gated on typecheck+tests, refuses to publish
+    without Android signing secrets, stamps a monotonic versionCode and
+    verifies the APK signature with apksigner before staging.
+
 ## [0.2.1] - 2026-12-11
 
 ### Fixed

@@ -149,7 +149,10 @@ export class CapacitorDownloadStorage implements DownloadStorage {
     const { Filesystem, Directory } = await this.fs();
     try {
       const result = await Filesystem.getUri({ path: this.path(id), directory: Directory.Data });
-      return result.uri;
+      // Raw file:// URIs aren't loadable from the WebView origin;
+      // convertFileSrc rewrites to the Capacitor local-server URL.
+      const { Capacitor } = await import('@capacitor/core');
+      return Capacitor.convertFileSrc(result.uri);
     } catch {
       return null;
     }

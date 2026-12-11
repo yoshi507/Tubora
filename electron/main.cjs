@@ -12,7 +12,7 @@
 //    renderer, which owns the sync protocol/crypto
 //  - CORS header injection for media hosts so Shaka segments, caption
 //    tracks and streaming downloads can read googlevideo responses
-//  - global media keys forwarded to the renderer
+//  - in-app download byte storage under userData/downloads
 //  - open-external + save-to-disk download helpers
 'use strict';
 
@@ -22,7 +22,6 @@ const {
   WebContentsView,
   Menu,
   dialog,
-  globalShortcut,
   ipcMain,
   net,
   session,
@@ -146,27 +145,10 @@ function installMenu() {
 // Media keys
 // ---------------------------------------------------------------------------
 
-function registerMediaKeys() {
-  const bindings = {
-    MediaPlayPause: 'play-pause',
-    MediaNextTrack: 'next',
-    MediaPreviousTrack: 'previous',
-    MediaStop: 'stop',
-  };
-  for (const [accelerator, action] of Object.entries(bindings)) {
-    try {
-      // Registration can fail if another app owns the key; that is fine, the
-      // renderer still has the Media Session API as a fallback.
-      globalShortcut.register(accelerator, () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('tubora:media-key', action);
-        }
-      });
-    } catch {
-      /* non-fatal */
-    }
-  }
-}
+// Media keys: deliberately NOT globalShortcut — that steals Play/Pause/
+// Next/Prev system-wide even while idle and double-toggles against the
+// renderer's Media Session handlers (SMTC on Windows, Now Playing on
+// macOS, MPRIS on Linux), which only claim keys while actually playing.
 
 // ---------------------------------------------------------------------------
 // PO tokens via bgutils-js in a hidden WebContentsView
@@ -577,14 +559,19 @@ let syncServerPort = null;
 const syncPending = new Map(); // id -> { resolve, timer }
 
 function syncEndpoints(port) {
-  const endpoints = [];
+  const found = [];
   for (const addresses of Object.values(os.networkInterfaces())) {
     for (const address of addresses || []) {
-      if (address.family === 'IPv4' && !address.internal) {
-        endpoints.push(`http://${address.address}:${port}`);
-      }
+      if (address.family === 'IPv4' && !address.internal) found.push(address.address);
     }
   }
+  // Prefer RFC1918 LAN addresses (192.168/10/172.16-31) over VPN/virtual
+  // interfaces so the pairing code's first endpoint is reachable.
+  const rank = (ip) => ip.startsWith('192.168.') ? 0
+    : ip.startsWith('10.') ? 1
+    : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
+  found.sort((a, b) => rank(a) - rank(b));
+  const endpoints = found.map((ip) => `http://${ip}:${port}`);
   return endpoints.length ? endpoints : [`http://127.0.0.1:${port}`];
 }
 
@@ -595,6 +582,9 @@ function sendSyncJson(res, status, payload) {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET, POST, OPTIONS',
     'access-control-allow-headers': '*',
+    // Chrome Private Network Access preflight (web client on a public
+    // origin POSTing to the LAN sync server).
+    'access-control-allow-private-network': 'true',
   });
   res.end(body);
 }
@@ -701,6 +691,51 @@ function syncRespond(id, status, body) {
   return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// In-app download byte storage (userData/downloads)
+// ---------------------------------------------------------------------------
+// Renderer contract: window.tuboraBridge.downloads (see preload.cjs /
+// src/core/downloads/storage.ts). Chunks cross IPC as base64; writes must
+// be sequential (offset === current size, or 0 to truncate/restart).
+
+function downloadsDir() {
+  return path.join(app.getPath('userData'), 'downloads');
+}
+function downloadFilePath(id) {
+  const safe = String(id).replace(/[^A-Za-z0-9._-]/g, '_');
+  if (!safe || safe === '.' || safe === '..') throw new Error('invalid download id');
+  return path.join(downloadsDir(), safe);
+}
+async function downloadsWriteChunk(id, base64Chunk, offset) {
+  const file = downloadFilePath(id);
+  const bytes = Buffer.from(String(base64Chunk || ''), 'base64');
+  const at = Number(offset);
+  if (!Number.isInteger(at) || at < 0) throw new Error('invalid write offset');
+  await fs.promises.mkdir(downloadsDir(), { recursive: true });
+  if (at === 0) { await fs.promises.writeFile(file, bytes); return; }
+  let size = 0;
+  try { size = (await fs.promises.stat(file)).size; } catch { size = 0; }
+  if (size !== at) throw new Error(`Non-sequential write for ${id}: offset ${at} != size ${size}`);
+  await fs.promises.appendFile(file, bytes);
+}
+async function downloadsRead(id) {
+  try {
+    return (await fs.promises.readFile(downloadFilePath(id))).toString('base64');
+  } catch { return null; }
+}
+async function downloadsDelete(id) {
+  try { await fs.promises.unlink(downloadFilePath(id)); } catch { /* already gone */ }
+}
+async function downloadsList() {
+  try { return await fs.promises.readdir(downloadsDir()); } catch { return []; }
+}
+async function downloadsFileUrl(id) {
+  const file = downloadFilePath(id);
+  try { await fs.promises.access(file); } catch { return null; }
+  return require('node:url').pathToFileURL(file).href;
+}
+
 // ---------------------------------------------------------------------------
 // IPC + lifecycle
 // ---------------------------------------------------------------------------
@@ -715,6 +750,12 @@ function registerIpc() {
     syncRespond(id, status, body));
   ipcMain.handle('tubora:open-external', (_event, url) => openExternal(url));
   ipcMain.handle('tubora:download-file', (event, args) => downloadFile(event.sender, args));
+  ipcMain.handle('tubora:downloads-write-chunk', (_e, id, base64, offset) =>
+    downloadsWriteChunk(id, base64, offset));
+  ipcMain.handle('tubora:downloads-read', (_e, id) => downloadsRead(id));
+  ipcMain.handle('tubora:downloads-delete', (_e, id) => downloadsDelete(id));
+  ipcMain.handle('tubora:downloads-list', () => downloadsList());
+  ipcMain.handle('tubora:downloads-file-url', (_e, id) => downloadsFileUrl(id));
   ipcMain.handle('tubora:app-info', () => ({
     version: app.getVersion(),
     platform: process.platform,
@@ -723,6 +764,9 @@ function registerIpc() {
     packaged: app.isPackaged,
   }));
 }
+
+// Windows toast identity/grouping for notifications.
+if (process.platform === 'win32') app.setAppUserModelId('io.tubora.app');
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -739,7 +783,6 @@ if (!app.requestSingleInstanceLock()) {
     installCorsInjection();
     registerIpc();
     createWindow();
-    registerMediaKeys();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -749,7 +792,6 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'darwin') app.quit();
   });
   app.on('will-quit', () => {
-    globalShortcut.unregisterAll();
     if (syncServer) syncServer.close();
   });
 }

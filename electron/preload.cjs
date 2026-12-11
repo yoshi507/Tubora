@@ -46,11 +46,14 @@ contextBridge.exposeInMainWorld('tuboraBridge', {
   /** { version, platform, arch, electron, packaged } */
   getAppInfo: () => ipcRenderer.invoke('tubora:app-info'),
 
-  /** Subscribe to hardware media keys. Returns an unsubscribe function. */
-  onMediaKey: (callback) => {
-    const listener = (_event, action) => callback(action);
-    ipcRenderer.on('tubora:media-key', listener);
-    return () => ipcRenderer.removeListener('tubora:media-key', listener);
+  /** In-app download byte storage (userData/downloads in main). */
+  downloads: {
+    writeChunk: (id, base64Chunk, offset) =>
+      ipcRenderer.invoke('tubora:downloads-write-chunk', id, base64Chunk, offset),
+    read: (id) => ipcRenderer.invoke('tubora:downloads-read', id),
+    delete: (id) => ipcRenderer.invoke('tubora:downloads-delete', id),
+    list: () => ipcRenderer.invoke('tubora:downloads-list'),
+    fileUrl: (id) => ipcRenderer.invoke('tubora:downloads-file-url', id),
   },
 
   /** Subscribe to download progress { url, received, total }. Returns unsubscribe. */

@@ -574,7 +574,7 @@ export class SyncEngine {
         { records: outgoing, sentAt: this.now() } satisfies ExchangePayload)),
     };
     const fetchFn: SyncFetch = this.opts.fetchFn
-      ?? ((u, init) => fetch(u, init));
+      ?? ((u, init) => globalThis.fetch.call(globalThis, u, init));
     const controller = typeof AbortController !== 'undefined'
       ? new AbortController() : null;
     const timer = controller

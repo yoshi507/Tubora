@@ -100,10 +100,9 @@ jobs:
           retention-days: 30
 
   ios:
-    name: Build iOS (simulator, unsigned, non-blocking)
+    name: Build iOS (simulator, unsigned)
     runs-on: macos-latest
     timeout-minutes: 40
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -123,10 +122,17 @@ jobs:
         run: |
           if [ ! -d ios ]; then npx cap add ios; fi
           npx cap sync ios
-          # Background audio: declare the audio background mode.
+          # Info.plist parity patch (any iOS build needs all of these):
+          # background audio mode, LAN sync cleartext-to-local-network
+          # (ATS narrow exception; payload is AES-GCM encrypted) and the
+          # local-network privacy usage description.
           PLIST=ios/App/App/Info.plist
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string Tubora syncs with your paired computer over your local network." "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Print" "$PLIST" | grep -A2 -E "UIBackgroundModes|NSLocalNetwork|NSAppTransport" 
 
       - name: Build for simulator (unsigned)
         run: |

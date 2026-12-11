@@ -112,7 +112,7 @@ async function revoke(d: PairedDevice) {
 }
 async function editEndpoint(d: PairedDevice) {
   const value = prompt(
-    `LAN address for ${d.name} (shown on its Sync page, e.g. 192.168.1.20:4747)`,
+    `LAN address for ${d.name} (shown on its Sync page, e.g. 192.168.1.20:47821)`,
     d.endpoints?.[0] ?? '')?.trim();
   if (value === undefined) return;
   const engine = await syncEngine();
@@ -213,6 +213,15 @@ onBeforeUnmount(() => {
         class="muted small"
       >
         Note: {{ stubNotice.join(', ') }} was paired in an older build without encryption keys, so it can’t sync — pair it again with the steps above.
+      </p>
+      <p class="muted small">
+        Firewall prompts: on <strong>Windows</strong> choose <strong>Allow</strong> and make sure your Wi-Fi network is set to <strong>Private</strong>; on <strong>macOS</strong> allow <strong>Local Network</strong> access (and Allow incoming connections if asked); on <strong>Linux</strong> with a firewall, allow port <strong>47821</strong> (e.g. <code>sudo ufw allow 47821</code>). “Server started” alone doesn’t prove the phone can reach it.
+      </p>
+      <p
+        v-if="!canHost"
+        class="muted small"
+      >
+        This device can’t host sync (only the desktop app can), so its own pairing code below has no reachable address — always paste the <strong>laptop’s</strong> code here, not the other way round.
       </p>
       <p class="muted small">
         This device: <strong>{{ selfName }}</strong> <span class="muted">({{ selfId.slice(0, 8) }})</span>

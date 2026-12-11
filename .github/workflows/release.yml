@@ -20,7 +20,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Typecheck + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
   android:
+    needs: verify
     name: Build Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -61,10 +77,28 @@ jobs:
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
           # Stamp the release version into the generated gradle file.
-          sed -i -E 's/versionName "[^"]*"/versionName "${{ inputs.version }}"/' android/app/build.gradle || true
+          python3 - <<'PYEOF'
+          import pathlib, re
+          version = "${{ inputs.version }}"
+          parts = [int(p) for p in version.split(".")]
+          code = parts[0] * 10000 + parts[1] * 100 + parts[2]
+          p = pathlib.Path("android/app/build.gradle")
+          text = p.read_text()
+          text, n1 = re.subn(r'versionName "[^"]*"', f'versionName "{version}"', text)
+          text, n2 = re.subn(r'versionCode \d+', f'versionCode {code}', text)
+          assert n1 and n2, (n1, n2)
+          p.write_text(text)
+          print(f"versionName={version} versionCode={code}")
+          PYEOF
 
-      - name: Configure release signing (only if secrets are set)
-        if: env.ANDROID_KEYSTORE_BASE64 != ''
+      - name: Require release signing secrets
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Android signing secrets missing — refusing to publish an unsigned release APK"
+            exit 1
+          fi
+
+      - name: Configure release signing
         env:
           TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
         run: |
@@ -100,6 +134,13 @@ jobs:
           TUBORA_KEYSTORE_PATH: ${{ runner.temp }}/tubora-release.keystore
         run: ./gradlew assembleRelease --stacktrace
 
+      - name: Verify APK signature
+        run: |
+          apk="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          test -n "$apk"
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -n1)"
+          "$apksigner" verify --print-certs "$apk"
+
       - name: Stage APK with a versioned name
         run: |
           mkdir -p release-assets
@@ -115,6 +156,7 @@ jobs:
 
   desktop:
     name: Desktop (${{ matrix.label }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:

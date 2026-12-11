@@ -852,7 +852,16 @@ function nativeSyncFetch(): Promise<SyncFetchT | null> {
 const syncFetch: SyncFetchT = async (url, init) => {
   const native = await nativeSyncFetch();
   if (native) return native(url, init);
-  return fetch(url, init);
+  // Desktop: route through the Electron main-process bridge so a
+  // desktop<->desktop exchange from a file:// origin isn't CORS /
+  // Private-Network-Access blocked. Web: bound global fetch.
+  const { resolvePlatformFetch } = await import('@/core/httpFetch');
+  const res = await resolvePlatformFetch()(url, {
+    method: init.method, headers: init.headers, body: init.body,
+    signal: init.signal,
+  });
+  const text = await res.text();
+  return { ok: res.ok, status: res.status, text: async () => text };
 };
 
 let syncEnginePromise: Promise<SyncEngineT | null> | null = null;

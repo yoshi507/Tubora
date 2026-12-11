@@ -1,6 +1,6 @@
 {
   "name": "tubora",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Tubora \u2014 privacy-focused YouTube client with liquid-glass UI, music mode, encrypted LAN sync and downloads",
   "license": "MIT",
@@ -77,7 +77,13 @@
         "dmg",
         "zip"
       ],
-      "category": "public.app-category.entertainment"
+      "category": "public.app-category.entertainment",
+      "extendInfo": {
+        "NSLocalNetworkUsageDescription": "Tubora syncs with your paired phone over your local network.",
+        "NSBonjourServices": [
+          "_tubora-sync._tcp"
+        ]
+      }
     }
   },
   "packageManager": "pnpm@10.15.0",

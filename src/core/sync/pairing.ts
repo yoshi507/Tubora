@@ -15,7 +15,7 @@ export interface PairingPayload {
   /** ECDH public key JWK (session-key derivation). */
   ecdhPublicKeyJwk?: JsonWebKey;
   name: string;
-  /** Optional reachable endpoints, e.g. ["192.168.1.20:4747"]. */
+  /** Optional reachable endpoints, e.g. ["192.168.1.20:47821"]. */
   endpoints?: string[];
   /** One-time-ish nonce so a photographed QR ages out / is distinguishable. */
   nonce: string;

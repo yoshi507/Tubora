@@ -74,7 +74,7 @@ export interface ExchangePayload {
   sentAt: number;
 }
 
-/** "192.168.1.20:4747" -> "http://192.168.1.20:4747/tubora-sync/exchange" */
+/** "192.168.1.20:47821" -> "http://192.168.1.20:47821/tubora-sync/exchange" */
 export function exchangeUrl(endpoint: string): string | null {
   const normalised = normaliseEndpoint(endpoint);
   return normalised ? `http://${normalised}${EXCHANGE_PATH}` : null;
