@@ -21,7 +21,7 @@ jobs:
           - os: windows-latest
             label: windows
             flag: --win
-          - os: macos-14
+          - os: macos-latest
             label: macos
             flag: --mac
     steps:
