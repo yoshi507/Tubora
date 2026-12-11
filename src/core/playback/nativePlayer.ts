@@ -30,7 +30,7 @@ export const NATIVE_PLAYER_PLUGIN = 'TuboraNativePlayer';
 
 /* ------------------------------------------------------------------ types */
 
-export type NativeCandidateKind = 'hls' | 'dash' | 'progressive' | 'audio';
+export type NativeCandidateKind = 'hls' | 'dash' | 'progressive' | 'audio' | 'merged';
 
 export interface NativePlaybackCandidate {
   url: string;
@@ -48,6 +48,9 @@ export interface NativePlaybackCandidate {
   /** Per-candidate request headers, applied natively to the manifest /
    *  segment / media requests of this candidate only. */
   headers?: Record<string, string>;
+  /** Audio track URL for kind 'merged' (adaptive video+audio paired
+   *  natively via MergingMediaSource, no DASH manifest involved). */
+  audioUrl?: string;
 }
 
 export type StreamOrigin =
@@ -477,6 +480,88 @@ export function buildAdaptiveDashManifest(
   };
 }
 
+
+/**
+ * Adaptive video+audio pairs for native MergingMediaSource playback.
+ * This replaces the generated data: DASH manifest as the adaptive-only
+ * path: on device (v0.1.7, QGIY1frbVik) the data: manifest was the
+ * ONLY candidate and died ERROR_CODE_IO_UNSPECIFIED, while the same
+ * iOS adaptive URLs serve bounded ranges fine — pairing the tracks
+ * directly removes manifest parsing/segment-template failure modes.
+ * Returns up to three pairs: best same-source, best other-source
+ * (route diversity), and a lower-height fallback, so fallthrough has
+ * somewhere to go even when only one route answered.
+ */
+export function buildAdaptiveMergedCandidates(
+  formats: StreamFormat[],
+  opts: { maxHeight?: number } = {},
+): NativePlaybackCandidate[] {
+  const maxHeight = opts.maxHeight ?? 1080;
+  const usable = formats.filter((f) => f.url && isNativeLoadable(f.url)
+    && !f.url.startsWith('data:'));
+  const videoSort = (a: StreamFormat, b: StreamFormat) => {
+    const capA = (heightOf(a) || 720) <= maxHeight ? 0 : 1;
+    const capB = (heightOf(b) || 720) <= maxHeight ? 0 : 1;
+    return potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || capA - capB || codecRank(a) - codecRank(b)
+      || Math.min(heightOf(b) || 720, maxHeight)
+        - Math.min(heightOf(a) || 720, maxHeight)
+      || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+  };
+  const videos = usable.filter((f) => f.hasVideo && !f.hasAudio).sort(videoSort);
+  const audios = usable.filter((f) => f.hasAudio && !f.hasVideo)
+    .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || codecRank(a) - codecRank(b) || (b.bitrate ?? 0) - (a.bitrate ?? 0));
+  if (!videos.length || !audios.length) return [];
+  const pairs: { video: StreamFormat; audio: StreamFormat }[] = [];
+  const seenPair = new Set<string>();
+  const addPair = (video?: StreamFormat, audio?: StreamFormat) => {
+    if (!video || !audio) return;
+    const key = `${video.url}|${audio.url}`;
+    if (seenPair.has(key)) return;
+    seenPair.add(key);
+    pairs.push({ video, audio });
+  };
+  // Best same-source pair first (headers/route binding fit both).
+  outer: for (const v of videos) {
+    for (const a of audios) {
+      if (v.source && v.source === a.source) { addPair(v, a); break outer; }
+    }
+  }
+  addPair(videos[0], audios[0]);
+  // Route-diverse pair: best video from a different source than pair 1.
+  const firstSource = pairs[0]?.video.source;
+  const diverseVideo = videos.find((v) => v.source !== firstSource);
+  if (diverseVideo) {
+    addPair(diverseVideo,
+      audios.find((a) => a.source === diverseVideo.source) ?? audios[0]);
+  }
+  // Lower-height fallback (<=480p) from the lead source: survives
+  // bandwidth/segment failures the 720/1080p pair hits.
+  const leadHeight = pairs[0] ? heightOf(pairs[0].video) : 0;
+  const lowVideo = videos.find((v) => heightOf(v) > 0 && heightOf(v) <= 480
+    && heightOf(v) < leadHeight);
+  if (lowVideo) {
+    addPair(lowVideo,
+      audios.find((a) => a.source === lowVideo.source) ?? audios[0]);
+  }
+  return pairs.slice(0, 3).map(({ video, audio }) => {
+    const source = video.source ?? audio.source;
+    const pot = formatHasPotToken(video) && formatHasPotToken(audio);
+    const height = heightOf(video);
+    return {
+      url: video.url, audioUrl: audio.url, kind: 'merged' as const,
+      label: withSource(
+        `Adaptive${height ? ` ${height}p` : ''}`, source, pot),
+      origin: classifyNativeStreamUrl(video.url),
+      ...(source ? { source } : {}),
+      ...(pot ? { hasPotToken: true } : {}),
+      ...((video.headers ?? audio.headers)
+        ? { headers: video.headers ?? audio.headers } : {}),
+    };
+  });
+}
+
 /**
  * Ordered native candidates for `details`, most-likely-to-work first. The
  * native side walks this list on error/stall, preserving position.
@@ -703,8 +788,18 @@ export function buildNativePlaybackCandidates(
       potRank(formatHasPotToken(a.f)) - potRank(formatHasPotToken(b.f))
       || Number(b.proxied) - Number(a.proxied));
     for (const { f, label } of muxedHead) pushFormat(f, label);
-    for (const m of manifestsOf('dash')) pushManifest(m);
-    pushGeneratedDash();
+    // Merged adaptive pairs before any DASH: they need no manifest
+    // and each track is a plain bounded-range progressive fetch.
+    const merged = buildAdaptiveMergedCandidates(formats, { maxHeight });
+    for (const c of merged) push(c);
+    for (const m of manifestsOf('dash')) {
+      // A generated data: manifest pairs the same tracks the merged
+      // candidates already cover, with strictly more failure modes
+      // (v0.1.7 device failure); only keep it when no pair exists.
+      if (merged.length && m.url.startsWith('data:')) continue;
+      pushManifest(m);
+    }
+    if (!merged.length) pushGeneratedDash();
     for (const m of manifestsOf('hls')) pushManifest(m);
     for (const f of proxiedMuxed) {
       pushFormat(f, `Proxied ${f.qualityLabel ?? 'video'}`);

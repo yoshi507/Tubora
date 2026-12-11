@@ -1802,7 +1802,7 @@ export class ExtractionService {
     // HLS manifest (another instance may still serve one).
     if (winner !== 'invidious' || !hasInvidiousHls) {
       const bases = mergeInstances(settings.invidiousInstances,
-        includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []).slice(0, 2);
+        includeBuiltins ? BUILTIN_INVIDIOUS_INSTANCES : []).slice(0, 3);
       jobs.push(this.firstInstanceVideo(bases, async (base) => parseInvidiousVideo(
         await this.routeJson(`${base}/api/v1/videos/${encodeURIComponent(id)}`), base)));
     }
@@ -1815,8 +1815,11 @@ export class ExtractionService {
         await this.routeJson(`${base}/streams/${encodeURIComponent(id)}`), id)));
     }
     if (!jobs.length) return details;
+    // 12s, not 7s: the one API-enabled Invidious instance took 7.2s
+    // for QGIY1frbVik live (2026-12-11), so a 7s deadline discarded
+    // its HLS/pot formats and left a single data: DASH candidate.
     const deadline = new Promise<null>((resolve) => {
-      setTimeout(() => resolve(null), 7_000);
+      setTimeout(() => resolve(null), 12_000);
     });
     const extras = await Promise.all(jobs.map((j) => Promise.race([j, deadline])));
     let merged = details;
@@ -1835,14 +1838,22 @@ export class ExtractionService {
     bases: string[],
     fetchOne: (base: string) => Promise<VideoDetails>,
   ): Promise<VideoDetails | null> {
-    for (const base of bases) {
-      try {
-        const details = await fetchOne(base);
-        if (details.formats.length || details.manifests?.length
-          || details.description.trim()) return details;
-      } catch { /* next instance */ }
+    // Race instances in parallel: sequential tries meant one hanging
+    // instance (12s route timeout) ate the whole enrichment deadline
+    // before the next base was even attempted.
+    const attempts = bases.map(async (base) => {
+      const details = await fetchOne(base);
+      if (!details.formats.length && !details.manifests?.length
+        && !details.description.trim()) {
+        throw new Error('empty instance response');
+      }
+      return details;
+    });
+    try {
+      return await Promise.any(attempts);
+    } catch {
+      return null;
     }
-    return null;
   }
   /** Alias emphasising that formats are resolved, not just metadata. */
   resolveStreams(id: string): Promise<VideoDetails> { return this.getVideo(id); }

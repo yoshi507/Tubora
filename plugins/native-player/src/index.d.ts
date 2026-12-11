@@ -1,6 +1,6 @@
 import type { PluginListenerHandle } from '@capacitor/core';
 
-export type NativeCandidateKind = 'hls' | 'dash' | 'progressive' | 'audio';
+export type NativeCandidateKind = 'hls' | 'dash' | 'progressive' | 'audio' | 'merged';
 
 export interface NativePlaybackCandidate {
   url: string;
@@ -11,6 +11,8 @@ export interface NativePlaybackCandidate {
   /** Per-candidate request headers (e.g. iOS YouTube User-Agent),
    *  applied to this candidate's manifest/segment/media requests. */
   headers?: Record<string, string>;
+  /** Audio track URL for kind 'merged'. */
+  audioUrl?: string;
 }
 
 export interface NativeLoadOptions {

@@ -28,6 +28,10 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.source.MergingMediaSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.exoplayer.dash.DashMediaSource;
+import androidx.media3.exoplayer.dash.DefaultDashChunkSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.session.MediaSession;
@@ -95,7 +99,9 @@ public class NativePlayerService extends Service {
     /** One stream route to try, in order. */
     static final class Candidate {
         final String url;
-        final String kind; // hls | dash | progressive | audio
+        final String kind; // hls | dash | progressive | audio | merged
+        /** Audio track for kind=merged (adaptive pair), else null. */
+        final String audioUrl;
         final String label;
         /** Route/client that minted the URL (diagnostics). */
         final String source;
@@ -106,8 +112,16 @@ public class NativePlayerService extends Service {
             String url, String kind, String label, String source,
             Map<String, String> headers
         ) {
+            this(url, kind, label, source, headers, null);
+        }
+
+        Candidate(
+            String url, String kind, String label, String source,
+            Map<String, String> headers, String audioUrl
+        ) {
             this.url = url;
             this.kind = kind;
+            this.audioUrl = audioUrl;
             this.label = label;
             this.source = source;
             this.headers = headers;
@@ -180,8 +194,10 @@ public class NativePlayerService extends Service {
                 String kind = item.optString("kind", "progressive");
                 String label = item.optString("label", kind);
                 String source = item.optString("source", "");
+                String audioUrl = item.optString("audioUrl", "");
                 request.candidates.add(new Candidate(
-                    url, kind, label, source, parseHeaders(item)));
+                    url, kind, label, source, parseHeaders(item),
+                    audioUrl.isEmpty() ? null : audioUrl));
             }
         }
         request.startPositionMs = Math.max(0, data.optLong("startPositionMs", 0));
@@ -670,15 +686,48 @@ public class NativePlayerService extends Service {
             new DefaultDataSource.Factory(this, httpFactory);
         boolean chunked = "progressive".equals(candidate.kind)
             || "audio".equals(candidate.kind)
+            || "merged".equals(candidate.kind)
             || ("dash".equals(candidate.kind)
                 && candidate.url.startsWith("data:"));
         if (chunked) {
             dataSourceFactory =
                 new ChunkedHttpDataSource.Factory(dataSourceFactory);
         }
-        MediaSource mediaSource = new DefaultMediaSourceFactory(this)
-            .setDataSourceFactory(dataSourceFactory)
-            .createMediaSource(item.build());
+        MediaSource mediaSource;
+        if ("merged".equals(candidate.kind) && candidate.audioUrl != null) {
+            // Adaptive pair without a manifest: two progressive sources
+            // (each bounded-range via the chunked factory above) merged
+            // into one timeline. This is the reliable replacement for
+            // the generated data: DASH manifest, which failed on device
+            // with ERROR_CODE_IO_UNSPECIFIED as the only candidate.
+            ProgressiveMediaSource.Factory progressiveFactory =
+                new ProgressiveMediaSource.Factory(dataSourceFactory);
+            mediaSource = new MergingMediaSource(
+                /* adjustPeriodTimeOffsets= */ true,
+                /* clipDurations= */ true,
+                progressiveFactory.createMediaSource(
+                    new MediaItem.Builder().setUri(candidate.url)
+                        .setMediaMetadata(metadata).build()),
+                progressiveFactory.createMediaSource(
+                    new MediaItem.Builder().setUri(candidate.audioUrl)
+                        .build()));
+        } else if ("dash".equals(candidate.kind)) {
+            // Split factories: manifest load untouched (a data: manifest
+            // through the bounded-range wrapper can reopen past EOF),
+            // segments chunked (init/index/media ranges are bounded
+            // DataSpecs; pot-less segment URLs need the range cap).
+            DataSource.Factory plainFactory =
+                new DefaultDataSource.Factory(this, httpFactory);
+            mediaSource = new DashMediaSource.Factory(
+                new DefaultDashChunkSource.Factory(
+                    new ChunkedHttpDataSource.Factory(plainFactory)),
+                plainFactory)
+                .createMediaSource(item.build());
+        } else {
+            mediaSource = new DefaultMediaSourceFactory(this)
+                .setDataSourceFactory(dataSourceFactory)
+                .createMediaSource(item.build());
+        }
         player.setMediaSource(mediaSource, positionMs);
         player.prepare();
         player.setPlayWhenReady(autoplay);
@@ -821,7 +870,24 @@ public class NativePlayerService extends Service {
     private static String describeError(PlaybackException error) {
         String message = error.getMessage();
         String name = error.getErrorCodeName();
-        return message == null || message.isEmpty() ? name : name + ": " + message;
+        StringBuilder out = new StringBuilder(
+            message == null || message.isEmpty() ? name : name + ": " + message);
+        // Cause chain: ERROR_CODE_IO_UNSPECIFIED alone is undiagnosable
+        // (v0.1.7); class + message per cause, never URLs/tokens.
+        Throwable cause = error.getCause();
+        int depth = 0;
+        while (cause != null && depth < 4) {
+            out.append(" <- ").append(cause.getClass().getSimpleName());
+            String causeMessage = cause.getMessage();
+            if (causeMessage != null && !causeMessage.isEmpty()) {
+                String safe = causeMessage.length() > 160
+                    ? causeMessage.substring(0, 160) : causeMessage;
+                out.append(": ").append(safe.replaceAll("https?://\\S+", "<url>"));
+            }
+            cause = cause.getCause();
+            depth++;
+        }
+        return out.toString();
     }
 
     private void emitState() {

@@ -185,12 +185,19 @@ function wipe() {
             :aria-pressed="s.accent === c"
             @click="settings.update({ accent: c })"
           />
-          <input
-            type="color"
-            :value="s.accent"
-            aria-label="Custom accent colour"
-            @input="settings.update({ accent: ($event.target as HTMLInputElement).value })"
+          <label
+            class="swatch swatch-custom"
+            :aria-pressed="!accents.includes(s.accent)"
+            title="Custom accent colour"
           >
+            <span aria-hidden="true">+</span>
+            <input
+              type="color"
+              :value="s.accent"
+              aria-label="Custom accent colour"
+              @input="settings.update({ accent: ($event.target as HTMLInputElement).value })"
+            >
+          </label>
         </div>
       </div>
       <label class="row-item">
@@ -371,6 +378,12 @@ function wipe() {
 .swatches { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .swatch { width: 34px; height: 34px; border-radius: 50%; box-shadow: var(--glass-specular), var(--glass-shadow); }
 .swatch[aria-pressed="true"] { outline: 3px solid var(--ink); outline-offset: 2px; }
-input[type="color"] { width: 38px; height: 38px; border: 0; background: none; padding: 0; cursor: pointer; }
+/* Custom colour: a circle in the swatch row (rainbow + plus), with the
+   native colour input invisibly covering it — no stray square swatch. */
+.swatch-custom { position: relative; display: grid; place-items: center; cursor: pointer;
+  background: conic-gradient(#ef4444, #f59e0b, #22c55e, #0ea5b7, #2f7bff, #7c3aed, #ec4899, #ef4444);
+  color: #fff; font-size: 20px; font-weight: 700; text-shadow: 0 1px 3px rgba(0,0,0,.45); }
+.swatch-custom input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%;
+  opacity: 0; border: 0; padding: 0; cursor: pointer; }
 .stack-field { display: grid; gap: 6px; font-weight: 650; }
 </style>

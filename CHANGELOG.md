@@ -4,6 +4,25 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-11
+
+### Fixed
+- Watch playback no longer bets everything on one generated `data:` DASH
+  manifest. Adaptive video+audio now pair natively via ExoPlayer
+  MergingMediaSource (multiple heights/routes for fallthrough), remaining
+  DASH loads its manifest outside the bounded-range wrapper, and error
+  diagnostics include the cause chain. Enrichment deadline raised to 12s
+  with parallel instance races — the Invidious instance took 7.2s for a
+  video whose HLS/PO-token formats were being discarded at 7s, leaving a
+  single candidate.
+- UI no longer pinch-zooms: viewport locked, WebView zoom disabled
+  natively (system font scaling still works).
+- Music home sections load with cache + timeout and per-section
+  error/retry instead of skeleton cards forever; home deferred sections
+  have an observer failsafe and the same load timeout.
+- Settings custom accent colour is a rainbow circle in the swatch row,
+  not a stray square under it.
+
 ## [0.1.7] - 2026-12-11
 
 ### Fixed

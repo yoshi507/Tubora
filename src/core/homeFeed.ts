@@ -191,3 +191,20 @@ export function channelAvatar(url: string, size = 152): string {
   if (!url) return url;
   return url.replace(/=s\d+(?=[-/?#]|$)/, `=s${size}`);
 }
+
+/** Section loads must never skeleton forever: the extraction ladder can
+ *  walk local clients + slow instances for minutes. Cap a section fetch;
+ *  on timeout the section shows error+retry (cached rows stay). */
+export const SECTION_LOAD_TIMEOUT_MS = 25_000;
+export function withSectionTimeout<T>(
+  promise: Promise<T>, ms: number = SECTION_LOAD_TIMEOUT_MS,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error('Section load timed out')), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}

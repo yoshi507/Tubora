@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
-import { dedupeSectionVideos, initialFetchSectionIds, needsOnboarding, planHomeSections, sectionItemCap, type HomeSection } from '@/core/homeFeed';
+import { dedupeSectionVideos, initialFetchSectionIds, needsOnboarding, planHomeSections, sectionItemCap, withSectionTimeout, type HomeSection } from '@/core/homeFeed';
 import { getCached, setCached } from '@/core/resultCache';
 import { svcSearch, svcSubscriptionFeed, svcTrending } from '@/stores/services';
 import { useLibraryStore } from '@/stores/library';
@@ -81,7 +81,7 @@ async function loadSection(section: HomeSection, gen = generation, force = false
   if (fresh && !force) { state.loading = false; state.error = null; return; }
   state.loading = true; state.error = null;
   try {
-    const videos = await fetchSection(section);
+    const videos = await withSectionTimeout(fetchSection(section));
     if (gen === generation) {
       state.videos = videos;
       if (videos.length) setCached(sectionCacheKey(section), videos);
@@ -124,6 +124,15 @@ function observeDeferred(gen: number) {
       if (el.dataset.sectionId && !sections[el.dataset.sectionId]?.started) observer?.observe(el);
     });
   });
+  // Failsafe: if the observer never fires (content-visibility, WebView
+  // quirks), deferred sections load anyway instead of skeletoning
+  // forever below the fold.
+  setTimeout(() => {
+    if (gen !== generation) return;
+    for (const sec of pending) {
+      if (!sections[sec.id]?.started) void loadSection(sec, gen);
+    }
+  }, 5_000);
 }
 onBeforeUnmount(() => { observer?.disconnect(); observer = null; });
 

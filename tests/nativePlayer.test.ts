@@ -41,16 +41,18 @@ describe('buildNativePlaybackCandidates (video)', () => {
   it('orders HLS -> proxied muxed -> direct muxed -> DASH -> LBRY', () => {
     const list = buildNativePlaybackCandidates(details());
     expect(list.map((c) => c.kind)).toEqual(
-      ['hls', 'progressive', 'progressive', 'dash', 'progressive']);
+      ['hls', 'progressive', 'progressive', 'merged', 'dash', 'progressive']);
     expect(list.map((c) => c.origin)).toEqual(
-      ['googlevideo', 'proxied', 'googlevideo', 'proxied', 'lbry']);
+      ['googlevideo', 'proxied', 'googlevideo', 'googlevideo', 'proxied', 'lbry']);
     expect(list[1].label).toBe('Proxied 360p');
     expect(list[2].label).toBe('Direct 360p');
   });
 
   it('never includes video-only (no-audio) progressive formats', () => {
     const list = buildNativePlaybackCandidates(details());
-    expect(list.some((c) => c.url.includes('itag=137'))).toBe(false);
+    // itag 137 (video-only) may appear only as a merged pair with audio.
+    expect(list.filter((c) => c.url.includes('itag=137'))
+      .every((c) => c.kind === 'merged' && Boolean(c.audioUrl))).toBe(true);
     // Even when video-only is all there is and there is no DASH manifest
     // to pair adaptive tracks, the result is empty rather than silent.
     const onlyVideoOnly = details({
@@ -60,16 +62,17 @@ describe('buildNativePlaybackCandidates (video)', () => {
     expect(buildNativePlaybackCandidates(onlyVideoOnly)).toEqual([]);
   });
 
-  it('adaptive streams are reached only via the DASH manifest', () => {
+  it('adaptive streams pair as merged candidates, DASH stays a fallback', () => {
     const noManifests = details({ hlsManifestUrl: undefined });
     const kinds = buildNativePlaybackCandidates(noManifests).map((c) => c.kind);
     expect(kinds).toContain('dash');
-    // No route DASH: a generated adaptive-pair DASH takes its place.
+    // No route DASH: merged adaptive pair, never a data: manifest.
     const noDash = details({ dashManifestUrl: undefined });
-    const generated = buildNativePlaybackCandidates(noDash)
-      .find((c) => c.kind === 'dash');
-    expect(generated?.url).toMatch(/^data:application\/dash\+xml;base64,/);
-    expect(generated?.label).toContain('DASH adaptive');
+    const list = buildNativePlaybackCandidates(noDash);
+    const merged = list.find((c) => c.kind === 'merged');
+    expect(merged?.url).toContain('itag=137');
+    expect(merged?.audioUrl).toContain('itag=140');
+    expect(list.some((c) => c.url.startsWith('data:'))).toBe(false);
   });
 
   it('dedupes URLs and drops non-native-loadable ones', () => {
@@ -121,7 +124,9 @@ describe('buildNativePlaybackCandidates (audio)', () => {
     expect(list[2].origin).toBe('proxied');
     expect(list[3].url).toContain('itag=251');
     expect(list.at(-1)?.origin).toBe('lbry');
-    expect(list.some((c) => c.url.includes('itag=137'))).toBe(false);
+    // itag 137 (video-only) may appear only as a merged pair with audio.
+    expect(list.filter((c) => c.url.includes('itag=137'))
+      .every((c) => c.kind === 'merged' && Boolean(c.audioUrl))).toBe(true);
   });
 
   it('falls back to HLS then muxed when there are no audio formats', () => {
@@ -244,15 +249,11 @@ describe('candidate diversity / tagging / headers', () => {
     });
     const list = buildNativePlaybackCandidates(short);
     expect(list).toHaveLength(1);
-    expect(list[0]).toMatchObject({ kind: 'dash', source: 'ios' });
-    expect(list[0].label).toBe('DASH adaptive (iOS)');
+    expect(list[0]).toMatchObject({ kind: 'merged', source: 'ios' });
+    expect(list[0].label).toBe('Adaptive 720p (iOS)');
+    expect(list[0].url).toContain('itag=136');
+    expect(list[0].audioUrl).toContain('itag=140');
     expect(list[0].headers?.['User-Agent']).toContain('com.google.ios.youtube');
-    const xml = atob(list[0].url.split(',')[1]);
-    expect(xml).toContain('<MPD');
-    expect(xml).toContain('itag=136&amp;a=1&amp;b=2'); // XML-escaped
-    expect(xml).toContain('itag=140');
-    expect(xml).toContain('codecs="avc1.4d401f"');
-    expect(xml).toContain('mediaPresentationDuration="PT31S"');
   });
 });
 
@@ -354,7 +355,7 @@ describe('pot provenance ordering (v0.1.7 smoking-gun fix)', () => {
     expect(list[1].label).toBe('HLS (Invidious, pot)');
   });
 
-  it('generated DASH prefers a pot-bearing adaptive pair', () => {
+  it('merged pair prefers pot-bearing adaptive tracks', () => {
     const adaptive = details({
       hlsManifestUrl: undefined, dashManifestUrl: undefined, manifests: [],
       formats: [
@@ -378,11 +379,10 @@ describe('pot provenance ordering (v0.1.7 smoking-gun fix)', () => {
       ],
     });
     const list = buildNativePlaybackCandidates(adaptive);
-    expect(list[0]).toMatchObject({ kind: 'dash', source: 'invidious' });
-    expect(list[0].label).toBe('DASH adaptive (Invidious, pot)');
-    const xml = atob(list[0].url.split(',')[1]);
-    expect(xml).toContain('itag=136');
-    expect(xml).not.toContain('itag=137');
+    expect(list[0]).toMatchObject({ kind: 'merged', source: 'invidious' });
+    expect(list[0].label).toBe('Adaptive 720p (Invidious, pot)');
+    expect(list[0].url).toContain('itag=136');
+    expect(list[0].audioUrl).toContain('itag=140');
   });
 });
 
@@ -459,5 +459,52 @@ describe('urlHasPotToken / chunked-range mirror', () => {
       requestedLength: -1, chunkLength: chunk,
       upstreamReturned: 0, inferredRemaining: null,
     })).toBe(0);
+  });
+});
+
+describe('QGIY1frbVik regression (v0.1.7 single data: DASH candidate)', () => {
+  it('adaptive-only iOS + generated data DASH yields multiple merged pairs, no data:', () => {
+    // Shape verified live 2026-12-11: WEB formats URL-less, iOS
+    // adaptive-only (no HLS/muxed), enrichment missed its deadline,
+    // extraction attached a generated data: DASH (iOS) manifest.
+    const video = (itag: number, q: string) => fmt({
+      url: `https://rr.googlevideo.com/v?itag=${itag}&c=IOS`,
+      hasAudio: false, qualityLabel: q, source: 'ios', itag,
+      mimeType: 'video/mp4; codecs="avc1.4d401f"',
+      headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+    });
+    const audio = (itag: number, kbps: number) => fmt({
+      url: `https://rr.googlevideo.com/v?itag=${itag}&c=IOS`,
+      hasVideo: false, audioOnly: true, source: 'ios', itag,
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: kbps * 1000,
+      headers: { 'User-Agent': 'com.google.ios.youtube/19.45.4' },
+    });
+    const d = details({
+      id: 'QGIY1frbVik', hlsManifestUrl: undefined,
+      dashManifestUrl: 'data:application/dash+xml;base64,PE1QRC8+',
+      manifests: [{
+        url: 'data:application/dash+xml;base64,PE1QRC8+',
+        kind: 'dash', source: 'ios',
+      }],
+      formats: [video(137, '1080p'), video(136, '720p'), video(135, '480p'),
+        audio(140, 131), audio(139, 50)],
+    });
+    const list = buildNativePlaybackCandidates(d);
+    expect(list.length).toBeGreaterThanOrEqual(2);
+    expect(list.every((c) => c.kind === 'merged')).toBe(true);
+    expect(list.some((c) => c.url.startsWith('data:'))).toBe(false);
+    expect(list[0].audioUrl).toContain('itag=140');
+    // Fallthrough diversity: a lower-height pair exists.
+    expect(list.map((c) => c.label)).toContain('Adaptive 480p (iOS)');
+  });
+
+  it('viewport locks pinch zoom', async () => {
+    const { readFileSync } = await import('node:fs');
+    const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    expect(html).toContain('maximum-scale=1.0');
+    expect(html).toContain('user-scalable=no');
+    const cap = readFileSync(
+      new URL('../capacitor.config.ts', import.meta.url), 'utf8');
+    expect(cap).toContain('zoomEnabled: false');
   });
 });

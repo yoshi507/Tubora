@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.WebSettings;
 import android.widget.FrameLayout;
 import androidx.core.content.ContextCompat;
 import androidx.media3.ui.AspectRatioFrameLayout;
@@ -84,11 +85,34 @@ public class TuboraNativePlayerPlugin extends Plugin {
     @Override
     public void load() {
         instance = new WeakReference<>(this);
+        applyWebViewZoomLock();
+    }
+
+    /**
+     * Lock the app UI against pinch/double-tap zoom. Capacitor sets
+     * built-in/display zoom controls off but never setSupportZoom(false)
+     * (Android default true), so pinch visual-viewport zoom still worked
+     * and the whole UI scaled. textZoom is deliberately NOT pinned:
+     * system font scaling must keep working.
+     */
+    private void applyWebViewZoomLock() {
+        try {
+            if (getBridge() == null || getBridge().getWebView() == null) {
+                return;
+            }
+            WebSettings settings = getBridge().getWebView().getSettings();
+            settings.setSupportZoom(false);
+            settings.setBuiltInZoomControls(false);
+            settings.setDisplayZoomControls(false);
+        } catch (RuntimeException ignored) {
+            // Zoom lock is cosmetic; never break plugin load for it.
+        }
     }
 
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        applyWebViewZoomLock();
         MAIN.post(this::attachOverlayIfNeeded);
     }
 

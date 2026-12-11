@@ -349,6 +349,20 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         chunkRemaining = returned < 0
             ? chunkLength
             : Math.min(returned, chunkLength);
+        // Non-HTTP schemes (data: DASH manifest, file:, content:) are
+        // not range resources: a short return IS the whole resource.
+        // Without this, reading the manifest to its end left
+        // logicalRemaining unset, the next read reopened past EOF,
+        // and the data-scheme source threw — surfacing as
+        // ERROR_CODE_IO_UNSPECIFIED for the whole candidate.
+        String scheme = spec != null && spec.uri != null
+            ? spec.uri.getScheme() : null;
+        boolean httpScheme = "http".equals(scheme) || "https".equals(scheme);
+        if (!httpScheme && returned >= 0 && returned <= chunkLength) {
+            if (initial) {
+                logicalRemaining = returned;
+            }
+        }
         if (returned == 0) {
             eof = true;
             logicalRemaining = 0;
@@ -360,7 +374,7 @@ public final class ChunkedHttpDataSource extends BaseDataSource {
         // one, keep the requested/unknown logical length and let the
         // next reopen discover EOF (416/empty) if that is what it was.
         Long inferred = inferredRemaining(chunkLength, returned);
-        if (initial) {
+        if (initial && logicalRemaining == C.LENGTH_UNSET) {
             if (spec.length >= 0) {
                 logicalRemaining = inferred != null
                     ? Math.min(spec.length, inferred)

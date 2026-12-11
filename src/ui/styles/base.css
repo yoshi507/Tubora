@@ -1,6 +1,6 @@
 /* Tubora base layout + primitives. */
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; touch-action: pan-x pan-y; }
 body {
   font-family: var(--font); font-size: var(--text-m); line-height: 1.45;
   color: var(--ink); background: var(--bg); min-height: 100dvh;

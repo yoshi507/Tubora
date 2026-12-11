@@ -2,7 +2,8 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import type { VideoSummary } from '@/core/types';
-import { dedupeSectionVideos, planMusicSections, type MusicSection } from '@/core/homeFeed';
+import { dedupeSectionVideos, planMusicSections, withSectionTimeout, type MusicSection } from '@/core/homeFeed';
+import { getCached, setCached } from '@/core/resultCache';
 import { svcSearch, svcTrending } from '@/stores/services';
 import { useLibraryStore } from '@/stores/library';
 import { usePlayerStore } from '@/stores/player';
@@ -29,12 +30,24 @@ async function fetchSection(section: MusicSection): Promise<VideoSummary[]> {
   return (await svcTrending()).slice(0, 15);
 }
 /** Load (or retry) one section; a failure only affects that section. */
-async function loadSection(section: MusicSection, gen = generation) {
+const MUSIC_FRESH_MS = 60_000;
+async function loadSection(section: MusicSection, gen = generation, force = false) {
   const state = (sections[section.id] ??= { loading: false, error: null, tracks: [] });
+  // Cached tracks paint instantly (stale-while-revalidate, like Home);
+  // fresh cache skips the network. Previously Music had neither cache
+  // nor timeout, so a slow ladder left skeleton cards up indefinitely.
+  const cached = getCached<VideoSummary[]>(`music:${section.id}`, MUSIC_FRESH_MS);
+  if (cached?.value.length && !state.tracks.length) state.tracks = cached.value;
+  if (cached?.fresh && cached.value.length && !force) {
+    state.loading = false; state.error = null; return;
+  }
   state.loading = true; state.error = null;
   try {
-    const tracks = await fetchSection(section);
-    if (gen === generation) state.tracks = tracks;
+    const tracks = await withSectionTimeout(fetchSection(section));
+    if (gen === generation) {
+      state.tracks = tracks;
+      if (tracks.length) setCached(`music:${section.id}`, tracks);
+    }
   } catch (e) {
     if (gen === generation) state.error = e;
   } finally {
@@ -61,7 +74,7 @@ const searchError = ref<unknown>(null);
 async function search() {
   const q = query.value.trim(); if (!q) return;
   searching.value = true; searchError.value = null; searchedFor.value = q;
-  try { results.value = (await svcSearch(`${q} audio`, { type: 'video' })).videos; }
+  try { results.value = (await withSectionTimeout(svcSearch(`${q} audio`, { type: 'video' }))).videos; }
   catch (e) { searchError.value = e; results.value = []; }
   finally { searching.value = false; }
 }
@@ -185,7 +198,7 @@ onMounted(() => player.setMusicMode(true));
           </p>
           <button
             class="btn btn-ghost"
-            @click="loadSection(section)"
+            @click="loadSection(section, generation, true)"
           >
             Retry
           </button>

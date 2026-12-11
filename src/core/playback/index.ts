@@ -128,7 +128,7 @@ export function classifyStreamUrl(url: string): StreamOrigin {
   } catch { return 'other'; }
 }
 
-export type CandidateKind = 'hls' | 'dash' | 'muxed' | 'audio' | 'video-only';
+export type CandidateKind = 'hls' | 'dash' | 'muxed' | 'audio' | 'video-only' | 'merged';
 export interface PlaybackCandidate {
   kind: CandidateKind;
   url: string;

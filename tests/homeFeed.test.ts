@@ -8,7 +8,7 @@ import {
   interestQuery,
   needsOnboarding,
   planHomeSections,
-  planMusicSections,
+  planMusicSections, withSectionTimeout,
   sanitiseInterests,
 } from '../src/core/homeFeed';
 import { defaultSettings } from '../src/core/types';
@@ -166,5 +166,17 @@ describe('home performance planning', () => {
       .toBe('https://yt3.googleusercontent.com/abc=s152-c-k-c0x00ffffff-no-rj');
     expect(channelAvatar('https://example.com/avatar.png')).toBe('https://example.com/avatar.png');
     expect(channelAvatar('')).toBe('');
+  });
+});
+
+describe('withSectionTimeout', () => {
+  it('rejects a never-resolving section load instead of skeletoning forever', async () => {
+    await expect(withSectionTimeout(new Promise(() => {}), 20))
+      .rejects.toThrow('timed out');
+  });
+  it('passes through fast results and errors', async () => {
+    await expect(withSectionTimeout(Promise.resolve(42), 1000)).resolves.toBe(42);
+    await expect(withSectionTimeout(Promise.reject(new Error('boom')), 1000))
+      .rejects.toThrow('boom');
   });
 });

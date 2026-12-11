@@ -7,6 +7,10 @@ const config: CapacitorConfig = {
   // index.html, so native splash -> WebView -> app is one colour, no
   // white flash on launch or resume.
   backgroundColor: '#070b14',
+  // App shell, not a web page: no pinch-zoom of the UI. (The native
+  // plugin also calls setSupportZoom(false); text scaling via system
+  // font size / in-app larger-text remains available.)
+  android: { zoomEnabled: false },
   plugins: {
     SplashScreen: {
       launchShowDuration: 800,
