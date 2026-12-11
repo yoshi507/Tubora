@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Foreground service of type mediaPlayback (API 34+ also requires the
+         type-specific permission below). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Runtime permission on API 33+; requested via requestNotificationPermission(). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Stream + artwork download. Already in the Capacitor app template;
+         harmless to merge. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ExoPlayer WAKE_MODE_NETWORK: keep CPU/Wi-Fi awake for screen-off
+         playback so audio does not drop when the device sleeps. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application>
+        <service
+            android:name="io.tubora.nativeplayer.NativePlayerService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <!-- No media-button receiver needed: the Media3 MediaSession
+             receives headset/lock-screen keys while it is active. -->
+    </application>
+</manifest>

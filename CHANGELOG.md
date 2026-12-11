@@ -4,6 +4,20 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-11
+
+### Fixed
+- Android playback uses a native Media3 ExoPlayer engine (foreground
+  service + positioned video overlay) instead of the WebView player, whose
+  googlevideo streams failed on-device. Watch, music (screen-off +
+  lock-screen controls) and Shorts (loop, tap, swipe) all play natively
+  with automatic candidate fallthrough; web/desktop keep the WebView
+  player. Video-only streams are never offered without audio.
+- All emoji UI icons replaced with a proper inline SVG icon set
+  (Shorts nav, like/dislike, mute, and every other control).
+- Like/view/subscriber counts formatted accurately (8.4K, 8K — never
+  fake-precise 8000), exact values in tooltips.
+
 ## [0.1.4] - 2026-12-11
 
 ### Fixed
