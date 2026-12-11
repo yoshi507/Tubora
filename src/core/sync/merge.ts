@@ -120,6 +120,7 @@ export const KIND_TO_CATEGORY: Readonly<Record<string, string>> = {
   'playlist-item': 'playlists',
   history: 'history',
   settings: 'settings',
+  interests: 'interests',
   profile: 'profiles',
 };
 

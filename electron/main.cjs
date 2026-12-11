@@ -6,6 +6,12 @@
 //  - a narrow, context-isolated IPC bridge (see preload.cjs / bridge.d.ts)
 //  - PO token generation: bgutils-js runs inside a hidden WebContentsView on
 //    a youtube.com origin so BotGuard sees a real browser environment
+//  - main-process HTTP fetch bridge (net.fetch) so renderer extraction
+//    traffic bypasses CORS and never depends on the Window fetch binding
+//  - LAN sync relay: HTTP server forwarding exchange payloads to the
+//    renderer, which owns the sync protocol/crypto
+//  - CORS header injection for media hosts so Shaka segments, caption
+//    tracks and streaming downloads can read googlevideo responses
 //  - global media keys forwarded to the renderer
 //  - open-external + save-to-disk download helpers
 'use strict';
@@ -23,7 +29,10 @@ const {
   shell,
 } = require('electron');
 const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { Readable } = require('node:stream');
 
@@ -91,8 +100,15 @@ function createWindow() {
     }
   });
 
-  // Deny device permissions by default; Tubora needs none of them.
-  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  // Deny device permissions by default; allow only what the UI uses:
+  // notifications (new-video alerts), fullscreen (watch page) and
+  // clipboard write (copy diagnostics). Camera/mic/geo/etc. stay denied.
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(['notifications', 'fullscreen', 'clipboard-sanitized-write'].includes(permission));
+  });
+  // Desktop pinch/trackpad zoom (menu zoom roles also work); the
+  // user-scalable=no viewport meta is a mobile-WebView guard.
+  try { mainWindow.webContents.setVisualZoomLevelLimits(1, 3); } catch { /* older Electron */ }
 
   if (DEV_URL) {
     void mainWindow.loadURL(DEV_URL);
@@ -393,6 +409,299 @@ async function downloadFile(sender, { url, filename } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Main-process HTTP fetch bridge (tubora:http-fetch)
+// ---------------------------------------------------------------------------
+//
+// The renderer runs from file://, so its fetch is CORS-blocked from
+// youtube.com / most instances — and a bare unbound `fetch` reference
+// throws "Illegal invocation" in Chromium. Extraction therefore routes
+// through here: net.fetch in the main process, no CORS, real headers.
+// Bodies are buffered, so this is for API/text traffic, not media
+// streaming (Shaka/downloads stream in the renderer; see CORS below).
+
+const HTTP_FETCH_MAX_BYTES = 32 * 1024 * 1024;
+const HTTP_FETCH_DEFAULT_TIMEOUT_MS = 30_000;
+const HTTP_FETCH_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+// Headers Chromium manages itself; passing them through can error or lie.
+const HTTP_FETCH_STRIP_HEADERS = new Set(['host', 'content-length', 'connection']);
+
+function isTextContentType(contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  if (!ct) return true;
+  return ct.startsWith('text/')
+    || ct.includes('json') || ct.includes('xml') || ct.includes('javascript')
+    || ct.includes('x-www-form-urlencoded') || ct.includes('mpegurl')
+    || ct.includes('dash+xml') || ct.includes('vtt');
+}
+
+async function httpFetch(request) {
+  if (!request || typeof request !== 'object') {
+    throw new Error('httpFetch: request object required');
+  }
+  let parsed;
+  try {
+    parsed = new URL(String(request.url || ''));
+  } catch {
+    throw new Error('httpFetch: invalid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('httpFetch: only http(s) URLs are supported');
+  }
+  const method = String(request.method || 'GET').toUpperCase();
+  if (!HTTP_FETCH_METHODS.includes(method)) {
+    throw new Error(`httpFetch: unsupported method ${method}`);
+  }
+  const headers = {};
+  if (request.headers && typeof request.headers === 'object') {
+    for (const [key, value] of Object.entries(request.headers)) {
+      if (typeof value !== 'string') continue;
+      if (HTTP_FETCH_STRIP_HEADERS.has(key.toLowerCase())) continue;
+      if (Object.keys(headers).length >= 64) break;
+      headers[key] = value.slice(0, 8192);
+    }
+  }
+  let body;
+  if (method !== 'GET' && method !== 'HEAD') {
+    if (typeof request.bodyBase64 === 'string' && request.bodyBase64) {
+      body = Buffer.from(request.bodyBase64, 'base64');
+      if (body.length > HTTP_FETCH_MAX_BYTES) {
+        throw new Error('httpFetch: request body too large');
+      }
+    } else if (typeof request.body === 'string' && request.body) {
+      body = request.body;
+    }
+  }
+  const timeoutMs = Math.min(120_000, Math.max(1_000,
+    Number(request.timeoutMs) || HTTP_FETCH_DEFAULT_TIMEOUT_MS));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await net.fetch(parsed.toString(), {
+      method, headers, body, signal: controller.signal, redirect: 'follow',
+    });
+    const declared = Number(response.headers.get('content-length')) || 0;
+    if (declared > HTTP_FETCH_MAX_BYTES) {
+      throw new Error(`httpFetch: response too large (${declared} bytes)`);
+    }
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > HTTP_FETCH_MAX_BYTES) {
+      throw new Error(`httpFetch: response too large (${buffer.length} bytes)`);
+    }
+    const responseHeaders = {};
+    response.headers.forEach((value, key) => { responseHeaders[key] = value; });
+    if (typeof response.headers.getSetCookie === 'function') {
+      const cookies = response.headers.getSetCookie();
+      if (cookies.length) responseHeaders['set-cookie'] = cookies.join(', ');
+    }
+    const result = {
+      status: response.status,
+      statusText: response.statusText || '',
+      headers: responseHeaders,
+      url: response.url || parsed.toString(),
+    };
+    if (isTextContentType(response.headers.get('content-type'))) {
+      result.bodyText = buffer.toString('utf8');
+    } else {
+      result.bodyBase64 = buffer.toString('base64');
+    }
+    return result;
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`httpFetch: timed out after ${timeoutMs}ms (${parsed.host})`, { cause: err });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CORS header injection for media/caption hosts
+// ---------------------------------------------------------------------------
+//
+// Shaka segment loads, <track> captions and streaming download fetches
+// run in the renderer and need CORS-readable googlevideo responses
+// (googlevideo sends no Access-Control-Allow-Origin). Injecting the
+// headers in the default session — scoped to media hosts only, never
+// the BotGuard partition — keeps streaming/range behaviour intact
+// instead of buffering media through the IPC bridge. The renderer is
+// first-party local code; its bridge already grants equivalent reach.
+
+const CORS_INJECT_URLS = [
+  '*://*.googlevideo.com/*',
+  '*://*.youtube.com/*',
+  '*://*.youtube-nocookie.com/*',
+  '*://*.ytimg.com/*',
+  '*://*.odycdn.com/*',
+  '*://sponsor.ajay.app/*',
+];
+
+function installCorsInjection() {
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: CORS_INJECT_URLS },
+    (details, callback) => {
+      const headers = { ...(details.responseHeaders || {}) };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase().startsWith('access-control-')) delete headers[key];
+      }
+      headers['Access-Control-Allow-Origin'] = ['*'];
+      headers['Access-Control-Allow-Methods'] = ['GET, HEAD, POST, OPTIONS'];
+      headers['Access-Control-Allow-Headers'] = ['*'];
+      headers['Access-Control-Expose-Headers'] = [
+        'Content-Length, Content-Range, Accept-Ranges, Content-Type',
+      ];
+      callback({ responseHeaders: headers });
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// LAN sync relay (tubora:sync-*)
+// ---------------------------------------------------------------------------
+//
+// The renderer owns the sync protocol/crypto; the main process only
+// listens on the LAN and relays opaque exchange bodies:
+//   GET  /tubora-sync/info     -> { app: 'tubora', version }
+//   POST /tubora-sync/exchange -> body forwarded to the renderer via
+//        'tubora:sync-request' { id, body }; the renderer's
+//        syncRespond(id, status, body) becomes the HTTP response
+//        (30s timeout -> 504). Started lazily by syncServerStart(),
+//        idempotent, stays up for the app's lifetime.
+
+const SYNC_PORT = 47821;
+const SYNC_MAX_BODY_BYTES = 5 * 1024 * 1024;
+const SYNC_RESPONSE_TIMEOUT_MS = 30_000;
+
+let syncServer = null;
+let syncServerPort = null;
+const syncPending = new Map(); // id -> { resolve, timer }
+
+function syncEndpoints(port) {
+  const endpoints = [];
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const address of addresses || []) {
+      if (address.family === 'IPv4' && !address.internal) {
+        endpoints.push(`http://${address.address}:${port}`);
+      }
+    }
+  }
+  return endpoints.length ? endpoints : [`http://127.0.0.1:${port}`];
+}
+
+function sendSyncJson(res, status, payload) {
+  const body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, OPTIONS',
+    'access-control-allow-headers': '*',
+  });
+  res.end(body);
+}
+
+function handleSyncRequest(req, res) {
+  let pathname = '';
+  try { pathname = new URL(req.url || '/', 'http://localhost').pathname; } catch { /* 404 below */ }
+  if (req.method === 'OPTIONS') {
+    sendSyncJson(res, 204, '');
+    return;
+  }
+  if (req.method === 'GET' && pathname === '/tubora-sync/info') {
+    sendSyncJson(res, 200, { app: 'tubora', version: app.getVersion() });
+    return;
+  }
+  if (req.method !== 'POST' || pathname !== '/tubora-sync/exchange') {
+    sendSyncJson(res, 404, { error: 'not found' });
+    return;
+  }
+  const chunks = [];
+  let received = 0;
+  let tooLarge = false;
+  req.on('data', (chunk) => {
+    received += chunk.length;
+    if (received > SYNC_MAX_BODY_BYTES) {
+      tooLarge = true;
+      chunks.length = 0;
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (tooLarge) {
+      sendSyncJson(res, 413, { error: 'exchange body too large' });
+      return;
+    }
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      sendSyncJson(res, 503, { error: 'app window unavailable' });
+      return;
+    }
+    const body = Buffer.concat(chunks).toString('utf8');
+    const id = randomUUID();
+    const timer = setTimeout(() => {
+      syncPending.delete(id);
+      sendSyncJson(res, 504, { error: 'sync response timed out' });
+    }, SYNC_RESPONSE_TIMEOUT_MS);
+    syncPending.set(id, {
+      timer,
+      resolve: (status, responseBody) => {
+        clearTimeout(timer);
+        const code = Number.isInteger(status) && status >= 100 && status <= 599
+          ? status : 200;
+        sendSyncJson(res, code, typeof responseBody === 'string' ? responseBody : '');
+      },
+    });
+    mainWindow.webContents.send('tubora:sync-request', { id, body });
+  });
+  req.on('error', () => {
+    try { sendSyncJson(res, 400, { error: 'request error' }); } catch { /* gone */ }
+  });
+}
+
+function listenSyncServer(server, port) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => { server.removeListener('listening', onListening); reject(err); };
+    const onListening = () => { server.removeListener('error', onError); resolve(); };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '0.0.0.0');
+  });
+}
+
+async function startSyncServer() {
+  if (syncServer && syncServerPort) {
+    return { port: syncServerPort, endpoints: syncEndpoints(syncServerPort) };
+  }
+  const server = http.createServer(handleSyncRequest);
+  try {
+    await listenSyncServer(server, SYNC_PORT);
+  } catch (err) {
+    if (err && err.code === 'EADDRINUSE') {
+      // Another Tubora (or anything) holds the well-known port: take an
+      // ephemeral one and report it; endpoints carry the real port.
+      await listenSyncServer(server, 0);
+    } else {
+      throw err;
+    }
+  }
+  syncServer = server;
+  syncServerPort = server.address().port;
+  server.on('error', (err) => console.error('[tubora] sync server error', err));
+  return { port: syncServerPort, endpoints: syncEndpoints(syncServerPort) };
+}
+
+function syncRespond(id, status, body) {
+  const pending = syncPending.get(String(id));
+  if (!pending) return false;
+  syncPending.delete(String(id));
+  if (typeof body === 'string' && body.length > SYNC_MAX_BODY_BYTES) {
+    pending.resolve(500, JSON.stringify({ error: 'sync response too large' }));
+    return true;
+  }
+  pending.resolve(status, body);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // IPC + lifecycle
 // ---------------------------------------------------------------------------
 
@@ -400,6 +709,10 @@ function registerIpc() {
   ipcMain.handle('tubora:generate-po-token', (_event, identifier, requestKey) =>
     generatePoToken(identifier, requestKey),
   );
+  ipcMain.handle('tubora:http-fetch', (_event, request) => httpFetch(request));
+  ipcMain.handle('tubora:sync-server-start', () => startSyncServer());
+  ipcMain.handle('tubora:sync-respond', (_event, id, status, body) =>
+    syncRespond(id, status, body));
   ipcMain.handle('tubora:open-external', (_event, url) => openExternal(url));
   ipcMain.handle('tubora:download-file', (event, args) => downloadFile(event.sender, args));
   ipcMain.handle('tubora:app-info', () => ({
@@ -423,6 +736,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     installMenu();
+    installCorsInjection();
     registerIpc();
     createWindow();
     registerMediaKeys();
@@ -434,5 +748,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
-  app.on('will-quit', () => globalShortcut.unregisterAll());
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
+    if (syncServer) syncServer.close();
+  });
 }

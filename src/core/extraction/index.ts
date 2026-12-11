@@ -47,6 +47,14 @@ import { cardThumbnailUrl, urlHasPotToken } from '@/core/types';
 
 export { cardThumbnailUrl, urlHasPotToken };
 import { dedupeComments } from '@/core/comments';
+import {
+  boundGlobalFetch, createElectronFetch, getElectronBridge,
+  getElectronHttpBridge,
+} from '@/core/httpFetch';
+import type { ElectronHttpBridge } from '@/core/httpFetch';
+
+export { createElectronFetch, boundGlobalFetch };
+export type { ElectronHttpBridge };
 
 /* ------------------------------------------------------------------ types */
 
@@ -389,15 +397,22 @@ export function isNativePlatform(): boolean {
 }
 
 /**
- * Pick the fetch implementation for extraction: an explicitly injected
- * fetch always wins (tests, Electron, web); otherwise native platforms get
- * the CORS-bypassing CapacitorHttp adapter and everywhere else the
- * platform fetch.
+ * Pick the fetch implementation for extraction, in precedence order:
+ * explicitly injected (tests) > Capacitor native (CapacitorHttp,
+ * CORS-free) > Electron main-process bridge (net.fetch, CORS-free) >
+ * bound global fetch. The global fetch is ALWAYS wrapped via
+ * boundGlobalFetch: returning the bare reference and calling it unbound
+ * throws "Failed to execute 'fetch' on 'Window': Illegal invocation"
+ * in Chromium/Electron (the desktop outage this fixes).
  */
 export function resolveExtractionFetch(opts: {
   fetchFn?: typeof fetch;
   nativeHttp?: NativeHttpClient;
   isNativePlatform?: () => boolean;
+  /** Pass null to disable Electron detection (tests). */
+  electronBridge?: ElectronHttpBridge | null;
+  /** Global-fetch seam for tests (unbound-fetch simulation). */
+  globalFetch?: typeof fetch;
 } = {}): typeof fetch {
   if (opts.fetchFn) return opts.fetchFn;
   const native = opts.isNativePlatform
@@ -406,7 +421,10 @@ export function resolveExtractionFetch(opts: {
   if (native) {
     return createNativeFetch(opts.nativeHttp ?? (CapacitorHttp as NativeHttpClient));
   }
-  return fetch;
+  const bridge = opts.electronBridge === undefined
+    ? getElectronHttpBridge() : (opts.electronBridge ?? undefined);
+  if (bridge) return createElectronFetch(bridge);
+  return boundGlobalFetch(opts.globalFetch);
 }
 
 /** Wrap a generated DASH manifest as a data URL Shaka can load directly. */
@@ -483,10 +501,14 @@ export interface PoTokenProvider {
   invalidate?(): void;
 }
 
-interface TuboraBridge { generatePoToken?: (videoId?: string) => Promise<string | null> }
-function bridge(): TuboraBridge | undefined {
-  return (globalThis as { tuboraBridge?: TuboraBridge }).tuboraBridge
-    ?? (globalThis as { window?: { tuboraBridge?: TuboraBridge } }).window?.tuboraBridge;
+interface PoTokenBridge {
+  // Main process resolves { poToken, expiresAt, kind } (bridge.d.ts);
+  // a bare string is also accepted for older/alternate shells.
+  generatePoToken?: (identifier: string) =>
+    Promise<string | { poToken?: string } | null>;
+}
+function bridge(): PoTokenBridge | undefined {
+  return getElectronBridge() as PoTokenBridge | undefined;
 }
 
 /** Electron: main process mints in a hidden window, renderer just asks. */
@@ -495,12 +517,17 @@ export class ElectronPoTokenProvider implements PoTokenProvider {
   private cached: { token: string; at: number } | null = null;
   async getToken(ctx: PoTokenContext): Promise<string | null> {
     try {
-      const fn = bridge()?.generatePoToken;
-      if (!fn) return null;
+      const b = bridge();
+      if (!b || typeof b.generatePoToken !== 'function') return null;
+      // The bridge mints bound to an identifier and rejects empty ones;
+      // visitor data is the session binding, video id the fallback.
+      const identifier = ctx.visitorData ?? ctx.videoId;
+      if (!identifier) return null;
       if (!ctx.videoId && this.cached && Date.now() - this.cached.at < 10 * 60_000) {
         return this.cached.token;
       }
-      const token = await fn(ctx.videoId);
+      const result = await b.generatePoToken(identifier);
+      const token = typeof result === 'string' ? result : result?.poToken;
       if (token && !ctx.videoId) this.cached = { token, at: Date.now() };
       return token || null;
     } catch { return null; }
@@ -525,7 +552,7 @@ export class BgUtilsPoTokenProvider implements PoTokenProvider {
       if (this.opts.requestKey) {
         try {
           const challenge = await BG.Challenge.create({
-            fetch: this.opts.fetchFn ?? fetch,
+            fetch: this.opts.fetchFn ?? resolveExtractionFetch(),
             globalObj: globalThis as Record<string, unknown>,
             identifier: ctx.visitorData,
             requestKey: this.opts.requestKey,
@@ -1025,7 +1052,7 @@ export async function fetchSponsorSegments(
       + `?videoID=${encodeURIComponent(videoId)}`
       + `&categories=${encodeURIComponent(JSON.stringify(cats))}`;
     const res = await fetchWithTimeout(
-      opts.fetchFn ?? fetch, url, opts.timeoutMs ?? SPONSORBLOCK_TIMEOUT_MS);
+      opts.fetchFn ?? resolveExtractionFetch(), url, opts.timeoutMs ?? SPONSORBLOCK_TIMEOUT_MS);
     if (!res.ok) return [];
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data)) return [];
@@ -1051,7 +1078,7 @@ export async function fetchDeArrow(
     const url = `${opts.baseUrl ?? 'https://sponsor.ajay.app'}/api/branding`
       + `?videoID=${encodeURIComponent(videoId)}`;
     const res = await fetchWithTimeout(
-      opts.fetchFn ?? fetch, url, opts.timeoutMs ?? DEARROW_TIMEOUT_MS);
+      opts.fetchFn ?? resolveExtractionFetch(), url, opts.timeoutMs ?? DEARROW_TIMEOUT_MS);
     if (!res.ok) return { title: null, thumbnailTime: null };
     const data = rec(await res.json());
     const titles = Array.isArray(data.titles) ? data.titles : [];
@@ -1132,6 +1159,8 @@ export interface ExtractionOptions {
   nativeHttp?: NativeHttpClient;
   /** Native-platform detection seam for tests. */
   isNativePlatform?: () => boolean;
+  /** Electron bridge seam for tests; null disables bridge detection. */
+  electronBridge?: ElectronHttpBridge | null;
   /**
    * Append built-in known-good instances after the user's (default true).
    * Exists as a test seam; turning it off re-exposes dead-instance rot.

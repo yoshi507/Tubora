@@ -97,6 +97,16 @@ export interface PairedDevice {
 }
 
 const DEVICES_KEY = 'tubora.sync.devices.v1';
+const STUB_NOTICE_KEY = 'tubora.sync.stub-migrated.v1';
+
+/** A registry entry is only usable with a self-certifying id + public key.
+ *  The pre-engine stub UI wrote `{id,name,pairedAt}` rows into this same
+ *  key; those carry no keys and can never sync. */
+export function isValidPairedDevice(d: unknown): d is PairedDevice {
+  const r = d as Partial<PairedDevice> | null;
+  return !!r && typeof r.deviceId === 'string' && typeof r.name === 'string'
+    && !!r.publicKeyJwk && typeof r.publicKeyJwk === 'object';
+}
 
 export class PairedDeviceRegistry {
   constructor(private readonly store: KeyValueStore) {}
@@ -135,14 +145,15 @@ export class PairedDeviceRegistry {
   }
 
   async list(opts: { includeRevoked?: boolean } = {}): Promise<PairedDevice[]> {
-    const devices = await this.loadAll();
+    const devices = (await this.loadAll()).filter(isValidPairedDevice);
     return devices
       .filter((d) => opts.includeRevoked || !d.revoked)
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   async get(deviceId: string): Promise<PairedDevice | null> {
-    return (await this.loadAll()).find((d) => d.deviceId === deviceId) ?? null;
+    return (await this.loadAll()).filter(isValidPairedDevice)
+      .find((d) => d.deviceId === deviceId) ?? null;
   }
 
   async rename(deviceId: string, name: string): Promise<PairedDevice> {
@@ -153,6 +164,38 @@ export class PairedDeviceRegistry {
    *  (and its name/keys remain for the UI) until explicitly re-paired. */
   async revoke(deviceId: string): Promise<PairedDevice> {
     return this.mutate(deviceId, (d) => ({ ...d, revoked: true }));
+  }
+
+  /** Replace a device's reachable LAN endpoints (IP changes, manual fix). */
+  async updateEndpoints(deviceId: string, endpoints: string[]): Promise<PairedDevice> {
+    const cleaned = [...new Set(endpoints.map(normaliseEndpoint).filter(
+      (e): e is string => e !== null))];
+    return this.mutate(deviceId, (d) => ({ ...d, endpoints: cleaned }));
+  }
+
+  /**
+   * Drop stub-UI rows (no keys) from the registry. Returns their names and
+   * remembers them so the UI can explain why those devices need re-pairing.
+   * Idempotent: later calls return the remembered names.
+   */
+  async migrateStubDevices(): Promise<string[]> {
+    const all = await this.loadAll() as unknown[];
+    const valid = all.filter(isValidPairedDevice);
+    const stubNames = all.filter((d) => !isValidPairedDevice(d))
+      .map((d) => {
+        const r = d as { name?: unknown };
+        return typeof r?.name === 'string' ? r.name : 'Unknown device';
+      });
+    if (stubNames.length) {
+      await this.saveAll(valid);
+      await this.store.set(STUB_NOTICE_KEY, JSON.stringify(stubNames));
+      return stubNames;
+    }
+    try {
+      const raw = await this.store.get(STUB_NOTICE_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch { return []; }
   }
 
   async touch(deviceId: string, now: number = Date.now()): Promise<void> {

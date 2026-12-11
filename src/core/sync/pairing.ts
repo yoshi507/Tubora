@@ -66,6 +66,11 @@ export async function decodePairingPayload(text: string): Promise<PairingPayload
   } catch {
     throw new Error('Not a valid Tubora pairing code');
   }
+  return validatePairingPayload(parsed);
+}
+
+/** Validate a pairing payload object (e.g. carried inside a LAN exchange). */
+export async function validatePairingPayload(parsed: unknown): Promise<PairingPayload> {
   const p = parsed as Partial<PairingPayload>;
   if (p.version !== 1 || typeof p.deviceId !== 'string' || typeof p.name !== 'string'
       || typeof p.nonce !== 'string' || !isJwk(p.publicKeyJwk)) {

@@ -5,3 +5,5 @@ export * from './merge';
 export * from './transport';
 export * from './discovery';
 export * from './engine';
+export * from './lan';
+export * from './records';

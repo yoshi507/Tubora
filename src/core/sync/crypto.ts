@@ -224,3 +224,16 @@ export async function decryptFromWire(key: CryptoKey, wire: string): Promise<str
   }
   return decryptMessage(key, { iv: parsed.iv, ciphertext: parsed.ciphertext });
 }
+
+/** Rename this device (persisted identity name used in pairing codes/hellos). */
+export async function renameStoredIdentity(
+  store: KeyValueStore, name: string,
+): Promise<void> {
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error('Device name cannot be empty');
+  const existing = await store.get(IDENTITY_KEY);
+  if (!existing) throw new Error('No device identity yet');
+  const parsed = JSON.parse(existing) as StoredIdentity;
+  parsed.name = trimmed;
+  await store.set(IDENTITY_KEY, JSON.stringify(parsed));
+}

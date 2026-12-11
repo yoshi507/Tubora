@@ -14,7 +14,9 @@
          playback so audio does not drop when the device sleeps. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <application>
+    <!-- Cleartext: LAN sync talks plain HTTP to the paired desktop on the
+         same Wi-Fi (payload itself is AES-GCM encrypted + signed). -->
+    <application android:usesCleartextTraffic="true">
         <service
             android:name="io.tubora.nativeplayer.NativePlayerService"
             android:exported="false"

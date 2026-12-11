@@ -340,7 +340,9 @@ describe('native fetch adapter (CapacitorHttp)', () => {
       nativeHttp: http, isNativePlatform: () => true,
     });
     expect(await (await nativeFetch('https://a.b/')).text()).toBe('native');
-    expect(resolveExtractionFetch({ isNativePlatform: () => false })).toBe(fetch);
+    const platform = resolveExtractionFetch({ isNativePlatform: () => false, electronBridge: null });
+    expect(platform).not.toBe(fetch); // bound wrapper, never bare fetch (Illegal invocation)
+    expect(typeof platform).toBe('function');
   });
 });
 

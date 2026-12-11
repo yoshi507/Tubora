@@ -28,8 +28,19 @@ function load(): LibraryState {
 }
 const uid = () => Math.random().toString(36).slice(2, 10);
 
+let syncListenerRegistered = false;
 export const useLibraryStore = defineStore('library', {
-  state: (): LibraryState => load(),
+  state: (): LibraryState => {
+    // LAN sync projects merged records into localStorage and fires this
+    // event; reload so the UI reflects the other device's library.
+    if (!syncListenerRegistered && typeof window !== 'undefined') {
+      syncListenerRegistered = true;
+      window.addEventListener('tubora:sync-applied', () => {
+        try { useLibraryStore().reloadFromStorage(); } catch { /* no pinia yet */ }
+      });
+    }
+    return load();
+  },
   getters: {
     isSubscribed: (s) => (channelId: string) => s.subscriptions.some((c) => c.id === channelId),
     continueWatching: (s) => s.history.filter((h) => h.durationSec && h.positionSec > 15 && h.positionSec < h.durationSec * 0.92).slice(0, 12),
@@ -37,6 +48,7 @@ export const useLibraryStore = defineStore('library', {
   },
   actions: {
     persist() { try { localStorage.setItem(KEY, JSON.stringify(this.$state)); } catch { /* ignore */ } },
+    reloadFromStorage() { Object.assign(this.$state, load()); },
     toggleSubscribe(channel: ChannelSummary): boolean {
       const i = this.subscriptions.findIndex((c) => c.id === channel.id);
       if (i >= 0) this.subscriptions.splice(i, 1); else this.subscriptions.unshift(channel);

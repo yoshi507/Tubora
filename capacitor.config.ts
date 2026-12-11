@@ -11,6 +11,9 @@ const config: CapacitorConfig = {
   // plugin also calls setSupportZoom(false); text scaling via system
   // font size / in-app larger-text remains available.)
   android: { zoomEnabled: false },
+  // LAN sync: plain-HTTP exchange with the paired desktop (payload is
+  // AES-GCM encrypted); without this Android blocks cleartext.
+  server: { cleartext: true },
   plugins: {
     SplashScreen: {
       launchShowDuration: 800,

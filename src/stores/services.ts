@@ -22,6 +22,9 @@ export { formatRouteAttempt, formatRouteAttempts };
 let settingsProvider: () => AppSettings = () => defaultSettings;
 export function registerSettingsProvider(fn: () => AppSettings): void {
   settingsProvider = fn;
+  // LAN sync: host on desktop / auto-sync on phone while the app is open.
+  // Deferred so it never sits on the first-paint path.
+  setTimeout(() => { void initSync().catch(() => undefined); }, 2500);
   // Prewarm the InnerTube session at startup: cold Innertube.create
   // measured ~5.6s, which otherwise lands on the first search/watch.
   // Fire-and-forget; extraction() is cached for later svc calls.
@@ -776,41 +779,6 @@ export async function svcDownloadAction(action: 'pause' | 'resume' | 'cancel', m
   if (!mgr) return false;
   try { await call(mgr, [action], [managerId]); return true; } catch { return false; }
 }
-
-/* ---- sync pairing payloads (fallback: local base64url JSON) ---- */
-export interface PairingPayload { deviceId: string; deviceName: string; code: string; expiresAt: number; }
-const b64url = (s: string) => btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const unb64url = (s: string) => decodeURIComponent(escape(atob(s.replace(/-/g, '+').replace(/_/g, '/'))));
-export async function encodePairing(p: PairingPayload): Promise<string> {
-  const mod = await loadModule('sync');
-  const fn = mod?.encodePairingPayload;
-  if (typeof fn === 'function') { try { return String(await (fn as (x: PairingPayload) => unknown)(p)); } catch { /* fallback */ } }
-  return `tubora-pair:${b64url(JSON.stringify(p))}`;
-}
-export async function decodePairing(text: string): Promise<PairingPayload | null> {
-  const mod = await loadModule('sync');
-  const fn = mod?.decodePairingPayload;
-  if (typeof fn === 'function') {
-    try { const r = asRecord(await (fn as (x: string) => unknown)(text.trim()));
-      if (r.deviceId) return { deviceId: String(r.deviceId),
-        deviceName: String(r.name ?? r.deviceName ?? 'Device'),
-        code: String(r.nonce ?? r.code ?? ''), expiresAt: Number(r.expiresAt ?? 0) }; } catch { /* fallback */ }
-  }
-  try {
-    const raw = text.trim().replace(/^tubora-pair:/, '');
-    const r = asRecord(JSON.parse(unb64url(raw)));
-    if (typeof r.deviceId === 'string' && typeof r.code === 'string')
-      return { deviceId: r.deviceId, deviceName: String(r.deviceName ?? 'Device'), code: r.code, expiresAt: Number(r.expiresAt ?? 0) };
-  } catch { /* invalid */ }
-  return null;
-}
-let syncEnginePromise: Promise<AnyRecord | null> | null = null;
-export function syncEngine(): Promise<AnyRecord | null> {
-  syncEnginePromise ??= loadModule('sync').then((m) => instantiate(m, ['SyncEngine', 'createSyncEngine'],
-    [{ store: kvStore, getSettings: () => settingsProvider(),
-       applyRecords: (records: unknown) => projectSyncRecords(records) }]));
-  return syncEnginePromise;
-}
 /** Best-effort import parsing via core/library parsers; null if unavailable. */
 export async function svcParseImport(text: string, filename: string): Promise<unknown> {
   const mod = await loadModule('library');
@@ -829,26 +797,206 @@ export async function svcParseImport(text: string, filename: string): Promise<un
   return null;
 }
 
-/** Project merged sync records into the library store's persisted state. */
-export function projectSyncRecords(records: unknown): void {
+/* ---- LAN sync (serverless phone <-> laptop exchange) ---- */
+type SyncEngineT = import('@/core/sync').SyncEngine;
+type SyncFetchT = import('@/core/sync').SyncFetch;
+type SyncRecordT = import('@/core/sync').SyncRecord;
+
+const LIBRARY_KEY = 'tubora.library.v1';
+const SETTINGS_KEY = 'tubora.settings.v1';
+
+/** Interests sync by default (explicit opt-out in Sync settings wins). */
+export function syncCategories(): Record<string, boolean> {
+  return { interests: true, ...(settingsProvider().syncCategories ?? {}) };
+}
+function syncSettings(): AppSettings {
+  return { ...settingsProvider(), syncCategories: syncCategories() };
+}
+function defaultDeviceName(): string {
+  try {
+    const ua = navigator.userAgent ?? '';
+    if (/android/i.test(ua)) return 'Phone';
+    if (/iphone|ipad/i.test(ua)) return 'iPhone';
+    return 'Computer';
+  } catch { return 'This device'; }
+}
+
+/**
+ * Phone HTTP must go through CapacitorHttp: WebView fetch is CORS/mixed-
+ * content blocked from a plain-http LAN address. Desktop/web use fetch
+ * (the Electron sync server sends CORS headers for the renderer origin).
+ */
+let nativeHttpPromise: Promise<SyncFetchT | null> | null = null;
+function nativeSyncFetch(): Promise<SyncFetchT | null> {
+  nativeHttpPromise ??= (async () => {
+    try {
+      const { Capacitor, CapacitorHttp } = await import('@capacitor/core');
+      if (!Capacitor.isNativePlatform()) return null;
+      return async (url, init) => {
+        const res = await CapacitorHttp.request({
+          url, method: init.method, headers: init.headers, data: init.body,
+          connectTimeout: 8000, readTimeout: 15000,
+        });
+        const text = typeof res.data === 'string' ? res.data
+          : res.data == null ? '' : JSON.stringify(res.data);
+        return {
+          ok: res.status >= 200 && res.status < 300,
+          status: res.status,
+          text: async () => text,
+        };
+      };
+    } catch { return null; }
+  })();
+  return nativeHttpPromise;
+}
+const syncFetch: SyncFetchT = async (url, init) => {
+  const native = await nativeSyncFetch();
+  if (native) return native(url, init);
+  return fetch(url, init);
+};
+
+let syncEnginePromise: Promise<SyncEngineT | null> | null = null;
+export function syncEngine(): Promise<SyncEngineT | null> {
+  syncEnginePromise ??= (async () => {
+    try {
+      const { SyncEngine } = await import('@/core/sync');
+      let engine: SyncEngineT;
+      engine = new SyncEngine({
+        store: kvStore,
+        getSettings: syncSettings,
+        deviceName: defaultDeviceName(),
+        fetchFn: syncFetch,
+        seedLocal: () => seedSyncRecords(engine),
+        applyRecords: (records) => projectSyncRecords(records),
+        onSyncEvent: (event) => {
+          try {
+            window.dispatchEvent(new CustomEvent('tubora:sync-event', { detail: event }));
+          } catch { /* no window (tests) */ }
+          // Toast for exchanges the user didn't just press a button for:
+          // a phone syncing into this laptop, or a background auto-sync.
+          if (event.direction === 'received' || event.initiatedBy === 'auto') {
+            void import('./session').then(({ useSessionStore }) => {
+              if (!getActivePinia()) return;
+              const changes = event.changeCount;
+              useSessionStore().toast(
+                event.autoPaired
+                  ? `Paired and synced with ${event.peerName}`
+                  : `Synced with ${event.peerName}${changes ? ` — ${changes} change${changes === 1 ? '' : 's'}` : ''}`,
+                'ok');
+            }).catch(() => undefined);
+          }
+        },
+      });
+      return engine;
+    } catch { return null; }
+  })();
+  return syncEnginePromise;
+}
+
+/** Seed local records from current library/settings before an exchange. */
+export async function seedSyncRecords(engine: SyncEngineT): Promise<void> {
+  const { seedRecords } = await import('@/core/sync');
+  let library: Record<string, unknown> = {};
+  try { library = JSON.parse(localStorage.getItem(LIBRARY_KEY) ?? '{}') as Record<string, unknown>; }
+  catch { library = {}; }
+  const [existing, identity] = await Promise.all([
+    engine.localRecords(), engine.identity(),
+  ]);
+  await engine.setLocalRecords(seedRecords({
+    library, settings: syncSettings(), existing,
+    deviceId: identity.deviceId, categories: syncCategories(),
+  }));
+}
+
+/**
+ * Project merged sync records into library + settings storage, then tell
+ * the stores to reload (`tubora:sync-applied`). Only enabled categories
+ * are rebuilt (see core/sync/records).
+ */
+export async function projectSyncRecords(records: unknown): Promise<void> {
   if (!Array.isArray(records)) return;
   try {
-    const KEY = 'tubora.library.v1';
-    const state = JSON.parse(localStorage.getItem(KEY) ?? '{}') as Record<string, unknown>;
-    const subs = new Map<string, unknown>(((state.subscriptions as { id: string }[] | undefined) ?? []).map((c) => [c.id, c]));
-    const playlists = new Map<string, unknown>(((state.playlists as { id: string }[] | undefined) ?? []).map((p) => [p.id, p]));
-    const history = new Map<string, unknown>(((state.history as { videoId: string }[] | undefined) ?? []).map((h) => [h.videoId, h]));
-    for (const raw of records) {
-      const r = asRecord(raw); const data = asRecord(r.data); const id = String(r.id ?? data.id ?? '');
-      if (!id) continue;
-      const target = r.kind === 'subscription' ? subs : r.kind === 'playlist' ? playlists : r.kind === 'history' ? history : null;
-      if (!target) continue;
-      if (r.deleted) target.delete(id); else target.set(id, data);
+    const { projectRecords } = await import('@/core/sync');
+    const categories = syncCategories();
+    let library: Record<string, unknown> = {};
+    try { library = JSON.parse(localStorage.getItem(LIBRARY_KEY) ?? '{}') as Record<string, unknown>; }
+    catch { library = {}; }
+    const projected = projectRecords(records as SyncRecordT[], library, categories);
+    localStorage.setItem(LIBRARY_KEY, JSON.stringify(projected.library));
+
+    const patch: Partial<AppSettings> = {
+      ...(projected.settingsPatch ?? {}),
+      ...(projected.interests ? { interests: projected.interests } : {}),
+    };
+    if (Object.keys(patch).length) {
+      // Write storage first (covers a not-yet-created settings store),
+      // then update the live store so its next persist can't clobber this.
+      try {
+        const stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Record<string, unknown>;
+        localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...stored, ...patch }));
+      } catch { /* storage blocked */ }
+      try {
+        if (getActivePinia()) {
+          const { useSettingsStore } = await import('./settings');
+          useSettingsStore().update(patch);
+        }
+      } catch { /* storage write above still stands */ }
     }
-    state.subscriptions = [...subs.values()];
-    state.playlists = [...playlists.values()];
-    state.history = [...history.values()];
-    localStorage.setItem(KEY, JSON.stringify(state));
-    window.dispatchEvent(new CustomEvent('tubora:sync-applied'));
-  } catch { /* projection is best-effort; sync log retains records */ }
+    window.dispatchEvent(new CustomEvent('tubora:sync-applied', {
+      detail: { settingsChanged: Object.keys(patch).length > 0 },
+    }));
+  } catch { /* projection is best-effort; sync records are retained */ }
+}
+
+/**
+ * Start sync for this app session: migrate stub devices, host the LAN
+ * server on desktop (auto-accept while open), and on the client side
+ * auto-sync when the app comes to the foreground and after library
+ * changes (debounced). Safe to call repeatedly.
+ */
+let syncInitPromise: Promise<void> | null = null;
+export function initSync(): Promise<void> {
+  syncInitPromise ??= (async () => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const engine = await syncEngine();
+    if (!engine) return;
+    await engine.migrateStubDevices().catch(() => []);
+    if (engine.canHost()) {
+      await engine.startLanServer().catch(() => null);
+    }
+    let lastAutoAt = 0;
+    let debounce: ReturnType<typeof setTimeout> | null = null;
+    const localSnapshot = (): string => {
+      try {
+        return `${localStorage.getItem(LIBRARY_KEY) ?? ''}|${localStorage.getItem(SETTINGS_KEY) ?? ''}`;
+      } catch { return ''; }
+    };
+    let lastSnapshot = localSnapshot();
+    const autoSync = async (force = false): Promise<void> => {
+      const now = Date.now();
+      if (!force && now - lastAutoAt < 30_000) return;
+      const devices = await engine.devices.list().catch(() => []);
+      if (!devices.some((d) => d.endpoints?.length)) return;
+      lastAutoAt = now;
+      await engine.syncNow({ auto: true }).catch(() => undefined);
+      // Projection writes look like local changes; don't re-trigger on them.
+      lastSnapshot = localSnapshot();
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void autoSync();
+    });
+    window.addEventListener('focus', () => void autoSync());
+    // Library/settings writes have no same-tab event; poll cheaply and
+    // debounce a sync after they settle.
+    setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      const snapshot = localSnapshot();
+      if (snapshot === lastSnapshot) return;
+      lastSnapshot = snapshot;
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => void autoSync(true), 4000);
+    }, 15_000);
+    void autoSync();
+  })();
+  return syncInitPromise;
 }

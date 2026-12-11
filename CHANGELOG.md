@@ -4,6 +4,26 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-11
+
+### Fixed
+- Desktop/Linux actually works: every route failed with "Failed to
+  execute 'fetch' on 'Window': Illegal invocation" because bare
+  `fetch` references were called unbound (CapacitorHttp masked it on
+  Android). Extraction now routes through a main-process HTTP bridge
+  (net.fetch, CORS-free) on Electron, CapacitorHttp on mobile, and a
+  bound global fetch elsewhere — no bare fetch references remain.
+  Shaka segment/caption CORS injection, notification/fullscreen/
+  clipboard permissions, PO-token bridge unwrap, Google-first search
+  suggestions and pot/HLS-first desktop playback candidates included.
+- Sync is real: encrypted LAN sync phone <-> laptop with no server.
+  The desktop hosts a local exchange endpoint; pairing is one-way
+  (paste the laptop code on the phone, first sync runs immediately,
+  laptop auto-registers the phone inside a 10-minute pairing window).
+  Subscriptions, playlists, history, settings and interests merge
+  last-writer-wins with tombstones, undo, sync log and auto-sync on
+  foreground/change. Stub devices from earlier builds need re-pairing.
+
 ## [0.2.0] - 2026-12-11
 
 ### Fixed

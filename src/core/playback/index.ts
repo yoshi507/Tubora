@@ -34,6 +34,7 @@ import {
 import {
   concisePlaybackError, formatPlaybackDiagnostics,
 } from './diagnostics';
+import { getElectronHttpBridge } from '@/core/httpFetch';
 import type { PlaybackAttemptDiagnostic } from './diagnostics';
 
 export {
@@ -177,13 +178,21 @@ function originRank(url: string): number {
  * real quality) -> proxied muxed -> direct muxed -> Shaka manifest (only
  * proxied manifests first; googlevideo/data manifests are CORS-suspect and
  * go later) -> LBRY muxed -> silent video-only (AVC, capped height).
+ * With `preferShakaManifests` (Electron desktop, where the main process
+ * injects CORS headers for googlevideo so Shaka segments are readable)
+ * pot/HLS/DASH manifests lead instead of the 360p muxed fallback, and a
+ * generated adaptive DASH pairing is included even when muxed exists.
  * Audio: pot-bearing audio first, then proxied -> direct (mp4/AAC
  * first) -> proxied muxed -> direct muxed -> native HLS -> LBRY.
  * Pot-bearing HLS likewise leads the native-HLS group.
  */
 export function buildPlaybackCandidates(
   details: VideoDetails,
-  opts: { audioOnly?: boolean; nativeHls?: boolean; maxHeight?: number } = {},
+  opts: {
+    audioOnly?: boolean; nativeHls?: boolean; maxHeight?: number;
+    /** Desktop/Electron: Shaka pot/HLS/DASH candidates before muxed. */
+    preferShakaManifests?: boolean;
+  } = {},
 ): PlaybackCandidate[] {
   const maxHeight = opts.maxHeight ?? 1080;
   const formats = details.formats.filter((f) => f.url);
@@ -259,33 +268,46 @@ export function buildPlaybackCandidates(
       manifestCandidate(m, false);
     }
   }
-  for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
-  for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
-  // Shaka only where manifest+segments are plausibly fetchable: proxied
-  // manifests (Invidious/Piped) first, CORS-suspect googlevideo/data
-  // manifests after. Every route's manifest is a candidate.
+  // Shaka manifests: pot-bearing first, then proxied (Invidious/Piped),
+  // then CORS-suspect googlevideo/data. Every route's manifest is a
+  // candidate.
   const shakaManifests = [...manifests]
     .sort((a, b) => potRank(manifestPot(a)) - potRank(manifestPot(b))
       || originRank(a.url) - originRank(b.url));
-  for (const m of shakaManifests) {
-    if (m.kind === 'hls' && opts.nativeHls) continue; // native candidate
-    manifestCandidate(m, true);
-  }
-  // Adaptive-only (a Short with no muxed/HLS): pair audio+video in a
-  // generated DASH manifest for Shaka instead of silent video-only.
-  if (!muxed.length && !manifests.length) {
-    const generated = buildAdaptiveDashManifest(formats, {
-      durationSec: details.durationSec, maxHeight,
-    });
-    if (generated) {
-      push({
-        kind: 'dash', url: generated.url, viaShaka: true, origin: 'data',
-        label: labelled('DASH adaptive', generated.source, generated.hasPotToken),
-        ...(generated.source ? { source: generated.source } : {}),
-        ...(generated.hasPotToken ? { hasPotToken: true } : {}),
-        ...(generated.headers ? { headers: generated.headers } : {}),
-      });
+  const pushShakaCandidates = () => {
+    for (const m of shakaManifests) {
+      if (m.kind === 'hls' && opts.nativeHls) continue; // native candidate
+      manifestCandidate(m, true);
     }
+    // Pair audio+video in a generated DASH manifest for Shaka: the only
+    // option for adaptive-only details (a Short with no muxed/HLS), and
+    // on desktop a real-quality fallback when route manifests fail.
+    if (opts.preferShakaManifests || (!muxed.length && !manifests.length)) {
+      const generated = buildAdaptiveDashManifest(formats, {
+        durationSec: details.durationSec, maxHeight,
+      });
+      if (generated) {
+        push({
+          kind: 'dash', url: generated.url, viaShaka: true, origin: 'data',
+          label: labelled('DASH adaptive', generated.source, generated.hasPotToken),
+          ...(generated.source ? { source: generated.source } : {}),
+          ...(generated.hasPotToken ? { hasPotToken: true } : {}),
+          ...(generated.headers ? { headers: generated.headers } : {}),
+        });
+      }
+    }
+  };
+  const pushMuxedCandidates = () => {
+    for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
+    for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+  };
+  if (opts.preferShakaManifests && !opts.nativeHls) {
+    // Desktop: real-quality adaptive first, muxed as the safety net.
+    pushShakaCandidates();
+    pushMuxedCandidates();
+  } else {
+    pushMuxedCandidates();
+    pushShakaCandidates();
   }
   for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
   const videoOnly = formats.filter((f) => f.hasVideo && !f.hasAudio)
@@ -296,7 +318,9 @@ export function buildPlaybackCandidates(
   for (const f of videoOnly.slice(0, 2)) {
     fmtCandidate('video-only', f, `Video-only ${f.qualityLabel ?? ''} (no audio)`.trim());
   }
-  return out.slice(0, 10);
+  // Desktop list is longer (manifests + generated DASH + muxed net);
+  // keep the muxed fallback reachable instead of slicing it off.
+  return out.slice(0, opts.preferShakaManifests ? 12 : 10);
 }
 
 /** How long a candidate gets to reach canplay before we try the next. */
@@ -1424,8 +1448,13 @@ export class PlayerController {
 
     const nativeHls = Boolean(details.hlsManifestUrl)
       && this.video.canPlayType('application/vnd.apple.mpegurl') !== '';
+    // Electron desktop: main process makes googlevideo CORS-readable,
+    // so lead with Shaka pot/HLS/DASH instead of 360p muxed. Plain web
+    // keeps muxed first (segment CORS there is genuinely suspect).
+    const preferShakaManifests = !nativeHls && !audioOnly
+      && getElectronHttpBridge() !== undefined;
     this.candidates = buildPlaybackCandidates(details, {
-      audioOnly, nativeHls, maxHeight: opts.maxHeight,
+      audioOnly, nativeHls, maxHeight: opts.maxHeight, preferShakaManifests,
     });
     if (!this.candidates.length) {
       const error = new Error('No playable stream was returned for this video.');

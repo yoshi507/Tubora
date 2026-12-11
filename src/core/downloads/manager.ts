@@ -11,6 +11,7 @@
 // cannot provide — interrupted downloads restore as 'paused'.
 
 import { blobUrlFor, type DownloadStorage } from './storage';
+import { boundGlobalFetch } from '../httpFetch';
 
 /** Minimal persistence contract injected by the host app. */
 export interface KeyValueStore {
@@ -113,7 +114,12 @@ export class DownloadManager {
   constructor(opts: DownloadManagerOptions) {
     this.storage = opts.storage;
     this.store = opts.store;
-    this.fetcher = opts.fetcher ?? ((url, init) => fetch(url, init));
+    // Bound global fetch, deliberately NOT the Electron bridge: downloads
+    // stream (Range resume, progress) and can exceed the bridge's
+    // buffered-body cap. On desktop the main process injects CORS
+    // headers for googlevideo/LBRY hosts so this fetch can read them;
+    // proxied URLs already send CORS headers.
+    this.fetcher = opts.fetcher ?? ((url, init) => boundGlobalFetch()(url, init));
     this.concurrency = Math.max(1, opts.concurrency ?? 2);
     this.maxRetries = opts.maxRetries ?? 3;
     this.retryBaseDelayMs = opts.retryBaseDelayMs ?? 1_000;

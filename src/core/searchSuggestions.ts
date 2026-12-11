@@ -2,15 +2,17 @@
  * Live search autocomplete.
  *
  * Endpoint order (live-tested 2026-12-11, all HTTP 200 for q=minecraft):
- *   - Native (CapacitorHttp, no CORS): Google suggest first — it is the
+ *   - CORS-free transport (CapacitorHttp on native, the Electron
+ *     main-process bridge on desktop): Google suggest first — it is the
  *     canonical YouTube autocomplete — then Invidious, then Piped.
- *   - Web/Electron fetch: Invidious then Piped (both send
+ *   - Plain web fetch: Invidious then Piped (both send
  *     Access-Control-Allow-Origin: *); Google sends no CORS header, so it
  *     would only fail in a browser and is skipped there.
  * First endpoint that returns suggestions wins; failures fall through.
  * Results are cached per query in memory so backspacing is instant.
  */
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { getElectronHttpBridge, resolvePlatformFetch } from './httpFetch';
 
 export type SuggestionSource = 'google' | 'invidious' | 'piped';
 
@@ -127,7 +129,21 @@ export function createDebouncer<A extends unknown[]>(
 
 export type FetchJson = (_url: string, _signal?: AbortSignal) => Promise<unknown>;
 
-/** Default transport: CapacitorHttp on native (CORS-free), fetch elsewhere. */
+/** True when the transport bypasses CORS (native or Electron bridge),
+ *  so the Google endpoint — no CORS header — is usable. */
+export function hasCorsFreeTransport(): boolean {
+  try {
+    return Capacitor.isNativePlatform() || getElectronHttpBridge() !== undefined;
+  } catch {
+    return getElectronHttpBridge() !== undefined;
+  }
+}
+
+/**
+ * Default transport: CapacitorHttp on native, Electron bridge on
+ * desktop (both CORS-free), bound global fetch on plain web. Never a
+ * bare `fetch` reference — unbound it throws "Illegal invocation".
+ */
 export const defaultFetchJson: FetchJson = async (url, signal) => {
   if (Capacitor.isNativePlatform()) {
     // CapacitorHttp has no AbortSignal; callers ignore stale results.
@@ -135,7 +151,9 @@ export const defaultFetchJson: FetchJson = async (url, signal) => {
     if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
     return typeof res.data === 'string' ? JSON.parse(res.data) : res.data;
   }
-  const res = await fetch(url, { signal, headers: { accept: 'application/json' } });
+  const res = await resolvePlatformFetch()(url, {
+    signal, headers: { accept: 'application/json' },
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 };
@@ -176,7 +194,7 @@ export async function fetchSuggestions(query: string, opts: FetchSuggestionsOpti
   if (cached) return cached;
   const fetchJson = opts.fetchJson ?? defaultFetchJson;
   const endpoints = suggestionEndpoints(q, {
-    native: opts.native ?? Capacitor.isNativePlatform(),
+    native: opts.native ?? hasCorsFreeTransport(),
     invidiousInstances: opts.invidiousInstances,
     pipedInstances: opts.pipedInstances,
   });
