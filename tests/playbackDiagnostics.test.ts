@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   concisePlaybackError, copyTextToClipboard, dedupeErrorText,
-  formatPlaybackDiagnostics, statusOfError,
+  formatPlaybackDiagnostics, sanitiseAttemptError, statusOfError,
 } from '../src/core/playback/diagnostics';
 
 const WALL = 'Every stream failed. AAC 131kbps (iOS): '
@@ -143,5 +143,34 @@ describe('pot in diagnostics', () => {
     expect(text).toContain('pot=yes');
     expect(text).toContain('pot=no');
     expect(text).not.toContain('SECRET'); // signed URL never printed
+  });
+});
+
+describe('sanitiseAttemptError', () => {
+  it('collapses a stringified Shaka error + stack to code and name', () => {
+    const raw = 'shaka.util.Error { "severity": 2, "category": 4, '
+      + '"code": 4002, "data": [], "message": "Shaka Error 4002", '
+      + '"stack": "Error: Shaka Error 4002\\n at new k (file:///opt/Tubora/'
+      + 'resources/app.asar/dist/assets/shaka.js:10:6630)" }';
+    expect(sanitiseAttemptError(raw))
+      .toBe('Shaka error 4002 (DASH_NO_SEGMENT_INFO)');
+    const text = formatPlaybackDiagnostics({
+      videoId: 'DxgDeW-gIcU',
+      notes: ['live: yes · candidates tried: 1'],
+      attempts: [{
+        label: 'HLS (Mobile web)', source: 'mweb', kind: 'hls',
+        url: 'https://manifest.googlevideo.com/api/manifest/hls_variant/id/x',
+        error: raw,
+      }],
+    });
+    expect(text).toContain('live: yes');
+    expect(text).toContain('error=Shaka error 4002 (DASH_NO_SEGMENT_INFO)');
+    expect(text).not.toContain('app.asar');
+  });
+
+  it('caps long non-Shaka errors', () => {
+    expect(sanitiseAttemptError('x'.repeat(500)).length).toBeLessThanOrEqual(240);
+    expect(sanitiseAttemptError(undefined))
+      .toBe('not tried / no error recorded');
   });
 });

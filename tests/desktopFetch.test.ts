@@ -12,6 +12,7 @@ import {
 } from '../src/core/extraction';
 import {
   buildPlaybackCandidates, createShakaSchemePlugin, shakaResponseFromBridge,
+  splitFmp4Segment,
 } from '../src/core/playback';
 import { suggestionEndpoints } from '../src/core/searchSuggestions';
 
@@ -256,11 +257,13 @@ describe('desktop playback candidate ordering', () => {
         qualityLabel: '1080p', mimeType: 'video/mp4; codecs="avc1.640028"',
         hasAudio: false, hasVideo: true, bitrate: 4_000_000,
         width: 1920, height: 1080,
+        initRange: { start: 0, end: 740 }, indexRange: { start: 741, end: 2000 },
       },
       {
         url: 'https://rr1.googlevideo.com/videoplayback?itag=140&pot=abc',
         qualityLabel: 'audio', mimeType: 'audio/mp4; codecs="mp4a.40.2"',
         hasAudio: true, hasVideo: false, bitrate: 128_000,
+        initRange: { start: 0, end: 600 }, indexRange: { start: 601, end: 1200 },
       },
     ],
   };
@@ -279,6 +282,94 @@ describe('desktop playback candidate ordering', () => {
   it('plain web keeps muxed first (segment CORS is suspect there)', () => {
     const list = buildPlaybackCandidates(details as never, { nativeHls: false });
     expect(list[0].kind).toBe('muxed');
+  });
+
+  it('generated DASH carries SegmentBase index/init ranges for Shaka', () => {
+    const list = buildPlaybackCandidates(details as never, {
+      nativeHls: false, preferShakaManifests: true,
+    });
+    const dash = list.find((c) => c.label.includes('DASH adaptive'));
+    const xml = atob(dash!.url.split(',')[1]);
+    expect(xml).toContain('<SegmentBase indexRange="741-2000">'
+      + '<Initialization range="0-740"/></SegmentBase>');
+    expect(xml).toContain('indexRange="601-1200"');
+  });
+
+  it('live adaptive-only: range-less generated DASH is skipped, MWEB HLS leads', () => {
+    // Oliver's DxgDeW-gIcU shape: live, WEB/iOS adaptive-only with no
+    // ranges/muxed/manifest, mobile-web HLS manifest present.
+    const live = {
+      id: 'DxgDeW-gIcU', title: 'Live', channelId: 'UC1', channelName: 'C',
+      thumbnail: '', durationSec: 0, isLive: true, description: 'd',
+      captions: [], related: [],
+      manifests: [{
+        url: 'https://manifest.googlevideo.com/api/manifest/hls_variant/id/x',
+        kind: 'hls' as const, source: 'mweb' as const,
+      }],
+      formats: [
+        {
+          url: 'https://rr2.googlevideo.com/videoplayback?itag=136',
+          qualityLabel: '720p', mimeType: 'video/mp4; codecs="avc1.4D401F"',
+          hasAudio: false, hasVideo: true, source: 'ios' as const,
+        },
+        {
+          url: 'https://rr2.googlevideo.com/videoplayback?itag=140',
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+          hasAudio: true, hasVideo: false, source: 'ios' as const,
+        },
+      ],
+    };
+    const list = buildPlaybackCandidates(live as never, {
+      nativeHls: false, preferShakaManifests: true,
+    });
+    expect(list[0].kind).toBe('hls');
+    expect(list[0].label).toContain('Mobile web');
+    expect(list[0].viaShaka).toBe(true);
+    // No guaranteed-4002 candidate in the walk.
+    expect(list.some((c) => c.label.includes('DASH adaptive'))).toBe(false);
+    // Merged-MSE live pair is the fallback if HLS segments 403.
+    const merged = list.find((c) => c.mergedMse);
+    expect(merged?.kind).toBe('merged');
+    expect(merged?.audioUrl).toContain('itag=140');
+    expect(merged?.label).toContain('Live adaptive');
+  });
+
+  it('splitFmp4Segment separates init/media and reads tfdt', () => {
+    const box = (type: string, payload: number[]) => {
+      const size = 8 + payload.length;
+      return [
+        (size >>> 24) & 255, (size >>> 16) & 255,
+        (size >>> 8) & 255, size & 255,
+        ...[...type].map((c) => c.charCodeAt(0)), ...payload,
+      ];
+    };
+    // tfdt v1: version/flags + 64-bit decode time 0x0000000114ea1f95
+    const tfdt = box('tfdt', [1, 0, 0, 0, 0, 0, 0, 1, 0x14, 0xea, 0x1f, 0x95]);
+    const traf = box('traf', tfdt);
+    const segment = new Uint8Array([
+      ...box('ftyp', [1, 2, 3, 4]),
+      ...box('moov', [5, 6, 7, 8]),
+      ...box('emsg', [9, 9]),
+      ...box('moof', traf),
+      ...box('mdat', [1, 2, 3]),
+    ]);
+    const { init, media, tfdt: decodeTime } = splitFmp4Segment(
+      segment.buffer as ArrayBuffer);
+    expect(init?.length).toBe(24);
+    expect(media?.length).toBe(19 + traf.length);
+    expect(decodeTime).toBe(0x114ea1f95n);
+  });
+
+  it('range-less adaptive-only VOD yields no generated DASH candidate', () => {
+    const vod = {
+      ...details, hlsManifestUrl: undefined,
+      formats: details.formats.filter((f) => !(f.hasAudio && f.hasVideo))
+        .map((f) => ({ ...f, initRange: undefined, indexRange: undefined })),
+    };
+    const list = buildPlaybackCandidates(vod as never, {
+      nativeHls: false, preferShakaManifests: true,
+    });
+    expect(list.some((c) => c.label.includes('DASH adaptive'))).toBe(false);
   });
 });
 

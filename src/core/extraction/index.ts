@@ -40,7 +40,7 @@ export { formatRouteAttempt, formatRouteAttempts, summariseRouteAttempts };
 export type { RouteAttempt, RouteKind };
 import type {
   AppSettings, CaptionTrack, ChannelSummary, CommentItem, CommentPage,
-  CommentSort, StreamFormat, StreamManifest, StreamSource, VideoDetails,
+  CommentSort, StreamByteRange, StreamFormat, StreamManifest, StreamSource, VideoDetails,
   VideoSummary,
 } from '@/core/types';
 import { cardThumbnailUrl, urlHasPotToken } from '@/core/types';
@@ -483,6 +483,46 @@ function potTag(url: string): { hasPotToken: true } | Record<string, never> {
   return urlHasPotToken(url) ? { hasPotToken: true } : {};
 }
 
+/**
+ * Parse an init/index byte range from any route shape: youtubei
+ * `{start, end}` (strings), Invidious `"0-740"`, Piped separate
+ * start/end fields (handled by rangeFields). Ranges are what make a
+ * generated DASH SegmentBase manifest parseable by Shaka at all
+ * (missing indexRange = error 4002); live formats carry none.
+ */
+export function parseByteRange(raw: unknown): StreamByteRange | undefined {
+  if (typeof raw === 'string') {
+    const m = raw.match(/^(\d+)-(\d+)$/);
+    return m ? { start: Number(m[1]), end: Number(m[2]) } : undefined;
+  }
+  if (raw && typeof raw === 'object') {
+    const r = raw as Record<string, unknown>;
+    const start = Number(r.start); const end = Number(r.end);
+    if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+      return { start, end };
+    }
+  }
+  return undefined;
+}
+function rangeOf(start: unknown, end: unknown): StreamByteRange | undefined {
+  const s = Number(start); const e = Number(end);
+  return Number.isFinite(s) && Number.isFinite(e) && e >= s && (s > 0 || e > 0)
+    ? { start: s, end: e } : undefined;
+}
+/** Spread helper: init/index ranges + content length when reported. */
+function rangeFields(f: Record<string, unknown>): Partial<StreamFormat> {
+  const initRange = parseByteRange(f.init_range ?? f.initRange ?? f.init)
+    ?? rangeOf(f.initStart, f.initEnd);
+  const indexRange = parseByteRange(f.index_range ?? f.indexRange ?? f.index)
+    ?? rangeOf(f.indexStart, f.indexEnd);
+  const clen = Number(f.content_length ?? f.contentLength ?? f.clen);
+  return {
+    ...(initRange ? { initRange } : {}),
+    ...(indexRange ? { indexRange } : {}),
+    ...(Number.isFinite(clen) && clen > 0 ? { contentLength: clen } : {}),
+  };
+}
+
 /** itag from a route field or the URL's itag query param. */
 function itagOf(raw: unknown, url: string): number | undefined {
   const n = typeof raw === 'number' ? raw
@@ -694,6 +734,16 @@ export function mergeVideoDetails(base: VideoDetails, extra: VideoDetails): Vide
       const keptPot = kept.hasPotToken ?? urlHasPotToken(kept.url);
       const newPot = f.hasPotToken ?? urlHasPotToken(f.url);
       if (newPot && !keptPot) formats[existingIdx] = f;
+      else if (!kept.indexRange && f.indexRange) {
+        // Same stream, but the later copy knows its segment ranges —
+        // without them a generated DASH manifest is Shaka-unparseable.
+        formats[existingIdx] = {
+          ...kept,
+          initRange: kept.initRange ?? f.initRange,
+          indexRange: f.indexRange,
+          contentLength: kept.contentLength ?? f.contentLength,
+        };
+      }
       continue;
     }
     seenFormats.set(key, formats.length);
@@ -783,6 +833,7 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
       qualityLabel: str(f.qualityLabel) || undefined,
       bitrate: num(Number(f.bitrate)) || undefined, hasAudio: true, hasVideo: true,
       source: 'invidious', itag: itagOf(f.itag, url), ...potTag(url),
+      ...rangeFields(f),
     });
   }
   for (const f of Array.isArray(v.adaptiveFormats) ? v.adaptiveFormats : []) {
@@ -799,6 +850,7 @@ export function parseInvidiousVideo(raw: unknown, base?: string): VideoDetails {
       source: 'invidious', itag: itagOf(f.itag, url), ...potTag(url),
       width: num(Number(f.width)) || (size ? Number(size[1]) : undefined),
       height: num(Number(f.height)) || (size ? Number(size[2]) : undefined),
+      ...rangeFields(f),
     });
   }
   const captions: CaptionTrack[] = (Array.isArray(v.captions) ? v.captions : [])
@@ -864,7 +916,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: true, hasAudio: !videoOnly,
       source: 'piped', itag: itagOf(f.itag, str(f.url)), ...potTag(str(f.url)),
-      width: num(f.width), height: num(f.height),
+      width: num(f.width), height: num(f.height), ...rangeFields(f),
     });
   }
   for (const f of Array.isArray(v.audioStreams) ? v.audioStreams : []) {
@@ -874,6 +926,7 @@ export function parsePipedVideo(raw: unknown, videoId = ''): VideoDetails {
       qualityLabel: str(f.quality) || undefined, bitrate: num(f.bitrate),
       hasVideo: false, hasAudio: true, audioOnly: true,
       source: 'piped', itag: itagOf(f.itag, str(f.url)), ...potTag(str(f.url)),
+      ...rangeFields(f),
     });
   }
   return {
@@ -1945,8 +1998,10 @@ export class ExtractionService {
    * (force) and await its enrichment. Returns merged details.
    */
   async refreshCandidates(id: string): Promise<VideoDetails> {
+    // Ranged-ness is part of the signature: the same URL gaining an
+    // indexRange makes a generated DASH candidate newly playable.
     const urlSet = (d: VideoDetails | undefined) => new Set([
-      ...(d?.formats ?? []).map((f) => f.url),
+      ...(d?.formats ?? []).map((f) => f.url + (f.indexRange ? '#ranged' : '')),
       ...(d?.manifests ?? []).map((m) => m.url),
       ...(d?.hlsManifestUrl ? [d.hlsManifestUrl] : []),
       ...(d?.dashManifestUrl ? [d.dashManifestUrl] : []),
@@ -2098,9 +2153,26 @@ export class ExtractionService {
     const primary = info
       ? this.detailsFromLocalInfo(info, yt, id, primarySource)
       : this.detailsFromLocalInfo(ios, yt, id, 'ios');
-    const merged = info && ios
+    let merged = info && ios
       ? mergeVideoDetails(primary, this.detailsFromLocalInfo(ios, yt, id, 'ios'))
       : primary;
+    // Live streams (and adaptive-only VOD): WEB/iOS return NO HLS/DASH
+    // manifest and no muxed format, and live adaptive formats carry no
+    // init/index ranges — so the generated DASH manifest was the only
+    // desktop candidate and Shaka rejected it (4002
+    // DASH_NO_SEGMENT_INFO, Oliver's DxgDeW-gIcU report). The mobile-web
+    // client DOES return a live HLS manifest; fetch it whenever we have
+    // no HLS route and (live or nothing muxed to fall back on).
+    const hasHls = (merged.manifests ?? []).some((m) => m.kind === 'hls')
+      || Boolean(merged.hlsManifestUrl);
+    const hasMuxedEarly = merged.formats.some((f) => f.hasAudio && f.hasVideo);
+    if (!hasHls && (merged.isLive || !hasMuxedEarly)) {
+      const mweb = await this.basicInfo(yt, id, 'MWEB');
+      if (mweb) {
+        merged = mergeVideoDetails(
+          merged, this.detailsFromLocalInfo(mweb, yt, id, 'mweb'));
+      }
+    }
     if (!merged.formats.length && !merged.hlsManifestUrl && !merged.dashManifestUrl) {
       throw new Error('No playable formats returned (possible bot check)');
     }
@@ -2144,11 +2216,17 @@ export class ExtractionService {
   }
 
   private async iosBasicInfo(yt: Innertube, id: string): Promise<unknown | null> {
+    return this.basicInfo(yt, id, 'IOS');
+  }
+
+  private async basicInfo(
+    yt: Innertube, id: string, client: string,
+  ): Promise<unknown | null> {
     const getBasicInfo = rec(yt).getBasicInfo;
     if (typeof getBasicInfo !== 'function') return null;
     try {
       const info = await (getBasicInfo as (v: string, o: object) => Promise<unknown>)
-        .call(yt, id, { client: 'IOS' });
+        .call(yt, id, { client });
       const status = rec(rec(info).playability_status);
       if (status.status && status.status !== 'OK') return null;
       return info;
@@ -2188,6 +2266,7 @@ export class ExtractionService {
         audioOnly: Boolean(fmt.has_audio) && !fmt.has_video,
         source, itag: itagOf(fmt.itag, url), ...potTag(url),
         width: num(fmt.width), height: num(fmt.height),
+        ...rangeFields(fmt),
         ...(headers ? { headers } : {}),
       });
     }

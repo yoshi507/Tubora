@@ -6,7 +6,7 @@ import {
   detectBlock, fetchDeArrow, fetchSponsorSegments, formatRouteAttempt,
   hasPotHls, healthScore, mergeInstances, isProxiedStreamUrl,
   mergeVideoDetails, parseCountText, parseDurationText,
-  parseInvidiousInstances, parseInvidiousSummary, parseInvidiousVideo,
+  parseByteRange, parseInvidiousInstances, parseInvidiousSummary, parseInvidiousVideo,
   parsePipedSummary, parsePipedVideo, resolveExtractionFetch,
   SPONSORBLOCK_TIMEOUT_MS, stripHtmlDescription,
   type NativeHttpClient,
@@ -1403,5 +1403,98 @@ describe('v0.2.0 extraction perf', () => {
     await service.search('cats');
     // Sessions retained across non-block failures: no re-create storm.
     expect(creates).toBe(afterFirst);
+  });
+});
+
+describe('segment ranges + live mobile-web HLS (v0.2.4)', () => {
+  it('parseByteRange handles youtubei objects and Invidious strings', () => {
+    expect(parseByteRange({ start: '0', end: '740' }))
+      .toEqual({ start: 0, end: 740 });
+    expect(parseByteRange('741-2000')).toEqual({ start: 741, end: 2000 });
+    expect(parseByteRange(undefined)).toBeUndefined();
+    expect(parseByteRange('nope')).toBeUndefined();
+  });
+
+  it('Invidious/Piped parsers keep init/index ranges', () => {
+    const inv = parseInvidiousVideo({
+      videoId: 'abc', title: 'T', formatStreams: [],
+      adaptiveFormats: [{
+        url: 'https://rr.googlevideo.com/v136', type: 'video/mp4',
+        qualityLabel: '720p', itag: '136', init: '0-740',
+        index: '741-2000', clen: '123456',
+      }],
+    });
+    expect(inv.formats[0].initRange).toEqual({ start: 0, end: 740 });
+    expect(inv.formats[0].indexRange).toEqual({ start: 741, end: 2000 });
+    expect(inv.formats[0].contentLength).toBe(123456);
+    const piped = parsePipedVideo({
+      title: 'T', duration: 61, audioStreams: [], relatedStreams: [],
+      videoStreams: [{
+        url: 'https://piped-proxy.example/v136', mimeType: 'video/mp4',
+        quality: '720p', videoOnly: true, itag: 136,
+        initStart: 0, initEnd: 740, indexStart: 741, indexEnd: 2000,
+      }],
+    }, 'abc');
+    expect(piped.formats[0].indexRange).toEqual({ start: 741, end: 2000 });
+  });
+
+  it('live video: WEB/iOS adaptive-only gains mobile-web HLS manifest', async () => {
+    const clients: string[] = [];
+    const adaptive = [
+      {
+        url: 'https://rr2.googlevideo.com/v136', mime_type: 'video/mp4',
+        quality_label: '720p', has_audio: false, has_video: true, itag: 136,
+      },
+      {
+        url: 'https://rr2.googlevideo.com/a140', mime_type: 'audio/mp4',
+        has_audio: true, has_video: false, itag: 140,
+      },
+    ];
+    const service = new ExtractionService({
+      getSettings: () => settings({
+        invidiousInstances: [], pipedInstances: [],
+      }),
+      fetchFn: (async () => new Response('down', { status: 500 })) as never,
+      sleep: async () => undefined,
+      includeBuiltinInstances: false,
+      discoverInvidious: false,
+      poTokenProvider: { name: 'null', getToken: async () => null },
+      createInnertube: (async () => ({
+        session: {},
+        getInfo: async () => ({
+          playability_status: { status: 'OK' },
+          basic_info: {
+            id: 'live1', title: 'Live', channel_id: 'UC1', author: 'C',
+            duration: 0, is_live: true, short_description: 'd',
+          },
+          streaming_data: { formats: [], adaptive_formats: adaptive },
+          captions: { caption_tracks: [] }, watch_next_feed: [],
+        }),
+        getBasicInfo: async (_id: string, opts: { client: string }) => {
+          clients.push(opts.client);
+          return {
+            playability_status: { status: 'OK' },
+            basic_info: {
+              id: 'live1', title: 'Live', duration: 0, is_live: true,
+              short_description: 'd',
+            },
+            streaming_data: {
+              formats: [], adaptive_formats: adaptive,
+              ...(opts.client === 'MWEB' ? {
+                hls_manifest_url:
+                  'https://manifest.googlevideo.com/api/manifest/hls_variant/id/live1',
+              } : {}),
+            },
+            captions: { caption_tracks: [] },
+          };
+        },
+      })) as never,
+    });
+    const details = await service.getVideo('live1');
+    expect(clients).toContain('MWEB');
+    expect(details.isLive).toBe(true);
+    expect(details.hlsManifestUrl).toContain('manifest.googlevideo.com');
+    expect(details.manifests?.some(
+      (m) => m.kind === 'hls' && m.source === 'mweb')).toBe(true);
   });
 });

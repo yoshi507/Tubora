@@ -360,6 +360,7 @@ export function streamSourceLabel(source: StreamSource | undefined): string {
     case 'android': return 'Android';
     case 'tv': return 'TV';
     case 'web-embedded': return 'Web embedded';
+    case 'mweb': return 'Mobile web';
     case 'invidious': return 'Invidious';
     case 'piped': return 'Piped';
     case 'local': return 'Local';
@@ -426,8 +427,12 @@ function dashDataUrl(xml: string): string {
  * per-candidate headers fit both segment URLs. This is what saves a
  * Short whose routes returned only adaptive formats with no HLS/muxed:
  * ExoPlayer plays the paired tracks instead of "no playable stream".
- * SegmentBase with no index range = one segment per Representation
- * (the whole file, range-served); seeking is coarse but playback works.
+ * SegmentBase carries each track's indexRange + Initialization range
+ * when extraction captured them; without an indexRange Shaka rejects
+ * the manifest outright (4002 DASH_NO_SEGMENT_INFO), so callers that
+ * feed Shaka must check `hasSegmentInfo` and skip the candidate
+ * instead of burning an attempt on a guaranteed failure. (ExoPlayer
+ * tolerates the range-less form, hence still returning it.)
  * Returns null when no audio+video pair exists.
  */
 export function buildAdaptiveDashManifest(
@@ -436,15 +441,20 @@ export function buildAdaptiveDashManifest(
 ): {
   url: string; source?: StreamSource;
   headers?: Record<string, string>; hasPotToken?: boolean;
+  /** Both tracks carry an indexRange: Shaka can parse this manifest. */
+  hasSegmentInfo: boolean;
 } | null {
   const maxHeight = opts.maxHeight ?? 1080;
   const usable = formats.filter((f) => f.url && isNativeLoadable(f.url));
+  const rangeRank = (f: StreamFormat) => (f.indexRange ? 0 : 1);
   const videos = usable.filter((f) => f.hasVideo && !f.hasAudio)
     .sort((a, b) => {
       const capA = (heightOf(a) || 720) <= maxHeight ? 0 : 1;
       const capB = (heightOf(b) || 720) <= maxHeight ? 0 : 1;
       // Pot-bearing tracks first: a playable 720p beats a 403ing 1080p.
+      // Then ranged tracks: only they make a Shaka-parseable manifest.
       return potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+        || rangeRank(a) - rangeRank(b)
         || capA - capB || codecRank(a) - codecRank(b)
         || Math.min(heightOf(b) || 720, maxHeight)
           - Math.min(heightOf(a) || 720, maxHeight)
@@ -452,6 +462,7 @@ export function buildAdaptiveDashManifest(
     });
   const audios = usable.filter((f) => f.hasAudio && !f.hasVideo)
     .sort((a, b) => potRank(formatHasPotToken(a)) - potRank(formatHasPotToken(b))
+      || rangeRank(a) - rangeRank(b)
       || codecRank(a) - codecRank(b)
       || (b.bitrate ?? 0) - (a.bitrate ?? 0));
   if (!videos.length || !audios.length) return null;
@@ -474,10 +485,18 @@ export function buildAdaptiveDashManifest(
       f.width ? `width="${f.width}"` : '',
       f.height ? `height="${f.height}"` : '',
     ].filter(Boolean).join(' ');
+    const segmentBase = '<SegmentBase'
+      + (f.indexRange
+        ? ` indexRange="${f.indexRange.start}-${f.indexRange.end}"` : '')
+      + '>'
+      + (f.initRange
+        ? `<Initialization range="${f.initRange.start}-${f.initRange.end}"/>`
+        : '')
+      + '</SegmentBase>';
     return `<AdaptationSet mimeType="${escapeXml(mime)}" `
       + `contentType="${f.hasVideo ? 'video' : 'audio'}" `
       + `segmentAlignment="true"><Representation ${attrs}>`
-      + `<BaseURL>${escapeXml(f.url)}</BaseURL><SegmentBase/>`
+      + `<BaseURL>${escapeXml(f.url)}</BaseURL>${segmentBase}`
       + `</Representation></AdaptationSet>`;
   };
   const duration = opts.durationSec && opts.durationSec > 0
@@ -490,6 +509,7 @@ export function buildAdaptiveDashManifest(
   const headers = video.headers ?? audio.headers;
   return {
     url: dashDataUrl(xml),
+    hasSegmentInfo: Boolean(video.indexRange && audio.indexRange),
     ...(source ? { source } : {}),
     ...(headers ? { headers } : {}),
     ...(formatHasPotToken(video) && formatHasPotToken(audio)
@@ -660,12 +680,15 @@ export function buildNativePlaybackCandidates(
   // anywhere the previous iOS-then-Invidious order is kept.
   const hlsHead = (): StreamManifest[] => {
     const head = [...manifestsOf('hls', 'ios'),
-      ...manifestsOf('hls', 'invidious')];
+      ...manifestsOf('hls', 'invidious'),
+      // Mobile-web HLS is the live-stream route (WEB/iOS return no
+      // manifest for live at all); it must head the list, not trail it.
+      ...manifestsOf('hls', 'mweb')];
     if (head.length) {
       const sourceRank = (m: StreamManifest) =>
         manifestPot(m)
           ? (m.source === 'invidious' ? 0 : 1)
-          : (m.source === 'ios' ? 0 : 1);
+          : (m.source === 'ios' ? 0 : m.source === 'mweb' ? 1 : 2);
       return head.sort((a, b) =>
         potRank(manifestPot(a)) - potRank(manifestPot(b))
         || sourceRank(a) - sourceRank(b));

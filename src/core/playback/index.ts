@@ -28,9 +28,9 @@ import type {
 } from './backgroundAudio';
 import {
   TuboraNativePlayer, buildAdaptiveDashManifest,
-  buildNativePlaybackCandidates, collectManifests, formatHasPotToken,
-  isNativePlayerAvailable, manifestHasPotToken, streamSourceLabel,
-  toNativeLoadOptions,
+  buildAdaptiveMergedCandidates, buildNativePlaybackCandidates,
+  collectManifests, formatHasPotToken, isNativePlayerAvailable,
+  manifestHasPotToken, streamSourceLabel, toNativeLoadOptions,
 } from './nativePlayer';
 import {
   concisePlaybackError, formatPlaybackDiagnostics,
@@ -43,7 +43,7 @@ import type { PlaybackAttemptDiagnostic } from './diagnostics';
 
 export {
   concisePlaybackError, copyTextToClipboard, dedupeErrorText,
-  formatPlaybackDiagnostics, statusOfError,
+  formatPlaybackDiagnostics, sanitiseAttemptError, statusOfError,
 } from './diagnostics';
 export type { PlaybackAttemptDiagnostic } from './diagnostics';
 import type {
@@ -149,6 +149,12 @@ export interface PlaybackCandidate {
   headers?: Record<string, string>;
   /** True when this candidate needs Shaka (MSE) rather than plain src. */
   viaShaka: boolean;
+  /** Merged-MSE candidate: audio track URL paired with `url` (video). */
+  audioUrl?: string;
+  audioMimeType?: string;
+  /** Live adaptive pair played by fetching fMP4 segment snapshots via
+   *  the bridge and appending them to MSE SourceBuffers (desktop). */
+  mergedMse?: boolean;
 }
 
 function labelled(
@@ -286,7 +292,11 @@ export function buildPlaybackCandidates(
   // through every stall timeout before the muxed safety net was even
   // tried ("just a thumbnail viewer" on desktop).
   const trustedManifest = (m: StreamManifest): boolean =>
-    manifestPot(m) || classifyStreamUrl(m.url) === 'proxied';
+    manifestPot(m) || classifyStreamUrl(m.url) === 'proxied'
+    // Live: the HLS manifest (mobile-web route) is the ONLY real
+    // playback path — no muxed, no ranges for a generated DASH — so it
+    // leads instead of trailing as "pot-less, segments may 403".
+    || (details.isLive === true && m.kind === 'hls');
   const generatedDash = (opts.preferShakaManifests
     || (!muxed.length && !manifests.length))
     ? buildAdaptiveDashManifest(formats, {
@@ -294,7 +304,11 @@ export function buildPlaybackCandidates(
     })
     : null;
   const pushGeneratedDash = () => {
-    if (!generatedDash) return;
+    // No indexRange on a track = Shaka 4002 (DASH_NO_SEGMENT_INFO)
+    // guaranteed, e.g. live adaptive formats. Skip it entirely so the
+    // walk (and diagnostics) only contain attempts that could work;
+    // candidate exhaustion then triggers the enrichment re-resolve.
+    if (!generatedDash?.hasSegmentInfo) return;
     push({
       kind: 'dash', url: generatedDash.url, viaShaka: true, origin: 'data',
       label: labelled('DASH adaptive', generatedDash.source, generatedDash.hasPotToken),
@@ -321,6 +335,32 @@ export function buildPlaybackCandidates(
     for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
     for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
   };
+  // Live merged-MSE pair: iOS adaptive URLs serve fMP4 segment
+  // snapshots to bounded/plain fetches even when HLS segments 403
+  // (IP-bound manifest) and no DASH segment info exists. Desktop
+  // fetches the pair through the bridge and appends to MSE — the
+  // desktop equivalent of Android's MergingMediaSource. Live only:
+  // a VOD adaptive URL is the whole file, not a segment snapshot.
+  const pushMergedLiveCandidates = () => {
+    if (!details.isLive) return;
+    const iosFormats = formats.filter((f) => f.source === 'ios');
+    const pairs = buildAdaptiveMergedCandidates(
+      iosFormats.length ? iosFormats : formats, { maxHeight });
+    for (const pair of pairs.slice(0, 2)) {
+      const audioFormat = formats.find((f) => f.url === pair.audioUrl);
+      push({
+        kind: 'merged', url: pair.url, audioUrl: pair.audioUrl,
+        label: pair.label.replace('Adaptive', 'Live adaptive'),
+        origin: classifyStreamUrl(pair.url), viaShaka: false,
+        mergedMse: true,
+        ...(pair.source ? { source: pair.source } : {}),
+        ...(pair.hasPotToken ? { hasPotToken: true } : {}),
+        ...(pair.headers ? { headers: pair.headers } : {}),
+        ...(audioFormat ? { audioMimeType: audioFormat.mimeType } : {}),
+        format: formats.find((f) => f.url === pair.url),
+      });
+    }
+  };
   if (opts.preferShakaManifests && !opts.nativeHls) {
     // Desktop: trusted adaptive first for real quality, then the muxed
     // plain-src safety net (no CORS, no MSE — the path that actually
@@ -330,10 +370,12 @@ export function buildPlaybackCandidates(
     pushManifests(true);
     if (generatedDash?.hasPotToken) pushGeneratedDash();
     pushMuxedCandidates();
+    pushMergedLiveCandidates();
     pushManifests(false);
     if (!generatedDash?.hasPotToken) pushGeneratedDash();
   } else {
     pushMuxedCandidates();
+    pushMergedLiveCandidates();
     pushShakaCandidates();
   }
   for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
@@ -866,6 +908,95 @@ export function createShakaSchemePlugin<T>(
 
 let shakaBridgeSchemeRegistered = false;
 
+/* ------------------------------------------- live merged-MSE (desktop) */
+
+/**
+ * Split one fMP4 segment snapshot (ftyp+moov+emsg+moof+mdat, as iOS
+ * adaptive live URLs serve per fetch) into the init segment
+ * (ftyp+moov) and the media segment (moof+mdat), with the moof's
+ * baseMediaDecodeTime (tfdt) for de-duplication: re-fetching the same
+ * live edge returns the same tfdt and must not be appended twice.
+ * Pure + exported for tests.
+ */
+export function splitFmp4Segment(buffer: ArrayBuffer): {
+  init: Uint8Array | null; media: Uint8Array | null; tfdt: bigint | null;
+} {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const boxType = (at: number) => String.fromCharCode(
+    bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]);
+  let initEnd = 0;
+  let mediaStart = -1;
+  let mediaEnd = bytes.length;
+  let tfdt: bigint | null = null;
+  let at = 0;
+  while (at + 8 <= bytes.length) {
+    let size = view.getUint32(at);
+    const type = boxType(at);
+    if (size === 1) size = Number(view.getBigUint64(at + 8));
+    if (size === 0) size = bytes.length - at;
+    if (size < 8 || at + size > bytes.length) break;
+    if (type === 'ftyp' || type === 'moov') {
+      if (mediaStart === -1) initEnd = at + size;
+    } else if (type === 'moof') {
+      if (mediaStart === -1) mediaStart = at;
+      // moof > traf > tfdt (version 1 = 64-bit decode time).
+      let inner = at + 8;
+      while (inner + 8 <= at + size) {
+        const innerSize = view.getUint32(inner);
+        if (innerSize < 8 || inner + innerSize > at + size) break;
+        if (boxType(inner) === 'traf') {
+          let leaf = inner + 8;
+          while (leaf + 8 <= inner + innerSize) {
+            const leafSize = view.getUint32(leaf);
+            if (leafSize < 8 || leaf + leafSize > inner + innerSize) break;
+            if (boxType(leaf) === 'tfdt') {
+              const version = bytes[leaf + 8];
+              tfdt = version === 1
+                ? view.getBigUint64(leaf + 12)
+                : BigInt(view.getUint32(leaf + 12));
+            }
+            leaf += leafSize;
+          }
+        }
+        inner += innerSize;
+      }
+    } else if (type === 'mdat') {
+      if (mediaStart === -1) mediaStart = at;
+      mediaEnd = at + size;
+    }
+    at += size;
+  }
+  return {
+    init: initEnd > 0 ? bytes.slice(0, initEnd) : null,
+    media: mediaStart >= 0 ? bytes.slice(mediaStart, mediaEnd) : null,
+    tfdt,
+  };
+}
+
+/** Fetch one segment snapshot as bytes: Electron bridge first (no
+ *  CORS, iOS UA defaulting in main), plain fetch as web fallback. */
+async function fetchSegmentBytes(
+  url: string, headers?: Record<string, string>,
+): Promise<ArrayBuffer> {
+  const bridge = getElectronHttpBridge();
+  if (bridge) {
+    const result = await bridge.httpFetch({
+      url, method: 'GET', headers: { ...(headers ?? {}) },
+      timeoutMs: 20_000,
+    });
+    if (result.status >= 400) {
+      throw new Error(`HTTP ${result.status} for ${new URL(url).host}`);
+    }
+    return result.bodyBase64 !== undefined
+      ? base64ToArrayBuffer(result.bodyBase64)
+      : new TextEncoder().encode(result.bodyText ?? '').buffer as ArrayBuffer;
+  }
+  const response = await fetch(url, { headers });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.arrayBuffer();
+}
+
 /* ----------------------------------------------------------- player control */
 
 export interface LoadOptions {
@@ -928,6 +1059,8 @@ export class PlayerController {
   /** True while load() is walking candidates; element errors are handled there. */
   private loadingCandidate = false;
   private shakaErrorHook: ((message: string) => void) | null = null;
+  /** Stop function for the live merged-MSE fetch loop, when active. */
+  private mergedStop: (() => void) | null = null;
   /** Candidates of the current load, for retry-next-stream UI. */
   private candidates: PlaybackCandidate[] = [];
   private candidateIndex = -1;
@@ -1453,16 +1586,26 @@ export class PlayerController {
     });
   }
 
-  private noCandidateDiagnostics(details: VideoDetails, message: string): string {
+  /** Context lines for diagnostics: what extraction actually returned,
+   *  so a truncated paste still shows live/muxed/manifest shape. */
+  private candidateNotes(details: VideoDetails): string[] {
     const sources = [...new Set(details.formats.map((f) => f.source ?? 'unknown'))];
     const manifestSources = [...new Set(
       collectManifests(details).map((m) => `${m.kind}:${m.source ?? 'unknown'}`))];
+    const muxed = details.formats.filter((f) => f.hasAudio && f.hasVideo).length;
+    const ranged = details.formats.filter((f) => f.indexRange).length;
+    return [
+      `live: ${details.isLive ? 'yes' : 'no'} · candidates tried: ${this.candidates.length}`,
+      `formats: ${details.formats.length} (muxed: ${muxed}, with indexRange: ${ranged}, `
+        + `sources: ${sources.join(', ') || 'none'})`,
+      `manifests: ${manifestSources.join(', ') || 'none'}`,
+    ];
+  }
+
+  private noCandidateDiagnostics(details: VideoDetails, message: string): string {
     return formatPlaybackDiagnostics({
       videoId: details.id, title: details.title, message, attempts: [],
-      notes: [
-        `formats: ${details.formats.length} (sources: ${sources.join(', ') || 'none'})`,
-        `manifests: ${manifestSources.join(', ') || 'none'}`,
-      ],
+      notes: this.candidateNotes(details),
     });
   }
 
@@ -1472,6 +1615,7 @@ export class PlayerController {
    * pauses the element so a superseded controller can't double-play.
    */
   detach(): void {
+    this.stopMergedMse();
     this.detachListeners();
     this.stopBoundsSync();
     if (this.isNativeMode) {
@@ -1645,6 +1789,7 @@ export class PlayerController {
   async load(details: VideoDetails, opts: LoadOptions = {}): Promise<void> {
     if (!this.video) throw new Error('PlayerController.load called before attach()');
     const generation = ++this.loadGeneration;
+    this.stopMergedMse();
     this.details = details;
     this.segments = opts.sponsorSegments ?? [];
     this.lastLoadOptions = { ...opts };
@@ -1705,6 +1850,7 @@ export class PlayerController {
             this.lastDiagnostics = formatPlaybackDiagnostics({
               videoId: details.id, title: details.title,
               message: raw, attempts: failures,
+              notes: this.candidateNotes(details),
             });
             this.reportStatus(error.message, details.durationSec,
               this.lastDiagnostics);
@@ -1919,6 +2065,18 @@ export class PlayerController {
     }
     await this.unloadShaka();
     if (generation !== this.loadGeneration) throw new Error('superseded');
+    if (candidate.mergedMse && candidate.audioUrl) {
+      try {
+        await this.waitForCandidate(
+          candidate, startAt, timeoutMs, generation, autoplay, async () => {
+            await this.startMergedMse(candidate, generation);
+          });
+      } catch (err) {
+        this.stopMergedMse();
+        throw err;
+      }
+      return;
+    }
     await this.waitForCandidate(
       candidate, startAt, timeoutMs, generation, autoplay, async () => {
         // Force buffering so canplay/loadeddata can fire during the attempt
@@ -1928,6 +2086,158 @@ export class PlayerController {
         video.src = candidate.url;
         video.load?.();
       });
+  }
+
+  private stopMergedMse(): void {
+    const stop = this.mergedStop;
+    this.mergedStop = null;
+    try { stop?.(); } catch { /* already stopped */ }
+  }
+
+  /**
+   * Live merged-MSE: fetch iOS adaptive video+audio fMP4 segment
+   * snapshots (each fetch returns the current live-edge segment) and
+   * append init once + moof/mdat per new tfdt to MSE SourceBuffers.
+   * The loop keeps running after candidate acceptance until the next
+   * load/destroy/detach stops it. Throws when MSE/codecs/fetch fail so
+   * the candidate walk falls through honestly.
+   */
+  private async startMergedMse(
+    candidate: PlaybackCandidate, generation: number,
+  ): Promise<void> {
+    const video = this.video as HTMLVideoElement;
+    if (typeof MediaSource === 'undefined') {
+      throw new Error('MediaSource unsupported here');
+    }
+    const videoMime = candidate.format?.mimeType
+      || 'video/mp4; codecs="avc1.4D401F"';
+    const audioMime = candidate.audioMimeType
+      || 'audio/mp4; codecs="mp4a.40.2"';
+    for (const mime of [videoMime, audioMime]) {
+      if (!MediaSource.isTypeSupported(mime)) {
+        throw new Error(`MSE codec unsupported: ${mime}`);
+      }
+    }
+    this.stopMergedMse();
+    const mediaSource = new MediaSource();
+    const objectUrl = URL.createObjectURL(mediaSource);
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    this.mergedStop = () => {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = null;
+      try { URL.revokeObjectURL(objectUrl); } catch { /* ignore */ }
+    };
+    video.preload = 'auto';
+    video.removeAttribute('src');
+    video.src = objectUrl;
+    await new Promise<void>((resolve, reject) => {
+      const onOpen = () => { cleanup(); resolve(); };
+      const onError = () => { cleanup(); reject(new Error('MediaSource error')); };
+      const cleanup = () => {
+        mediaSource.removeEventListener('sourceopen', onOpen);
+        mediaSource.removeEventListener('error', onError);
+      };
+      mediaSource.addEventListener('sourceopen', onOpen);
+      mediaSource.addEventListener('error', onError);
+      setTimeout(() => { cleanup(); reject(new Error('MediaSource open timeout')); }, 5_000);
+    });
+    if (stopped || generation !== this.loadGeneration) {
+      throw new Error('superseded');
+    }
+    const buffers = {
+      video: mediaSource.addSourceBuffer(videoMime),
+      audio: mediaSource.addSourceBuffer(audioMime),
+    };
+    const lastTfdt: Record<'video' | 'audio', bigint | null> = {
+      video: null, audio: null,
+    };
+    const append = async (
+      kind: 'video' | 'audio', data: Uint8Array,
+    ): Promise<void> => {
+      const buffer = buffers[kind];
+      if (buffer.updating) {
+        await new Promise<void>((resolve) => {
+          buffer.addEventListener('updateend', () => resolve(), { once: true });
+        });
+      }
+      if (stopped) return;
+      await new Promise<void>((resolve, reject) => {
+        const onEnd = () => { cleanup(); resolve(); };
+        const onErr = () => { cleanup(); reject(new Error(`MSE ${kind} append failed`)); };
+        const cleanup = () => {
+          buffer.removeEventListener('updateend', onEnd);
+          buffer.removeEventListener('error', onErr);
+        };
+        buffer.addEventListener('updateend', onEnd);
+        buffer.addEventListener('error', onErr);
+        try { buffer.appendBuffer(data as BufferSource); } catch (err) {
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    };
+    const fetchTrack = async (
+      kind: 'video' | 'audio', url: string, first: boolean,
+    ): Promise<void> => {
+      const bytes = await fetchSegmentBytes(url, candidate.headers);
+      const { init, media, tfdt } = splitFmp4Segment(bytes);
+      if (!media) throw new Error(`live ${kind} segment had no media data`);
+      if (first) {
+        if (!init) throw new Error(`live ${kind} segment had no init data`);
+        await append(kind, init);
+      }
+      if (tfdt !== null && lastTfdt[kind] === tfdt) return; // same edge
+      await append(kind, media);
+      lastTfdt[kind] = tfdt;
+    };
+    // First segment pair must land before the attempt verdict clock
+    // runs out; failures here fail the candidate.
+    await Promise.all([
+      fetchTrack('video', candidate.url, true),
+      fetchTrack('audio', candidate.audioUrl as string, true),
+    ]);
+    if (stopped || generation !== this.loadGeneration) {
+      throw new Error('superseded');
+    }
+    // Jump to the live edge (timestamps are the broadcast timeline,
+    // e.g. currentTime ~825000s, not 0).
+    try {
+      const end = video.buffered.length
+        ? video.buffered.end(video.buffered.length - 1) : 0;
+      if (end > 0 && Math.abs(video.currentTime - end) > 10) {
+        video.currentTime = Math.max(0, end - 2);
+      }
+    } catch { /* not seekable yet; play() lands at edge */ }
+    let fetching = false;
+    timer = setInterval(() => {
+      if (stopped || fetching || generation !== this.loadGeneration) return;
+      fetching = true;
+      void (async () => {
+        try {
+          await Promise.all([
+            fetchTrack('video', candidate.url, false),
+            fetchTrack('audio', candidate.audioUrl as string, false),
+          ]);
+          // Evict old buffer so a long live session cannot grow MSE
+          // without bound; keep ~2 minutes behind the playhead.
+          for (const buffer of [buffers.video, buffers.audio]) {
+            try {
+              if (!buffer.updating && buffer.buffered.length
+                && video.currentTime - buffer.buffered.start(0) > 180) {
+                buffer.remove(0, video.currentTime - 120);
+              }
+            } catch { /* eviction is best-effort */ }
+          }
+        } catch (err) {
+          console.warn('[tubora] live merged segment fetch failed',
+            err instanceof Error ? err.message : String(err));
+        } finally {
+          fetching = false;
+        }
+      })();
+    }, 4_000);
   }
 
   /**
@@ -1954,6 +2264,11 @@ export class PlayerController {
       // so the verdict can accept canplay instead of progress.
       let playRejected = false;
       let lastPlayAttempt = 0;
+      // Live merged-MSE timestamps are the broadcast timeline
+      // (currentTime ~825000s): progress must be measured from the
+      // first observed position, not from startAt, or a frozen frame
+      // at the live edge would count as playing.
+      let mergedBase: number | null = null;
       const tryPlay = () => {
         if (!autoplay || settled || playRejected) return;
         if (!video.paused) return;
@@ -1997,12 +2312,16 @@ export class PlayerController {
           try { video.currentTime = startAt; } catch { /* not seekable yet */ }
         }
         if (video.readyState >= 2) tryPlay();
+        if (candidate.mergedMse && mergedBase === null
+          && video.readyState >= 2) {
+          mergedBase = video.currentTime;
+        }
         const verdict = candidateVerdict({
           elapsedMs: Date.now() - startedAt,
           timeoutMs,
           readyState: video.readyState,
           currentTime: video.currentTime,
-          startAtSec: startAt,
+          startAtSec: mergedBase ?? startAt,
           hasError: Boolean(video.error),
           autoplay,
           paused: video.paused,
@@ -2205,6 +2524,7 @@ export class PlayerController {
       return;
     }
     this.pause();
+    this.stopMergedMse();
     await this.stopBackgroundAudio();
   }
 
@@ -2327,6 +2647,7 @@ export class PlayerController {
   }
   async destroy(): Promise<void> {
     this.loadGeneration += 1;
+    this.stopMergedMse();
     this.loadingCandidate = false;
     this.detachListeners();
     this.stopBoundsSync();

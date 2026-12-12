@@ -113,6 +113,35 @@ export function concisePlaybackError(
     + ' Retry fetches fresh streams.';
 }
 
+const SHAKA_CODE_NAMES: Record<string, string> = {
+  '1001': 'NETWORK_HTTP_ERROR', '1002': 'NETWORK_TIMEOUT',
+  '3016': 'VIDEO_ERROR', '4000': 'UNABLE_TO_GUESS_MANIFEST_TYPE',
+  '4001': 'DASH_INVALID_XML', '4002': 'DASH_NO_SEGMENT_INFO',
+  '4003': 'DASH_EMPTY_ADAPTATION_SET', '4004': 'DASH_EMPTY_PERIOD',
+  '4010': 'DASH_CONFLICTING_KEY_IDS', '4032': 'HLS_PLAYLIST_HEADER_MISSING',
+  '6007': 'REQUESTED_KEY_SYSTEM_CONFIG_UNAVAILABLE',
+};
+
+/**
+ * One-line, bounded error text for diagnostics. Shaka errors arrive as
+ * a stringified object with a full stack (the v0.2.3 live report was
+ * mostly stack trace, truncating the useful attempts); collapse those
+ * to `Shaka error <code> (<name>)` and cap everything else.
+ */
+export function sanitiseAttemptError(error: string | undefined): string {
+  if (!error) return 'not tried / no error recorded';
+  const shaka = error.match(/Shaka [Ee]rror (\d{4})/)
+    ?? error.match(/"code":\s*(\d{4})/);
+  if (shaka && (/shaka/i.test(error) || error.includes('severity'))) {
+    const name = SHAKA_CODE_NAMES[shaka[1]];
+    const http = statusOfError(error);
+    return `Shaka error ${shaka[1]}${name ? ` (${name})` : ''}`
+      + `${http ? ` · ${http}` : ''}`;
+  }
+  const flat = dedupeErrorText(error);
+  return flat.length > 240 ? `${flat.slice(0, 237)}…` : flat;
+}
+
 /** Full copyable diagnostics: one line per candidate attempt. */
 export function formatPlaybackDiagnostics(
   input: PlaybackDiagnosticsInput,
@@ -135,7 +164,7 @@ export function formatPlaybackDiagnostics(
         hostOf(attempt.url) ? `host=${hostOf(attempt.url)}` : null,
         statusOfError(attempt.error)
           ? `status=${statusOfError(attempt.error)}` : null,
-        attempt.error ? `error=${dedupeErrorText(attempt.error)}` : 'not tried / no error recorded',
+        `error=${sanitiseAttemptError(attempt.error)}`,
       ].filter(Boolean);
       lines.push(`- ${bits.join(' · ')}`);
     });

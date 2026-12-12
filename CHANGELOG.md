@@ -4,6 +4,32 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-12
+
+### Fixed
+- Live streams play on desktop. WEB/iOS return no HLS/DASH manifest and
+  no muxed format for live, and live adaptive formats carry no
+  init/index segment ranges, so the generated DASH manifest was the
+  only candidate and Shaka rejected it (error 4002,
+  DASH_NO_SEGMENT_INFO). Extraction now also asks the mobile-web
+  client, which returns a live HLS manifest, whenever a video is live
+  (or adaptive-only) with no HLS route; live HLS leads the desktop
+  candidate walk. If HLS segments still fail, a live merged-MSE
+  fallback fetches iOS adaptive video+audio fMP4 segment snapshots
+  through the Electron bridge and appends them to MSE SourceBuffers
+  (desktop equivalent of Android's merged pair).
+- Generated adaptive DASH manifests now carry SegmentBase
+  indexRange/Initialization ranges (captured from local, Invidious and
+  Piped routes), so Shaka can parse them for VOD; a range-less
+  generated manifest is no longer offered to Shaka as a
+  guaranteed-failure candidate.
+- Playback diagnostics are complete and bounded: live/format/manifest
+  context lines are always included, and stringified Shaka errors
+  collapse to `Shaka error <code> (<name>)` instead of a stack trace
+  that truncated the attempts list.
+- Candidate-exhaustion re-resolve treats a format gaining segment
+  ranges as a new candidate worth retrying.
+
 ## [0.2.3] - 2026-12-12
 
 ### Fixed

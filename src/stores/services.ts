@@ -642,16 +642,19 @@ export async function attachPlayer(el: HTMLVideoElement, details: VideoDetails, 
       // forced ladder remint) and retry only if it produced candidate
       // URLs playback has not already tried.
       if (!isCurrent()) throw loadErr;
-      const tried = new Set([
-        ...details.formats.map((f) => f.url),
-        ...(details.manifests ?? []).map((m) => m.url),
-      ]);
+      const signature = (d: VideoDetails) => [
+        // Ranged-ness counts: same URL + indexRange = newly playable
+        // generated DASH candidate.
+        ...d.formats.map((f) => f.url + (f.indexRange ? '#ranged' : '')),
+        ...(d.manifests ?? []).map((m) => m.url),
+        ...(d.hlsManifestUrl ? [d.hlsManifestUrl] : []),
+        ...(d.dashManifestUrl ? [d.dashManifestUrl] : []),
+      ];
+      const tried = new Set(signature(details));
       const refreshed = await svcRefreshCandidates(details.id)
         .catch(() => null);
-      const hasNew = refreshed && [
-        ...refreshed.formats.map((f) => f.url),
-        ...(refreshed.manifests ?? []).map((m) => m.url),
-      ].some((url) => !tried.has(url));
+      const hasNew = refreshed
+        && signature(refreshed).some((url) => !tried.has(url));
       if (!refreshed || !hasNew || !isCurrent()) throw loadErr;
       Object.assign(details, refreshed);
       await loadWith(refreshed);

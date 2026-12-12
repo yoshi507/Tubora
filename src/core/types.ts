@@ -24,8 +24,10 @@ export interface ChannelSummary { id: string; name: string; avatar: string; subs
  *  format/manifest came from to interleave genuinely different routes
  *  instead of retrying near-identical URLs from one route. */
 export type StreamSource =
-  | 'ios' | 'web' | 'android' | 'tv' | 'web-embedded'
+  | 'ios' | 'web' | 'android' | 'tv' | 'web-embedded' | 'mweb'
   | 'invidious' | 'piped' | 'local' | 'unknown';
+/** Byte range (inclusive) of a format's init/index segment. */
+export interface StreamByteRange { start: number; end: number }
 /**
  * True when a stream/manifest URL carries a PO token (`pot=` query param
  * or a `/pot/<token>/` path segment, as in HLS manifest URLs).
@@ -59,6 +61,14 @@ export interface StreamFormat {
   /** YouTube itag when the route reports one (dedupe is itag+source). */
   itag?: number;
   width?: number; height?: number;
+  /** Init/index segment byte ranges. REQUIRED for a generated DASH
+   *  SegmentBase manifest: Shaka rejects one without an indexRange
+   *  (error 4002 DASH_NO_SEGMENT_INFO) — the live-video desktop failure
+   *  where adaptive formats carried no ranges and the generated
+   *  manifest was the only candidate. Live formats have no ranges. */
+  initRange?: StreamByteRange;
+  indexRange?: StreamByteRange;
+  contentLength?: number;
 }
 /** One HLS/DASH manifest from one route. A video can carry several (iOS
  *  HLS, Invidious HLS, Piped DASH, …); they are different routes, not
