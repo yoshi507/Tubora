@@ -10,7 +10,9 @@ import type {
 import {
   ElectronPoTokenProvider, fetchSponsorSegments, resolveExtractionFetch,
 } from '../src/core/extraction';
-import { buildPlaybackCandidates } from '../src/core/playback';
+import {
+  buildPlaybackCandidates, createShakaSchemePlugin, shakaResponseFromBridge,
+} from '../src/core/playback';
 import { suggestionEndpoints } from '../src/core/searchSuggestions';
 
 /**
@@ -277,6 +279,44 @@ describe('desktop playback candidate ordering', () => {
   it('plain web keeps muxed first (segment CORS is suspect there)', () => {
     const list = buildPlaybackCandidates(details as never, { nativeHls: false });
     expect(list[0].kind).toBe('muxed');
+  });
+});
+
+describe('Shaka scheme plugin over the Electron bridge', () => {
+  it('forwards Range headers and returns binary segment data', async () => {
+    const bridge = fakeBridge(async () => ({
+      status: 206, statusText: 'Partial Content',
+      headers: { 'content-range': 'bytes 0-3/100' },
+      bodyBase64: btoa('data'),
+      url: 'https://rr.googlevideo.com/videoplayback',
+    }));
+    const plugin = createShakaSchemePlugin(bridge, (p) => p);
+    const res = await plugin('https://rr.googlevideo.com/videoplayback', {
+      method: 'GET', headers: { Range: 'bytes=0-3' },
+    });
+    expect(bridge.calls[0].headers).toEqual({ Range: 'bytes=0-3' });
+    expect(res.status).toBe(206);
+    expect(new TextDecoder().decode(res.data)).toBe('data');
+    expect(res.headers['content-range']).toBe('bytes 0-3/100');
+  });
+
+  it('throws on HTTP error status so Shaka fallthrough sees it', async () => {
+    const bridge = fakeBridge(async () => ({
+      status: 403, headers: {}, bodyText: 'nope',
+    }));
+    const plugin = createShakaSchemePlugin(bridge, (p) => p);
+    await expect(plugin('https://rr.googlevideo.com/v', {}))
+      .rejects.toThrow(/403/);
+    expect(() => shakaResponseFromBridge('https://x.example/v', {
+      status: 0, headers: {},
+    })).toThrow(/failed/);
+  });
+
+  it('text manifests round-trip as bytes', () => {
+    const res = shakaResponseFromBridge('https://m.example/x.m3u8', {
+      status: 200, headers: {}, bodyText: '#EXTM3U',
+    });
+    expect(new TextDecoder().decode(res.data)).toBe('#EXTM3U');
   });
 });
 

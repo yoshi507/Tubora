@@ -442,6 +442,13 @@ async function httpFetch(request) {
       headers[key] = value.slice(0, 8192);
     }
   }
+  // googlevideo stream URLs are client-bound; default to the iOS UA
+  // when the caller did not supply one (Shaka segment loads via bridge).
+  if (parsed.hostname.endsWith('googlevideo.com')
+    && !Object.keys(headers).some((k) => k.toLowerCase() === 'user-agent')) {
+    headers['User-Agent'] =
+      'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)';
+  }
   let body;
   if (method !== 'GET' && method !== 'HEAD') {
     if (typeof request.bodyBase64 === 'string' && request.bodyBase64) {
@@ -518,7 +525,26 @@ const CORS_INJECT_URLS = [
   '*://sponsor.ajay.app/*',
 ];
 
+// Stream URLs are bound to the client that minted them (mostly the iOS
+// client); googlevideo can 403 them under a desktop Chrome UA, and a
+// plain media-element src load cannot set headers from the renderer.
+// Present the iOS client UA for googlevideo media hosts in the default
+// session (the BotGuard partition is separate and unaffected).
+const IOS_STREAM_USER_AGENT =
+  'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)';
+
 function installCorsInjection() {
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['*://*.googlevideo.com/*'] },
+    (details, callback) => {
+      const headers = { ...(details.requestHeaders || {}) };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'user-agent') delete headers[key];
+      }
+      headers['User-Agent'] = IOS_STREAM_USER_AGENT;
+      callback({ requestHeaders: headers });
+    },
+  );
   session.defaultSession.webRequest.onHeadersReceived(
     { urls: CORS_INJECT_URLS },
     (details, callback) => {

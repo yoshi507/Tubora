@@ -4,6 +4,35 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.3] - 2026-12-12
+
+### Fixed
+- Desktop playback actually plays instead of sitting on the thumbnail:
+  - Candidate order: pot-less googlevideo HLS/DASH manifests (segments
+    answer 403) no longer lead the desktop walk; trusted pot/proxied
+    adaptive first, then the muxed plain-src safety net, then the
+    pot-less manifests. Shaka candidates also stall out faster.
+  - Shaka attempts now call play() during the attempt (they could sit
+    paused on the poster until timeout), and a candidate only counts
+    as working when time actually advances (or canplay with autoplay
+    genuinely blocked) — a frozen first frame is a failure that falls
+    through to the next stream.
+  - Shaka http(s) loads on desktop go through the main-process bridge
+    (scheme plugin), removing renderer CORS/preflight failures on
+    googlevideo segments; route-bound headers (iOS UA) are applied,
+    and segment HTTP errors are logged for diagnostics.
+  - A wedged Shaka unload() after a failed load no longer blocks the
+    candidate walk forever (hard timeout, player recreated).
+  - Silent video-only streams are only tried when nothing with audio
+    exists; accepting one masked total failure and blocked the
+    enrichment re-resolve.
+  - Shaka ABR prefers AVC and caps at 720p so weak desktop hardware
+    is not asked to software-decode 1080p AV1/VP9.
+  - Electron presents the iOS client UA for googlevideo media hosts
+    (stream URLs are client-bound; plain-src loads cannot set headers).
+  - Watch page shows a loading overlay naming the stream being tried
+    instead of a silent thumbnail, and the stream label on desktop too.
+
 ## [0.2.2] - 2026-12-11
 
 ### Fixed

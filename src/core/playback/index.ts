@@ -36,6 +36,9 @@ import {
   concisePlaybackError, formatPlaybackDiagnostics,
 } from './diagnostics';
 import { getElectronHttpBridge } from '@/core/httpFetch';
+import type {
+  ElectronHttpBridge, ElectronHttpFetchResponse,
+} from '@/core/httpFetch';
 import type { PlaybackAttemptDiagnostic } from './diagnostics';
 
 export {
@@ -275,43 +278,72 @@ export function buildPlaybackCandidates(
   const shakaManifests = [...manifests]
     .sort((a, b) => potRank(manifestPot(a)) - potRank(manifestPot(b))
       || originRank(a.url) - originRank(b.url));
-  const pushShakaCandidates = () => {
+  // A manifest is only worth leading with when its segments are likely
+  // to be served: pot-bearing, or proxied through an instance (CORS +
+  // its own pot handling). Pot-less googlevideo HLS/DASH manifests load
+  // fine but their segments answer 403 — leading with them (the old
+  // desktop order) left the player sitting on the poster/thumbnail
+  // through every stall timeout before the muxed safety net was even
+  // tried ("just a thumbnail viewer" on desktop).
+  const trustedManifest = (m: StreamManifest): boolean =>
+    manifestPot(m) || classifyStreamUrl(m.url) === 'proxied';
+  const generatedDash = (opts.preferShakaManifests
+    || (!muxed.length && !manifests.length))
+    ? buildAdaptiveDashManifest(formats, {
+      durationSec: details.durationSec, maxHeight,
+    })
+    : null;
+  const pushGeneratedDash = () => {
+    if (!generatedDash) return;
+    push({
+      kind: 'dash', url: generatedDash.url, viaShaka: true, origin: 'data',
+      label: labelled('DASH adaptive', generatedDash.source, generatedDash.hasPotToken),
+      ...(generatedDash.source ? { source: generatedDash.source } : {}),
+      ...(generatedDash.hasPotToken ? { hasPotToken: true } : {}),
+      ...(generatedDash.headers ? { headers: generatedDash.headers } : {}),
+    });
+  };
+  const pushManifests = (trusted: boolean | null) => {
     for (const m of shakaManifests) {
       if (m.kind === 'hls' && opts.nativeHls) continue; // native candidate
+      if (trusted !== null && trustedManifest(m) !== trusted) continue;
       manifestCandidate(m, true);
     }
+  };
+  const pushShakaCandidates = () => {
+    pushManifests(null);
     // Pair audio+video in a generated DASH manifest for Shaka: the only
     // option for adaptive-only details (a Short with no muxed/HLS), and
     // on desktop a real-quality fallback when route manifests fail.
-    if (opts.preferShakaManifests || (!muxed.length && !manifests.length)) {
-      const generated = buildAdaptiveDashManifest(formats, {
-        durationSec: details.durationSec, maxHeight,
-      });
-      if (generated) {
-        push({
-          kind: 'dash', url: generated.url, viaShaka: true, origin: 'data',
-          label: labelled('DASH adaptive', generated.source, generated.hasPotToken),
-          ...(generated.source ? { source: generated.source } : {}),
-          ...(generated.hasPotToken ? { hasPotToken: true } : {}),
-          ...(generated.headers ? { headers: generated.headers } : {}),
-        });
-      }
-    }
+    pushGeneratedDash();
   };
   const pushMuxedCandidates = () => {
     for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
     for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
   };
   if (opts.preferShakaManifests && !opts.nativeHls) {
-    // Desktop: real-quality adaptive first, muxed as the safety net.
-    pushShakaCandidates();
+    // Desktop: trusted adaptive first for real quality, then the muxed
+    // plain-src safety net (no CORS, no MSE — the path that actually
+    // plays), and only then the pot-less manifests that 403 their
+    // segments. The safety net must be reachable in seconds, not after
+    // a queue of stall timeouts.
+    pushManifests(true);
+    if (generatedDash?.hasPotToken) pushGeneratedDash();
     pushMuxedCandidates();
+    pushManifests(false);
+    if (!generatedDash?.hasPotToken) pushGeneratedDash();
   } else {
     pushMuxedCandidates();
     pushShakaCandidates();
   }
   for (const f of lbryMuxed) fmtCandidate('muxed', f, 'LBRY stream');
-  const videoOnly = formats.filter((f) => f.hasVideo && !f.hasAudio)
+  // Silent video-only is a last resort ONLY when nothing with audio
+  // exists. Accepting it after muxed/manifest failures masks total
+  // failure (and blocks the candidate-exhaustion re-resolve that joins
+  // background enrichment for a pot route) — the user just gets a
+  // muted video that looks broken in a different way.
+  const videoOnly = (out.length ? [] : formats)
+    .filter((f) => f.hasVideo && !f.hasAudio)
     .filter((f) => (heightOf(f) || 720) <= Math.max(maxHeight, 720))
     .sort((a, b) => codecRank(a) - codecRank(b)
       || Math.min(heightOf(b) || 720, 720) - Math.min(heightOf(a) || 720, 720)
@@ -324,8 +356,11 @@ export function buildPlaybackCandidates(
   return out.slice(0, opts.preferShakaManifests ? 12 : 10);
 }
 
-/** How long a candidate gets to reach canplay before we try the next. */
-export function candidateTimeoutMs(index: number): number {
+/** How long a candidate gets to reach canplay/progress before the next.
+ *  Shaka candidates get less: a manifest whose segments 403/stall must
+ *  not hold the poster hostage while a working muxed stream waits. */
+export function candidateTimeoutMs(index: number, viaShaka = false): number {
+  if (viaShaka) return index === 0 ? 7_000 : 6_000;
   return index === 0 ? 9_000 : 7_000;
 }
 
@@ -336,19 +371,36 @@ export interface StallSnapshot {
   currentTime: number;
   startAtSec: number;
   hasError: boolean;
+  /** Playback was requested automatically for this attempt. */
+  autoplay?: boolean;
+  /** Element is currently paused. */
+  paused?: boolean;
+  /** play() was rejected by autoplay policy (user gesture needed). */
+  playRejected?: boolean;
 }
 /**
  * Pure fallthrough decision for one candidate attempt: 'ready' once the
- * element can play / is progressing, 'failed' on error or stall timeout,
+ * element is actually progressing, 'failed' on error or stall timeout,
  * otherwise 'wait'. A metadata-only load (duration known, readyState < 2,
- * no progress) at timeout is a stall — the old silent 0:00.
+ * no progress) at timeout is a stall — the old silent 0:00. With
+ * autoplay, readyState >= 2 alone is NOT enough: that is exactly the
+ * frozen first frame / poster state ("thumbnail viewer"), so the
+ * candidate must advance currentTime — unless autoplay policy rejected
+ * play(), in which case canplay (3) is the honest ready signal and the
+ * user pressing play is the remaining step.
  */
 export function candidateVerdict(s: StallSnapshot): 'ready' | 'failed' | 'wait' {
   if (s.hasError) return 'failed';
-  // HAVE_CURRENT_DATA (2) already proves the stream serves decodable
-  // media; waiting for canplay (3) can stall on preload policies.
-  if (s.readyState >= 2) return 'ready';
   if (s.currentTime > s.startAtSec + 0.25) return 'ready';
+  if (!s.autoplay || s.playRejected) {
+    // HAVE_CURRENT_DATA (2) proves decodable media when nobody asked
+    // it to move yet; with a policy rejection, wait for canplay (3).
+    if (s.readyState >= (s.playRejected ? 3 : 2)) return 'ready';
+  } else if (!s.paused && s.readyState >= 3) {
+    // play() took effect and the element can play through: the decoder
+    // is running (the frozen-thumbnail state is paused at readyState 2).
+    return 'ready';
+  }
   if (s.elapsedMs >= s.timeoutMs) return 'failed';
   return 'wait';
 }
@@ -702,6 +754,118 @@ export class Queue<T extends { id: string } = VideoSummary> {
   }
 }
 
+/* ------------------------------------------- Shaka over the Electron bridge */
+
+/**
+ * Why Shaka segment loads go through the main-process bridge on desktop:
+ * renderer fetch/XHR to googlevideo is CORS-gated, and the main
+ * process's Access-Control-Allow-Origin injection cannot fix a failed
+ * preflight (Range requests — DASH SegmentBase — trigger one, and
+ * googlevideo answers OPTIONS with an error status). Routing Shaka's
+ * http(s) scheme through net.fetch in main removes CORS/preflight from
+ * the equation entirely; plain-src muxed playback is unaffected.
+ */
+export interface ShakaBridgeResponse {
+  uri: string;
+  originalUri: string;
+  data: ArrayBuffer;
+  headers: Record<string, string>;
+  status: number;
+  timeMs: number;
+  fromCache: boolean;
+}
+
+function base64ToArrayBuffer(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** Convert a bridge httpFetch result into Shaka's scheme-plugin shape.
+ *  Throws on HTTP error status so Shaka's retry/fallthrough sees it. */
+export function shakaResponseFromBridge(
+  uri: string,
+  result: ElectronHttpFetchResponse,
+  timeMs = 0,
+): ShakaBridgeResponse {
+  if (!result || typeof result.status !== 'number' || result.status === 0) {
+    throw new Error(`bridge request failed for ${new URL(uri).host}`);
+  }
+  if (result.status >= 400) {
+    throw new Error(`HTTP ${result.status} for ${new URL(uri).host}`);
+  }
+  const data = result.bodyBase64 !== undefined
+    ? base64ToArrayBuffer(result.bodyBase64)
+    : new TextEncoder().encode(result.bodyText ?? '').buffer as ArrayBuffer;
+  return {
+    uri: result.url || uri,
+    originalUri: uri,
+    data,
+    headers: { ...(result.headers ?? {}) },
+    status: result.status,
+    timeMs,
+    fromCache: false,
+  };
+}
+
+/** Structural slice of a Shaka request (headers/method/body). */
+export interface ShakaBridgeRequest {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: ArrayBuffer | ArrayBufferView | null;
+}
+
+/**
+ * Build the scheme-plugin function Shaka calls for http(s) loads.
+ * `wrap` turns the promise into Shaka's AbortableOperation (injected so
+ * this stays testable without loading Shaka).
+ */
+export function createShakaSchemePlugin<T>(
+  bridge: ElectronHttpBridge,
+  wrap: (_promise: Promise<ShakaBridgeResponse>) => T,
+): (_uri: string, _request: ShakaBridgeRequest) => T {
+  return (uri, request) => wrap((async () => {
+    const started = Date.now();
+    const method = (request.method || 'GET').toUpperCase();
+    const body = request.body
+      ? (ArrayBuffer.isView(request.body)
+        ? request.body.buffer.slice(
+          request.body.byteOffset,
+          request.body.byteOffset + request.body.byteLength)
+        : request.body)
+      : null;
+    const result = await bridge.httpFetch({
+      url: uri,
+      method,
+      headers: { ...(request.headers ?? {}) },
+      ...(body && method !== 'GET' && method !== 'HEAD'
+        ? { bodyBase64: arrayBufferToBase64(body as ArrayBuffer) }
+        : {}),
+      timeoutMs: 25_000,
+    });
+    if (result.status >= 400) {
+      // Diagnostics: segment 403s were invisible before (main-process
+      // traffic never shows in renderer network logs).
+      console.warn(
+        `[tubora] shaka bridge HTTP ${result.status} ${new URL(uri).host}`);
+    }
+    return shakaResponseFromBridge(uri, result, Date.now() - started);
+  })());
+}
+
+let shakaBridgeSchemeRegistered = false;
+
 /* ----------------------------------------------------------- player control */
 
 export interface LoadOptions {
@@ -767,6 +931,9 @@ export class PlayerController {
   /** Candidates of the current load, for retry-next-stream UI. */
   private candidates: PlaybackCandidate[] = [];
   private candidateIndex = -1;
+  /** Headers for the Shaka candidate being attempted (route binding,
+   *  e.g. iOS UA) — applied by the networking request filter. */
+  private shakaCandidateHeaders: Record<string, string> = {};
   // Native engine state (Android). The placeholder element never loads a
   // stream in this mode; these fields mirror the last plugin event.
   private readonly nativePlugin: NativePlayerPlugin;
@@ -1407,12 +1574,53 @@ export class PlayerController {
       const shakaLib = mod.default;
       shakaLib.polyfill?.installAll?.();
       if (!shakaLib.Player.isBrowserSupported()) { this.shakaFailed = true; return null; }
+      // Desktop: route Shaka's http(s) loads through the main-process
+      // bridge (no CORS/preflight — see createShakaSchemePlugin).
+      const bridge = getElectronHttpBridge();
+      if (bridge && !shakaBridgeSchemeRegistered) {
+        try {
+          const plugin = createShakaSchemePlugin(bridge, (promise) =>
+            shakaLib.util.AbortableOperation.notAbortable(promise));
+          shakaLib.net.NetworkingEngine.registerScheme(
+            'https', plugin as never, 2, false);
+          shakaLib.net.NetworkingEngine.registerScheme(
+            'http', plugin as never, 2, false);
+          shakaBridgeSchemeRegistered = true;
+        } catch { /* default fetch plugin + CORS injection still apply */ }
+      }
       this.shakaPlayer = new shakaLib.Player();
       await this.shakaPlayer.attach(this.video);
       this.shakaPlayer.configure({
-        streaming: { bufferingGoal: 30, rebufferingGoal: 2 },
-        abr: { enabled: true },
+        streaming: {
+          bufferingGoal: 15, rebufferingGoal: 2,
+          retryParameters: {
+            maxAttempts: 2, baseDelay: 500, backoffFactor: 2,
+            fuzzFactor: 0.5, timeout: 15_000,
+          },
+        },
+        manifest: {
+          retryParameters: {
+            maxAttempts: 2, baseDelay: 500, backoffFactor: 2,
+            fuzzFactor: 0.5, timeout: 15_000,
+          },
+        },
+        abr: { enabled: true, defaultBandwidthEstimate: 2_500_000 },
+        // Weak desktop hardware (Oliver's Pentium Acer) cannot software
+        // -decode 1080p AV1/VP9 — ABR picking it looks like a frozen
+        // thumbnail. Prefer AVC (hardware decode everywhere) and cap
+        // height; 720p AVC actually plays.
+        preferredVideoCodecs: ['avc1', 'vp09', 'vp9', 'av01'],
+        preferredAudioCodecs: ['mp4a', 'opus'],
+        restrictions: { maxHeight: 720 },
       });
+      // Route-bound headers (iOS UA etc.) for manifest + segment loads;
+      // plain-src candidates cannot set headers, Shaka can.
+      try {
+        this.shakaPlayer.getNetworkingEngine()?.registerRequestFilter(
+          (_type, request) => {
+            Object.assign(request.headers, this.shakaCandidateHeaders);
+          });
+      } catch { /* older Shaka: headers are belt-and-braces */ }
       // Segment/manifest failures after load() resolves used to be silent
       // (stuck at 0:00). Route them into the candidate attempt waiter.
       this.shakaPlayer.addEventListener('error', (event: Event) => {
@@ -1653,35 +1861,73 @@ export class PlayerController {
   get playbackCandidates(): PlaybackCandidate[] { return this.candidates; }
   get activeCandidateIndex(): number { return this.candidateIndex; }
 
+  /**
+   * Unload Shaka before a plain-src candidate, with a hard timeout:
+   * after a failed manifest/segment load, unload() can hang forever,
+   * which wedged the whole candidate walk on the poster (the muxed
+   * candidate never even set src). On timeout, abandon the player —
+   * ensureShaka() recreates it for the next Shaka candidate.
+   */
+  private async unloadShaka(): Promise<void> {
+    const player = this.shakaPlayer;
+    if (!player) return;
+    const unloaded = await Promise.race([
+      player.unload().then(() => true).catch(() => true),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), 1_500);
+      }),
+    ]);
+    if (!unloaded) {
+      this.shakaPlayer = null;
+      this.shakaFailed = false;
+      void Promise.race([
+        player.destroy().catch(() => undefined),
+        new Promise((resolve) => { setTimeout(resolve, 1_000); }),
+      ]);
+      // The abandoned player may still hold MSE on the element; a
+      // fresh src assignment below replaces it.
+      try {
+        this.video?.removeAttribute('src');
+        this.video?.load?.();
+      } catch { /* test doubles */ }
+    }
+  }
+
   private async attemptCandidate(
     candidate: PlaybackCandidate, index: number, startAt: number,
     generation: number, autoplay: boolean,
   ): Promise<void> {
     const video = this.video as HTMLVideoElement;
-    const timeoutMs = candidateTimeoutMs(index);
+    const timeoutMs = candidateTimeoutMs(index, candidate.viaShaka);
+    this.emitStatusEvent(null, `Trying ${candidate.label}…`);
     if (candidate.viaShaka) {
       const player = await this.ensureShaka();
       if (!player) throw new Error('Shaka unsupported here');
+      this.shakaCandidateHeaders = { ...(candidate.headers ?? {}) };
       if (generation !== this.loadGeneration) throw new Error('superseded');
-      await this.waitForCandidate(candidate, startAt, timeoutMs, generation, async () => {
-        await player.load(candidate.url, startAt);
-      });
+      try {
+        await this.waitForCandidate(
+          candidate, startAt, timeoutMs, generation, autoplay, async () => {
+            await player.load(candidate.url, startAt);
+          });
+      } catch (err) {
+        // A failed/wedged Shaka load must not poison the next candidate.
+        await this.unloadShaka();
+        throw err;
+      }
       return;
     }
-    if (this.shakaPlayer) {
-      try { await this.shakaPlayer.unload(); } catch { /* already unloaded */ }
-    }
+    await this.unloadShaka();
     if (generation !== this.loadGeneration) throw new Error('superseded');
-    await this.waitForCandidate(candidate, startAt, timeoutMs, generation, async () => {
-      // Force buffering so canplay/loadeddata can fire during the attempt
-      // (default preload=metadata would stall the verdict at readyState 1).
-      video.preload = 'auto';
-      video.removeAttribute('src');
-      video.src = candidate.url;
-      video.load?.();
-      // Best-effort: autoplay policy may reject; buffering still proceeds.
-      if (autoplay) void video.play().catch(() => undefined);
-    });
+    await this.waitForCandidate(
+      candidate, startAt, timeoutMs, generation, autoplay, async () => {
+        // Force buffering so canplay/loadeddata can fire during the attempt
+        // (default preload=metadata would stall the verdict at readyState 1).
+        video.preload = 'auto';
+        video.removeAttribute('src');
+        video.src = candidate.url;
+        video.load?.();
+      });
   }
 
   /**
@@ -1694,12 +1940,36 @@ export class PlayerController {
     startAt: number,
     timeoutMs: number,
     generation: number,
+    autoplay: boolean,
     start: () => Promise<void>,
   ): Promise<void> {
     const video = this.video as HTMLVideoElement;
     return new Promise<void>((resolve, reject) => {
       const startedAt = Date.now();
       let settled = false;
+      // The Shaka path used to never call play() during the attempt, so
+      // a manifest could sit paused on the poster until the stall
+      // timeout. Play as soon as the candidate is loaded, and keep
+      // nudging while paused with data; a policy rejection is recorded
+      // so the verdict can accept canplay instead of progress.
+      let playRejected = false;
+      let lastPlayAttempt = 0;
+      const tryPlay = () => {
+        if (!autoplay || settled || playRejected) return;
+        if (!video.paused) return;
+        const now = Date.now();
+        if (now - lastPlayAttempt < 500) return;
+        lastPlayAttempt = now;
+        try {
+          const played = video.play();
+          if (played && typeof played.catch === 'function') {
+            played.catch((err: unknown) => {
+              const name = (err as { name?: string })?.name;
+              if (name === 'NotAllowedError') playRejected = true;
+            });
+          }
+        } catch { /* test doubles */ }
+      };
       const cleanup = () => {
         clearInterval(poll);
         for (const type of ['canplay', 'playing', 'error', 'loadedmetadata', 'loadeddata']) {
@@ -1726,6 +1996,7 @@ export class PlayerController {
           && video.currentTime < startAt) {
           try { video.currentTime = startAt; } catch { /* not seekable yet */ }
         }
+        if (video.readyState >= 2) tryPlay();
         const verdict = candidateVerdict({
           elapsedMs: Date.now() - startedAt,
           timeoutMs,
@@ -1733,6 +2004,9 @@ export class PlayerController {
           currentTime: video.currentTime,
           startAtSec: startAt,
           hasError: Boolean(video.error),
+          autoplay,
+          paused: video.paused,
+          playRejected,
         });
         if (verdict === 'ready') settle();
         else if (verdict === 'failed') {
@@ -1746,7 +2020,7 @@ export class PlayerController {
         video.addEventListener(type, check);
       }
       this.shakaErrorHook = onShakaError;
-      start().then(check).catch((err: unknown) => {
+      start().then(() => { tryPlay(); check(); }).catch((err: unknown) => {
         settle(err instanceof Error ? err : new Error(String(err)));
       });
     });

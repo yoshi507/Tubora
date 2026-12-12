@@ -147,18 +147,31 @@ describe('buildPlaybackCandidates / candidateVerdict', () => {
     expect(classifyStreamUrl('https://player.odycdn.com/v.mp4')).toBe('lbry');
     expect(classifyStreamUrl('data:application/dash+xml;base64,x')).toBe('data');
   });
-  it('video order: native HLS, proxied muxed, direct muxed, Shaka, LBRY, video-only', async () => {
+  it('video order: native HLS, proxied muxed, direct muxed, Shaka, LBRY', async () => {
     const { buildPlaybackCandidates } = await import('../src/core/playback');
     const list = buildPlaybackCandidates(details, { nativeHls: true });
     expect(list.map((c) => c.kind)).toEqual(
-      ['hls', 'muxed', 'muxed', 'dash', 'muxed', 'video-only']);
+      ['hls', 'muxed', 'muxed', 'dash', 'muxed']);
     expect(list[0].viaShaka).toBe(false);
     expect(list[1].origin).toBe('proxied');
     expect(list[2].origin).toBe('googlevideo');
     expect(list[3].viaShaka).toBe(true);
     expect(list[4].origin).toBe('lbry');
-    // AV1 2160p video-only is excluded by height cap; AVC 1080p remains.
-    expect(list[5].format?.qualityLabel).toBe('1080p');
+    // No silent video-only while candidates with audio exist: accepting
+    // it would mask failure and block the enrichment re-resolve.
+    expect(list.some((c) => c.kind === 'video-only')).toBe(false);
+  });
+  it('video-only only when nothing with audio exists', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const silent = {
+      ...details, hlsManifestUrl: undefined, dashManifestUrl: undefined,
+      formats: details.formats.filter((f) => !f.hasAudio),
+    };
+    const list = buildPlaybackCandidates(silent, { nativeHls: false });
+    expect(list.length).toBeGreaterThan(0);
+    expect(list.every((c) => c.kind === 'video-only')).toBe(true);
+    // AV1 2160p excluded by height cap; AVC 1080p leads.
+    expect(list[0].format?.qualityLabel).toBe('1080p');
   });
   it('without native HLS, HLS goes through Shaka after muxed candidates', async () => {
     const { buildPlaybackCandidates } = await import('../src/core/playback');
@@ -186,6 +199,39 @@ describe('buildPlaybackCandidates / candidateVerdict', () => {
     expect(candidateVerdict({ ...base, readyState: 2 })).toBe('ready');
     expect(candidateVerdict({ ...base, currentTime: 1 })).toBe('ready');
     expect(candidateTimeoutMs(0)).toBeGreaterThan(candidateTimeoutMs(1));
+    // Shaka candidates stall out faster than plain-src ones.
+    expect(candidateTimeoutMs(0, true)).toBeLessThan(candidateTimeoutMs(0));
+  });
+  it('verdict: autoplay needs real progress, not a frozen first frame', async () => {
+    const { candidateVerdict } = await import('../src/core/playback');
+    const base = {
+      elapsedMs: 1000, timeoutMs: 7000, readyState: 2, currentTime: 0,
+      startAtSec: 0, hasError: false, autoplay: true, paused: true,
+    };
+    // readyState 2 + paused at 0:00 is the thumbnail-viewer state.
+    expect(candidateVerdict(base)).toBe('wait');
+    expect(candidateVerdict({ ...base, elapsedMs: 7000 })).toBe('failed');
+    expect(candidateVerdict({ ...base, currentTime: 0.5, paused: false }))
+      .toBe('ready');
+    // Autoplay policy rejected play(): canplay is the ready signal.
+    expect(candidateVerdict({ ...base, playRejected: true })).toBe('wait');
+    expect(candidateVerdict({ ...base, playRejected: true, readyState: 3 }))
+      .toBe('ready');
+  });
+  it('desktop order: muxed safety net before pot-less googlevideo Shaka', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const list = buildPlaybackCandidates(details, {
+      nativeHls: false, preferShakaManifests: true,
+    });
+    const kinds = list.map((c) => `${c.kind}:${c.origin}`);
+    // Proxied (instance) DASH is trusted and may lead; the pot-less
+    // googlevideo HLS must come after a muxed candidate.
+    const muxedAt = list.findIndex((c) => c.kind === 'muxed');
+    const potlessHlsAt = list.findIndex(
+      (c) => c.kind === 'hls' && c.origin === 'googlevideo');
+    expect(muxedAt).toBeGreaterThanOrEqual(0);
+    if (potlessHlsAt >= 0) expect(potlessHlsAt).toBeGreaterThan(muxedAt);
+    expect(kinds).toContain('muxed:proxied');
   });
   it('chooseFormat prefers proxied muxed over direct googlevideo', () => {
     const picked = chooseFormat(details.formats);

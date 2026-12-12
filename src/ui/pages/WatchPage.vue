@@ -82,6 +82,9 @@ const audioOnly = ref(settings.settings.audioOnlyDefault);
 const playbackError = ref<string | null>(null);
 const playbackDiagnostics = ref<string | null>(null);
 const streamLabel = ref('');
+/** Web/desktop: stream is loading/buffering — show it over the poster
+ *  instead of a silent thumbnail that looks like a dead player. */
+const buffering = ref(false);
 /** Android native engine: <video> is a poster/bounds placeholder and the
  *  glass controls bar below the stage drives ExoPlayer. */
 const native = isNativePlayback();
@@ -248,6 +251,7 @@ async function attachCurrent(startAtSec = 0): Promise<void> {
   if (!d || !el) return;
   const seq = ++attachSeq;
   attachedForId = d.id;
+  if (!native) buffering.value = true;
   const attached = await attachPlayer(el, d, {
     audioOnly: audioOnly.value, kind: 'watch', startAtSec,
   });
@@ -285,6 +289,10 @@ function onPlaybackStatus(e: Event) {
   }>).detail;
   playbackError.value = detail?.error
     ? concisePlaybackError(detail.error) : null;
+  if (detail?.error) buffering.value = false;
+  else if (!native && detail?.candidateLabel?.startsWith('Trying ')) {
+    buffering.value = true;
+  }
   playbackDiagnostics.value = detail?.diagnostics
     ?? player.playbackDiagnostics;
   if (detail?.candidateLabel) streamLabel.value = detail.candidateLabel;
@@ -392,6 +400,8 @@ function onTime() {
     ? el.duration : details.value?.durationSec || player.durationSec || 0;
 }
 function onPlayEvent() { if (!native) player.playing = true; }
+function onPlayingEvent() { buffering.value = false; }
+function onWaitingEvent() { if (!native && !playbackError.value) buffering.value = true; }
 function onPauseEvent() {
   if (native) return;
   player.playing = false;
@@ -546,11 +556,23 @@ onBeforeUnmount(() => {
               @timeupdate="onTime"
               @loadedmetadata="onTime"
               @play="onPlayEvent"
+              @playing="onPlayingEvent"
+              @waiting="onWaitingEvent"
+              @stalled="onWaitingEvent"
               @pause="onPauseEvent"
               @ended="onEnded"
               @error="onVideoError"
               @tubora:playback-status="onPlaybackStatus"
             />
+            <div
+              v-if="!native && buffering && !playbackError && !audioOnly"
+              class="playback-loading"
+              role="status"
+              aria-live="polite"
+            >
+              <span class="spinner" aria-hidden="true" />
+              <span>{{ streamLabel || 'Loading stream…' }}</span>
+            </div>
             <div
               v-if="playbackError"
               class="playback-error"
@@ -645,7 +667,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <p
-            v-if="native && streamLabel && !playbackError"
+            v-if="streamLabel && !playbackError"
             class="muted small stream-label"
           >
             {{ streamLabel }}
@@ -925,6 +947,17 @@ onBeforeUnmount(() => {
 .playback-error p { margin: 0 0 var(--space-3); overflow-wrap: anywhere; }
 /* Long stream labels ("Try next stream (now: ...)") wrap inside the pill. */
 .playback-error .btn { white-space: normal; text-align: center; overflow-wrap: anywhere; }
+.playback-loading { position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: var(--space-3);
+  background: color-mix(in srgb, #000 45%, transparent); color: #fff;
+  font-size: var(--text-s); pointer-events: none; text-align: center; padding: var(--space-4); }
+.playback-loading .spinner { width: 40px; height: 40px; border-radius: 50%;
+  border: 4px solid color-mix(in srgb, #fff 30%, transparent);
+  border-top-color: #fff; animation: tubora-spin 0.9s linear infinite; }
+@keyframes tubora-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .playback-loading .spinner { animation: none; }
+}
 /* The native overlay is positioned from this element's rect (clamped to
    the viewport in nativeBoundsForRect), so the rect itself must fit. */
 video { width: 100%; max-width: 100%; min-width: 0; aspect-ratio: 16/9; display: block; background: #000; }
