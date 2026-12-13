@@ -4,6 +4,33 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.5] - 2026-12-13
+
+### Fixed
+- Shorts search works again. List ops (search/trending/channel) no
+  longer follow the getVideo client rotation: verified live, ANDROID
+  and WEB_EMBEDDED search answer HTTP 400, iOS search dies in the
+  youtubei.js parser, and TVHTML5 search returns nothing — rotation
+  starting at ANDROID burned both local attempts and never reached
+  WEB. Search now uses WEB, then mobile-web (whose VideoWithContext
+  results are now parsed), then the Invidious hedge/Piped. The list
+  deadline is 15s (cold session creation alone is ~5-6s), routes that
+  never ran because the deadline expired are named in diagnostics,
+  identical parallel searches are deduped/cached, and a failed Shorts
+  round falls back to the last-good feed cached on the device.
+- Desktop VOD playback: Shaka now gets an explicit MIME type
+  (`application/dash+xml` / `application/x-mpegURL`) instead of
+  sniffing the parser from the URL — a generated data: DASH manifest
+  was fed to the HLS parser and rejected with error 4032
+  (HLS_PLAYLIST_HEADER_MISSING). Ranged generated-DASH pairs lead the
+  pot-less direct muxed format (which answers 403 to every UA and
+  surfaced as media error 4), and a second <=480p DASH pair is added
+  so the walk is not just two candidates.
+- Request detection is structural, not `instanceof Request`:
+  youtubei.js's bundled fetch shim uses a different Request class in
+  some runtimes, and the instanceof miss silently downgraded POSTs to
+  GET-with-body.
+
 ## [0.2.4] - 2026-12-12
 
 ### Fixed

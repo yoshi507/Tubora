@@ -303,19 +303,36 @@ export function buildPlaybackCandidates(
       durationSec: details.durationSec, maxHeight,
     })
     : null;
-  const pushGeneratedDash = () => {
+  const pushDash = (
+    dash: ReturnType<typeof buildAdaptiveDashManifest>, label: string,
+  ) => {
     // No indexRange on a track = Shaka 4002 (DASH_NO_SEGMENT_INFO)
     // guaranteed, e.g. live adaptive formats. Skip it entirely so the
     // walk (and diagnostics) only contain attempts that could work;
     // candidate exhaustion then triggers the enrichment re-resolve.
-    if (!generatedDash?.hasSegmentInfo) return;
+    if (!dash?.hasSegmentInfo) return;
     push({
-      kind: 'dash', url: generatedDash.url, viaShaka: true, origin: 'data',
-      label: labelled('DASH adaptive', generatedDash.source, generatedDash.hasPotToken),
-      ...(generatedDash.source ? { source: generatedDash.source } : {}),
-      ...(generatedDash.hasPotToken ? { hasPotToken: true } : {}),
-      ...(generatedDash.headers ? { headers: generatedDash.headers } : {}),
+      kind: 'dash', url: dash.url, viaShaka: true, origin: 'data',
+      label: labelled(label, dash.source, dash.hasPotToken),
+      ...(dash.source ? { source: dash.source } : {}),
+      ...(dash.hasPotToken ? { hasPotToken: true } : {}),
+      ...(dash.headers ? { headers: dash.headers } : {}),
     });
+  };
+  const pushGeneratedDash = () => pushDash(generatedDash, 'DASH adaptive');
+  // Second generated DASH pairing a <=480p track: when the lead pair's
+  // segments 403/stall (pot-less iOS URLs do this past ~1MB on some
+  // tracks), a smaller pair is a genuinely different attempt instead
+  // of the walk ending at two candidates (Oliver's VOD report).
+  const lowDash = generatedDash?.hasSegmentInfo && generatedDash.height > 480
+    ? buildAdaptiveDashManifest(formats, {
+      durationSec: details.durationSec, maxHeight: 480,
+    })
+    : null;
+  const pushLowDash = () => {
+    if (lowDash && lowDash.url !== generatedDash?.url) {
+      pushDash(lowDash, 'DASH adaptive 480p');
+    }
   };
   const pushManifests = (trusted: boolean | null) => {
     for (const m of shakaManifests) {
@@ -330,10 +347,27 @@ export function buildPlaybackCandidates(
     // option for adaptive-only details (a Short with no muxed/HLS), and
     // on desktop a real-quality fallback when route manifests fail.
     pushGeneratedDash();
+    pushLowDash();
   };
   const pushMuxedCandidates = () => {
     for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
     for (const f of directMuxed) fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+  };
+  // Muxed that can actually be served: proxied, or pot-bearing. A
+  // pot-less direct googlevideo muxed URL answers 403 to every UA
+  // (verified live 2026-12-13, mweb itag 18) and surfaces as media
+  // error 4 — it must not lead the walk ahead of a ranged DASH pair
+  // whose segments do serve.
+  const pushServableMuxed = () => {
+    for (const f of proxiedMuxed) fmtCandidate('muxed', f, `Proxied ${f.qualityLabel ?? 'video'}`);
+    for (const f of directMuxed.filter(formatHasPotToken)) {
+      fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+    }
+  };
+  const pushPotlessMuxed = () => {
+    for (const f of directMuxed.filter((f) => !formatHasPotToken(f))) {
+      fmtCandidate('muxed', f, `Direct ${f.qualityLabel ?? 'video'}`);
+    }
   };
   // Live merged-MSE pair: iOS adaptive URLs serve fMP4 segment
   // snapshots to bounded/plain fetches even when HLS segments 403
@@ -368,11 +402,14 @@ export function buildPlaybackCandidates(
     // segments. The safety net must be reachable in seconds, not after
     // a queue of stall timeouts.
     pushManifests(true);
-    if (generatedDash?.hasPotToken) pushGeneratedDash();
-    pushMuxedCandidates();
+    pushServableMuxed();
+    // Ranged generated DASH (iOS adaptive segments serve bounded
+    // ranges via the bridge) before pot-less muxed, which 403s.
+    pushGeneratedDash();
+    pushLowDash();
+    pushPotlessMuxed();
     pushMergedLiveCandidates();
     pushManifests(false);
-    if (!generatedDash?.hasPotToken) pushGeneratedDash();
   } else {
     pushMuxedCandidates();
     pushMergedLiveCandidates();
@@ -2054,7 +2091,17 @@ export class PlayerController {
       try {
         await this.waitForCandidate(
           candidate, startAt, timeoutMs, generation, autoplay, async () => {
-            await player.load(candidate.url, startAt);
+            // Explicit MIME type: without it Shaka sniffs the parser
+            // from the URL/response, and a generated data: DASH
+            // manifest was fed to the HLS parser — Shaka 4032
+            // HLS_PLAYLIST_HEADER_MISSING on a perfectly valid MPD
+            // (Oliver's nQdXp6HKKik VOD, v0.2.4). data:/extensionless
+            // manifest URLs have nothing reliable to sniff.
+            const mimeType = candidate.kind === 'dash'
+              ? 'application/dash+xml'
+              : candidate.kind === 'hls' ? 'application/x-mpegURL'
+                : undefined;
+            await player.load(candidate.url, startAt, mimeType);
           });
       } catch (err) {
         // A failed/wedged Shaka load must not poison the next candidate.

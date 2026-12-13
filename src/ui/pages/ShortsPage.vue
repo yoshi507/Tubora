@@ -18,10 +18,12 @@ import { usePlayerStore } from '@/stores/player';
 import { initials } from '../format';
 import {
   buildShortsFeed,
+  loadShortsFeedCache,
   loadShortsPrefs,
   needsShortsOnboarding,
   pickShortStream,
   planShortsQueries,
+  saveShortsFeedCache,
   saveShortsPrefs,
   shortShareUrl,
   toggleReaction,
@@ -114,11 +116,22 @@ async function loadFeed() {
     if (seq !== loadSeq) return;
     failedQueries.value = failures;
     if (!videos.length && failures > 0 && firstError) {
-      error.value = firstError;
-      return;
+      // Last-good feed beats an error wall: search routes fail in
+      // bunches (client 400s, instance cooldowns) and the cached
+      // Shorts still play. Only error when nothing was ever cached.
+      const cached = loadShortsFeedCache();
+      if (cached.length) {
+        feed.value = cached;
+        session.toast('Shorts search failed — showing your last feed', 'error');
+      } else {
+        error.value = firstError;
+        return;
+      }
+    } else {
+      feed.value = videos;
+      if (videos.length) saveShortsFeedCache(videos);
+      if (!videos.length) exhausted.value = true;
     }
-    feed.value = videos;
-    if (!videos.length) exhausted.value = true;
   } finally {
     if (seq === loadSeq) loading.value = false;
   }

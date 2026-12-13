@@ -48,7 +48,7 @@ import { cardThumbnailUrl, urlHasPotToken } from '@/core/types';
 export { cardThumbnailUrl, urlHasPotToken };
 import { dedupeComments } from '@/core/comments';
 import {
-  boundGlobalFetch, createElectronFetch, getElectronBridge,
+  asRequest, boundGlobalFetch, createElectronFetch, getElectronBridge,
   getElectronHttpBridge,
 } from '@/core/httpFetch';
 import type { ElectronHttpBridge } from '@/core/httpFetch';
@@ -325,8 +325,7 @@ async function bodyToNativeData(
  */
 export function createNativeFetch(http: NativeHttpClient): typeof fetch {
   return async (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const request = typeof Request !== 'undefined' && input instanceof Request
-      ? input : null;
+    const request = asRequest(input);
     const url = typeof input === 'string' ? input
       : input instanceof URL ? input.href : input.url;
     const method = (init.method ?? request?.method ?? 'GET').toUpperCase();
@@ -1158,7 +1157,10 @@ function textOf(v: unknown): string {
   return '';
 }
 function thumbOf(node: AnyRec, id: string): string {
-  const thumbs = (Array.isArray(node.thumbnails) ? node.thumbnails : [])
+  // VideoWithContext (MWEB search) carries `thumbnail`, not `thumbnails`.
+  const raw = Array.isArray(node.thumbnails) ? node.thumbnails
+    : Array.isArray(node.thumbnail) ? node.thumbnail : [];
+  const thumbs = raw
     .filter((t: AnyRec) => str(t?.url));
   // Card-sized: smallest thumbnail at least ~480px wide (hq), not the
   // 1280px maxres the old largest-first pick returned (~10x bytes).
@@ -1175,19 +1177,25 @@ function mapLocalSummary(raw: unknown): VideoSummary | null {
     return null;
   }
   const meta = rec(n.metadata);
-  const title = textOf(n.title) || textOf(meta.title);
+  // VideoWithContext (MWEB search results) uses `headline`, and its
+  // author may only exist as short_byline_text.
+  const title = textOf(n.title) || textOf(n.headline) || textOf(meta.title);
   if (!title) return null;
   const author = rec(n.author);
   const durationText = textOf(n.length_text)
     || (typeof n.duration === 'object' ? textOf(rec(n.duration).text) : textOf(n.duration));
   return {
     id, title,
-    channelId: str(author.id), channelName: str(author.name) || textOf(n.byline_text),
+    channelId: str(author.id),
+    channelName: str(author.name) || textOf(n.byline_text)
+      || textOf(n.short_byline_text),
     thumbnail: thumbOf(n, id),
     durationSec: typeof n.duration?.seconds === 'number'
       ? n.duration.seconds : parseDurationText(durationText),
-    viewCount: parseCountText(textOf(n.view_count) || textOf(n.short_view_count)),
-    publishedText: textOf(n.published) || undefined,
+    viewCount: parseCountText(textOf(n.view_count) || textOf(n.short_view_count)
+      || textOf(n.short_view_count_text)),
+    publishedText: textOf(n.published) || textOf(n.published_time_text)
+      || undefined,
     isLive: Boolean(n.is_live) || undefined,
     isShort: n.content_type === 'SHORT' ? true : undefined,
   };
@@ -1242,7 +1250,7 @@ export interface ExtractionOptions {
    *  enrichDeadlineMs per attempt (with one Invidious retry). */
   enrichGraceMs?: number;
   enrichDeadlineMs?: number;
-  /** Overall deadline for search/trending/list ops. Default 8s. */
+  /** Overall deadline for search/trending/list ops. Default 15s. */
   listDeadlineMs?: number;
   /** Local head start before the Invidious hedge starts. Default 400ms. */
   hedgeDelayMs?: number;
@@ -1266,12 +1274,28 @@ export interface ExtractionOptions {
   now?: () => number;
 }
 
-const CLIENT_ROTATION: { session: ClientType; info: 'WEB' | 'ANDROID' | 'IOS' | 'TV' | 'WEB_EMBEDDED' }[] = [
+type InfoClient = 'WEB' | 'ANDROID' | 'IOS' | 'TV' | 'WEB_EMBEDDED' | 'MWEB';
+const CLIENT_ROTATION: { session: ClientType; info: InfoClient }[] = [
   { session: ClientType.WEB, info: 'WEB' },
   { session: ClientType.ANDROID, info: 'ANDROID' },
   { session: ClientType.IOS, info: 'IOS' },
   { session: ClientType.TV, info: 'TV' },
   { session: ClientType.WEB_EMBEDDED, info: 'WEB_EMBEDDED' },
+];
+/**
+ * List ops (search/trending/channel) must NOT follow the getVideo client
+ * rotation. Verified live 2026-12-13 (Shorts search, Oliver's report):
+ * WEB search works; MWEB search works (VideoWithContext nodes); ANDROID
+ * and WEB_EMBEDDED search answer HTTP 400 for every query; iOS search
+ * dies in the youtubei.js parser (SearchMobileHeader cast); TVHTML5
+ * search returns zero results. Rotation starting at ANDROID (wherever
+ * the last getVideo left clientIndex) burned both local attempts on
+ * ANDROID 400 + TVHTML5 empty/timeout and never reached WEB — Shorts
+ * failed on all routes while normal search from a fresh start worked.
+ */
+const LIST_CLIENTS: { session: ClientType; info: InfoClient }[] = [
+  { session: ClientType.WEB, info: 'WEB' },
+  { session: ClientType.MWEB, info: 'MWEB' },
 ];
 
 interface RouteState extends RouteHealthStats { openUntil: number }
@@ -1285,8 +1309,13 @@ export const VIDEO_CACHE_SHORT_TTL_MS = 60_000;
  *  succeeded past the old 12s deadline; non-blocking makes it cheap. */
 export const ENRICHMENT_DEADLINE_MS = 20_000;
 export const ENRICHMENT_GRACE_MS = 250;
-export const LIST_OP_DEADLINE_MS = 8_000;
+/** 15s: a cold Innertube.create alone measured ~5-6s and Shorts fires
+ *  several searches at once; the old 8s deadline expired inside session
+ *  creation / the second local client, before the Invidious hedge or
+ *  Piped ever got an attempt (Oliver's Shorts diagnostics). */
+export const LIST_OP_DEADLINE_MS = 15_000;
 export const LIST_HEDGE_HEAD_START_MS = 400;
+export const SEARCH_CACHE_TTL_MS = 2 * 60_000;
 export const ROUTE_LONG_COOLDOWN_MS = 6 * 60 * 60_000;
 export const ROUTE_HEALTH_STORAGE_KEY = 'tubora.routeHealth.v1';
 
@@ -1482,8 +1511,7 @@ export class ExtractionService {
     input: string | URL | Request, init: RequestInit = {},
     timeoutMs: number = this.timeoutMs,
   ): Promise<Response> {
-    const request = typeof Request !== 'undefined' && input instanceof Request
-      ? input : null;
+    const request = asRequest(input);
     const url = typeof input === 'string' ? input
       : input instanceof URL ? input.href : input.url;
     const proxied = applyProxy(url, this.settings().proxyUrl);
@@ -1506,7 +1534,9 @@ export class ExtractionService {
     try {
       return await this.fetchFn(proxied, {
         ...init, method, headers,
-        ...(body !== undefined && body !== null ? { body } : {}),
+        // Never hand fetch a body on GET/HEAD: it throws outright.
+        ...(body !== undefined && body !== null
+          && method !== 'GET' && method !== 'HEAD' ? { body } : {}),
         signal: ctrl.signal,
       });
     } finally {
@@ -1615,13 +1645,16 @@ export class ExtractionService {
    */
   private async ladder<T>(
     op: string,
-    local: (yt: Innertube, infoClient: typeof CLIENT_ROTATION[number]['info']) => Promise<T>,
+    local: (yt: Innertube, infoClient: InfoClient) => Promise<T>,
     invidious: ((base: string, signal: AbortSignal) => Promise<T>) | null,
     piped: ((base: string, signal: AbortSignal) => Promise<T>) | null,
     opts: {
       isEmpty?: (value: T) => boolean;
       deadlineMs?: number;
       hedge?: boolean;
+      /** Explicit local client order (list ops); default is the
+       *  getVideo rotation starting at clientIndex. */
+      localClients?: { session: ClientType; info: InfoClient }[];
     } = {},
   ): Promise<T> {
     const attempts: RouteAttempt[] = [];
@@ -1634,7 +1667,7 @@ export class ExtractionService {
     interface Candidate {
       kind: RouteKind; target: string;
       fn: (signal: AbortSignal) => Promise<T>;
-      localClient?: typeof CLIENT_ROTATION[number];
+      localClient?: { session: ClientType; info: InfoClient };
       rotationIndex?: number;
     }
     type Outcome = { found: true; value: T } | { found: false };
@@ -1650,15 +1683,21 @@ export class ExtractionService {
       .sort((a, b) => healthScore(this.stateFor(`${kind}:${b}`))
         - healthScore(this.stateFor(`${kind}:${a}`)));
 
-    const localCandidates: Candidate[] = CLIENT_ROTATION.map((client, i) => {
-      const rotationIndex = (this.clientIndex + i) % CLIENT_ROTATION.length;
-      const rotated = CLIENT_ROTATION[rotationIndex];
-      return {
-        kind: 'local' as const, target: rotated.session,
-        localClient: rotated, rotationIndex,
-        fn: async () => local(await this.session(rotated.session), rotated.info),
-      };
-    });
+    const localCandidates: Candidate[] = opts.localClients
+      ? opts.localClients.map((client) => ({
+        kind: 'local' as const, target: client.session,
+        localClient: client,
+        fn: async () => local(await this.session(client.session), client.info),
+      }))
+      : CLIENT_ROTATION.map((client, i) => {
+        const rotationIndex = (this.clientIndex + i) % CLIENT_ROTATION.length;
+        const rotated = CLIENT_ROTATION[rotationIndex];
+        return {
+          kind: 'local' as const, target: rotated.session,
+          localClient: rotated, rotationIndex,
+          fn: async () => local(await this.session(rotated.session), rotated.info),
+        };
+      });
     const invidiousInstances = invidious
       ? byHealth('invidious', mergeInstances(
         settings.invidiousInstances,
@@ -1701,7 +1740,17 @@ export class ExtractionService {
         return { status: 'skipped' };
       }
       if (hedgeSignal?.aborted) return { status: 'aborted' };
-      if (remainingMs() <= 0) return { status: 'deadline' };
+      if (remainingMs() <= 0) {
+        // Record it: routes that never got an attempt because the
+        // deadline expired used to vanish from diagnostics entirely,
+        // making "failed on all routes" list only the local clients.
+        attempts.push({
+          route: candidate.kind, target: candidate.target, ok: false,
+          skipped: true,
+          error: `${op} deadline exceeded (${opts.deadlineMs}ms) before this route ran`,
+        });
+        return { status: 'deadline' };
+      }
       const started = this.now();
       const ctrl = new AbortController();
       const onHedgeAbort = () => ctrl.abort();
@@ -1848,7 +1897,39 @@ export class ExtractionService {
 
   /* -------------------------------------------------------------- public */
 
+  /** Short-TTL search cache + in-flight dedupe: Shorts fires one search
+   *  per interest in parallel and re-runs rounds on load-more/retry;
+   *  identical queries must not each burn a ladder (and route-health
+   *  failures) — that is how a transient failure cooled down every
+   *  local client mid-round. Only non-empty results are cached. */
+  private searchCache = new Map<string, { at: number; videos: VideoSummary[] }>();
+  private searchInflight = new Map<string, Promise<VideoSummary[]>>();
+
   async search(query: string, filter: SearchFilter = {}): Promise<VideoSummary[]> {
+    const key = JSON.stringify([query.trim().toLowerCase(), filter]);
+    const cached = this.searchCache.get(key);
+    if (cached && this.now() - cached.at < SEARCH_CACHE_TTL_MS) {
+      return cached.videos;
+    }
+    const inflight = this.searchInflight.get(key);
+    if (inflight) return inflight;
+    const job = this.searchUncached(query, filter).then((videos) => {
+      if (videos.length) {
+        this.searchCache.set(key, { at: this.now(), videos });
+        if (this.searchCache.size > 64) {
+          const oldest = this.searchCache.keys().next().value;
+          if (oldest !== undefined) this.searchCache.delete(oldest);
+        }
+      }
+      return videos;
+    }).finally(() => { this.searchInflight.delete(key); });
+    this.searchInflight.set(key, job);
+    return job;
+  }
+
+  private async searchUncached(
+    query: string, filter: SearchFilter = {},
+  ): Promise<VideoSummary[]> {
     const q = encodeURIComponent(query);
     return this.ladder('search',
       async (yt) => {
@@ -1879,6 +1960,7 @@ export class ExtractionService {
       {
         isEmpty: (videos) => videos.length === 0,
         deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        localClients: LIST_CLIENTS,
         hedge: true,
       });
   }
@@ -2128,7 +2210,7 @@ export class ExtractionService {
    */
   private async localVideo(
     yt: Innertube,
-    infoClient: typeof CLIENT_ROTATION[number]['info'],
+    infoClient: InfoClient,
     id: string,
   ): Promise<VideoDetails> {
     const token = await this.poTokens.getToken({ videoId: id }).catch(() => null);
@@ -2494,7 +2576,8 @@ export class ExtractionService {
           description: str(c.description) || undefined,
         };
       },
-      { deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS });
+      { deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        localClients: LIST_CLIENTS });
   }
 
   async getChannelVideos(id: string): Promise<VideoSummary[]> {
@@ -2523,6 +2606,7 @@ export class ExtractionService {
       {
         isEmpty: (videos) => videos.length === 0,
         deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        localClients: LIST_CLIENTS,
       });
   }
 
@@ -2878,6 +2962,7 @@ export class ExtractionService {
       {
         isEmpty: (videos) => videos.length === 0,
         deadlineMs: this.opts.listDeadlineMs ?? LIST_OP_DEADLINE_MS,
+        localClients: LIST_CLIENTS,
         hedge: true,
       });
   }

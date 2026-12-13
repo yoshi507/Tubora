@@ -325,6 +325,63 @@ export function pickShortStream(details: {
     ?? details.hlsManifestUrl ?? hls[0]?.url ?? null;
 }
 
+/* ---- last-good feed cache: a failed search round must not blank
+ * Shorts when a previous feed exists on this device ---- */
+
+const FEED_CACHE_KEY = 'tubora.shorts.feed.v1';
+const FEED_CACHE_MAX = 60;
+
+export function parseShortsFeedCache(raw: unknown): VideoSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const out: VideoSummary[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const v = item as Record<string, unknown>;
+    const id = typeof v.id === 'string' ? v.id : '';
+    const title = typeof v.title === 'string' ? v.title : '';
+    if (!id || !title || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id, title,
+      channelId: typeof v.channelId === 'string' ? v.channelId : '',
+      channelName: typeof v.channelName === 'string' ? v.channelName : '',
+      thumbnail: typeof v.thumbnail === 'string' && v.thumbnail
+        ? v.thumbnail : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      ...(typeof v.durationSec === 'number' ? { durationSec: v.durationSec } : {}),
+      ...(typeof v.viewCount === 'number' ? { viewCount: v.viewCount } : {}),
+      ...(typeof v.publishedText === 'string'
+        ? { publishedText: v.publishedText } : {}),
+      isLive: false,
+      ...(v.isShort === true ? { isShort: true } : {}),
+      ...(typeof v.width === 'number' ? { width: v.width } : {}),
+      ...(typeof v.height === 'number' ? { height: v.height } : {}),
+    });
+    if (out.length >= FEED_CACHE_MAX) break;
+  }
+  return out;
+}
+
+export function loadShortsFeedCache(
+  storage: ShortsStorage | null = defaultStorage(),
+): VideoSummary[] {
+  try {
+    const raw = storage?.getItem(FEED_CACHE_KEY);
+    return raw ? parseShortsFeedCache(JSON.parse(raw)) : [];
+  } catch { return []; }
+}
+
+export function saveShortsFeedCache(
+  feed: readonly VideoSummary[],
+  storage: ShortsStorage | null = defaultStorage(),
+): void {
+  if (!feed.length) return;
+  try {
+    storage?.setItem(
+      FEED_CACHE_KEY, JSON.stringify(feed.slice(0, FEED_CACHE_MAX)));
+  } catch { /* storage full/blocked: cache is best-effort */ }
+}
+
 export function shortShareUrl(videoId: string): string {
   return `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`;
 }

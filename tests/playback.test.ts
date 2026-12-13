@@ -281,3 +281,55 @@ describe('pot ordering (web builder)', () => {
     expect(chooseFormat(details.formats, true)?.url).toContain('itag=251');
   });
 });
+
+describe('desktop VOD candidates (nQdXp6HKKik regression)', () => {
+  it('ranged DASH pairs lead pot-less muxed; lower-height DASH fallback exists', async () => {
+    const { buildPlaybackCandidates } = await import('../src/core/playback');
+    const ranged = (patch: Record<string, unknown>) => fmt({
+      indexRange: { start: 100, end: 200 },
+      initRange: { start: 0, end: 99 },
+      source: 'ios' as const,
+      ...patch,
+    });
+    const details = {
+      id: 'nQdXp6HKKik', title: 'T', channelId: 'UC1', channelName: 'C',
+      thumbnail: '', durationSec: 600, description: 'd',
+      captions: [], related: [], manifests: [],
+      formats: [
+        fmt({
+          url: 'https://rr3---sn.googlevideo.com/videoplayback?itag=18',
+          qualityLabel: '360p', source: 'mweb' as const, itag: 18,
+          mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+        }),
+        ranged({
+          url: 'https://rr.googlevideo.com/v?itag=136', hasAudio: false,
+          qualityLabel: '720p', itag: 136,
+          mimeType: 'video/mp4; codecs="avc1.64001F"', bitrate: 2_000_000,
+        }),
+        ranged({
+          url: 'https://rr.googlevideo.com/v?itag=135', hasAudio: false,
+          qualityLabel: '480p', itag: 135,
+          mimeType: 'video/mp4; codecs="avc1.4d401f"', bitrate: 1_000_000,
+        }),
+        ranged({
+          url: 'https://rr.googlevideo.com/v?itag=140', hasVideo: false,
+          audioOnly: true, itag: 140,
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128_000,
+        }),
+      ],
+    };
+    const list = buildPlaybackCandidates(details, {
+      nativeHls: false, preferShakaManifests: true,
+    });
+    const labels = list.map((c) => c.label);
+    // DASH first (segments serve), pot-less muxed (403s) after both DASH.
+    expect(list[0].kind).toBe('dash');
+    expect(labels.some((l) => l.includes('480p'))).toBe(true);
+    const muxedAt = list.findIndex((c) => c.kind === 'muxed');
+    const dashAts = list.map((c, i) => (c.kind === 'dash' ? i : -1))
+      .filter((i) => i >= 0);
+    expect(dashAts).toHaveLength(2);
+    expect(muxedAt).toBeGreaterThan(Math.max(...dashAts));
+    expect(list.length).toBeGreaterThan(2);
+  });
+});

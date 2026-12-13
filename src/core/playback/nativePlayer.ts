@@ -443,6 +443,8 @@ export function buildAdaptiveDashManifest(
   headers?: Record<string, string>; hasPotToken?: boolean;
   /** Both tracks carry an indexRange: Shaka can parse this manifest. */
   hasSegmentInfo: boolean;
+  /** Height of the paired video track (0 when unknown). */
+  height: number;
 } | null {
   const maxHeight = opts.maxHeight ?? 1080;
   const usable = formats.filter((f) => f.url && isNativeLoadable(f.url));
@@ -509,6 +511,7 @@ export function buildAdaptiveDashManifest(
   const headers = video.headers ?? audio.headers;
   return {
     url: dashDataUrl(xml),
+    height: heightOf(video),
     hasSegmentInfo: Boolean(video.indexRange && audio.indexRange),
     ...(source ? { source } : {}),
     ...(headers ? { headers } : {}),

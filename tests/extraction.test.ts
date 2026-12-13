@@ -1498,3 +1498,96 @@ describe('segment ranges + live mobile-web HLS (v0.2.4)', () => {
       (m) => m.kind === 'hls' && m.source === 'mweb')).toBe(true);
   });
 });
+
+describe('search client order (Shorts regression 2026-12-13)', () => {
+  const noToken = { name: 'null', getToken: async () => null };
+  const baseOpts = {
+    getSettings: () => settings({ invidiousInstances: [], pipedInstances: [] }),
+    fetchFn: (async () => new Response('down', { status: 500 })) as unknown as typeof fetch,
+    includeBuiltinInstances: false,
+    discoverInvidious: false,
+    poTokenProvider: noToken,
+  };
+
+  it('search only uses WEB then MWEB locally, never ANDROID/TV/iOS', async () => {
+    const clients: string[] = [];
+    const service = new ExtractionService({
+      ...baseOpts,
+      createInnertube: (async (client: string) => {
+        clients.push(client);
+        return {
+          search: async () => ({
+            videos: [{
+              video_id: 's1', title: { text: 'Short one' },
+              author: { id: 'UC1', name: 'Chan' },
+              length_text: { text: '0:42' },
+            }],
+            results: [],
+          }),
+        };
+      }) as never,
+    });
+    const videos = await service.search('trending #shorts', { type: 'video', duration: 'short' });
+    expect(videos.map((v) => v.id)).toEqual(['s1']);
+    expect(clients).toEqual(['WEB']);
+  });
+
+  it('falls to MWEB and parses VideoWithContext nodes when WEB fails', async () => {
+    const clients: string[] = [];
+    const service = new ExtractionService({
+      ...baseOpts,
+      createInnertube: (async (client: string) => {
+        clients.push(client);
+        if (client === 'WEB') throw new Error('HTTP 400 from www.youtube.com');
+        return {
+          search: async () => ({
+            videos: [],
+            results: [{
+              type: 'VideoWithContext', video_id: 's2',
+              headline: { text: '#shorts funny' },
+              thumbnail: [{ url: 'https://i.ytimg.com/vi/s2/hqdefault.jpg', width: 480, height: 360 }],
+              length_text: { text: '0:31' },
+              short_view_count_text: { text: '1.2M views' },
+              published_time_text: { text: '2 days ago' },
+              short_byline_text: { text: '@chan' },
+            }],
+          }),
+        };
+      }) as never,
+    });
+    const videos = await service.search('funny #shorts', { type: 'video', duration: 'short' });
+    expect(clients).toEqual(['WEB', 'MWEB']);
+    expect(videos).toHaveLength(1);
+    expect(videos[0]).toMatchObject({
+      id: 's2', title: '#shorts funny', channelName: '@chan',
+      durationSec: 31, viewCount: 1_200_000, publishedText: '2 days ago',
+    });
+  });
+
+  it('dedupes parallel identical searches and caches the result', async () => {
+    let searches = 0;
+    const service = new ExtractionService({
+      ...baseOpts,
+      createInnertube: (async () => ({
+        search: async () => {
+          searches += 1;
+          return {
+            videos: [{
+              video_id: 's3', title: { text: 'T' },
+              author: { id: 'UC1', name: 'C' },
+            }],
+            results: [],
+          };
+        },
+      })) as never,
+    });
+    const [a, b] = await Promise.all([
+      service.search('cats #shorts', { duration: 'short' }),
+      service.search('cats #shorts', { duration: 'short' }),
+    ]);
+    expect(a.map((v) => v.id)).toEqual(['s3']);
+    expect(b.map((v) => v.id)).toEqual(['s3']);
+    await service.search('cats #shorts', { duration: 'short' });
+    expect(searches).toBe(1);
+  });
+});

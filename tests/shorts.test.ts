@@ -327,3 +327,25 @@ describe('ShortsPage overlay contract', () => {
     expect(page).toContain('item.channelName = details.channelName');
   });
 });
+
+describe('last-good Shorts feed cache', () => {
+  it('round-trips, dedupes and drops corrupt entries', async () => {
+    const {
+      loadShortsFeedCache, parseShortsFeedCache, saveShortsFeedCache,
+    } = await import('../src/ui/shortsInterests');
+    const store = new Map<string, string>();
+    const storage: ShortsStorage = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => { store.set(k, v); },
+    };
+    saveShortsFeedCache([video('a'), video('b')], storage);
+    expect(loadShortsFeedCache(storage).map((v) => v.id)).toEqual(['a', 'b']);
+    expect(parseShortsFeedCache([
+      { id: 'x', title: 'X' }, { id: 'x', title: 'dupe' },
+      { id: '', title: 'no id' }, 'junk', null,
+    ]).map((v) => v.id)).toEqual(['x']);
+    expect(parseShortsFeedCache('nope')).toEqual([]);
+    saveShortsFeedCache([], storage); // empty never clobbers last good
+    expect(loadShortsFeedCache(storage)).toHaveLength(2);
+  });
+});

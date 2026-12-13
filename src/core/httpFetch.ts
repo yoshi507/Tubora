@@ -86,6 +86,24 @@ export function boundGlobalFetch(
     fetchFn.call(globalThis, input, init);
 }
 
+/**
+ * Structural Request detection. `instanceof Request` is not enough:
+ * youtubei.js bundles its own fetch shim whose Request class differs
+ * from the global in some runtimes, and an instanceof miss silently
+ * downgraded POSTs to GET-with-body ("Request with GET/HEAD method
+ * cannot have body", and search/player calls failing on all routes).
+ */
+export function asRequest(input: unknown): Request | null {
+  if (!input || typeof input !== 'object') return null;
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    return input;
+  }
+  const r = input as Record<string, unknown>;
+  return typeof r.url === 'string' && typeof r.method === 'string'
+    && r.headers !== undefined && typeof r.clone === 'function'
+    ? (input as Request) : null;
+}
+
 function headersToRecord(headers: HeadersInit | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
@@ -149,8 +167,7 @@ async function bodyToBridgeFields(
  */
 export function createElectronFetch(bridge: ElectronHttpBridge): typeof fetch {
   return async (input: RequestInfo | URL, init: RequestInit = {}) => {
-    const request = typeof Request !== 'undefined' && input instanceof Request
-      ? input : null;
+    const request = asRequest(input);
     const url = typeof input === 'string' ? input
       : input instanceof URL ? input.href : input.url;
     const method = (init.method ?? request?.method ?? 'GET').toUpperCase();

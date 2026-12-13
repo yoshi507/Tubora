@@ -82,7 +82,12 @@ export function formatRouteAttempt(attempt: unknown): string {
     return msg ? summariseRouteError(msg) : 'Unknown route';
   }
   const label = routeLabel(route, target);
-  if (a.skipped) return `${label} (cooling down, skipped)`;
+  if (a.skipped) {
+    const why = typeof a.error === 'string' && a.error
+      && !/circuit open/i.test(a.error)
+      ? summariseRouteError(a.error) : 'cooling down';
+    return `${label} (${why}, skipped)`;
+  }
   if (a.ok) {
     return typeof a.latencyMs === 'number'
       ? `${label} — OK (${Math.round(a.latencyMs)} ms)`
