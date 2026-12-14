@@ -86,7 +86,7 @@
       }
     }
   },
-  "packageManager": "pnpm@10.15.0",
+  "packageManager": "pnpm@10.34.10",
   "author": {
     "name": "Oliver (yoshi507)",
     "email": "yoshi507@users.noreply.github.com"
