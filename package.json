@@ -39,7 +39,7 @@
     "@capacitor/ios": "^7.4.0",
     "@types/node": "^22.0.0",
     "@types/qrcode": "^1.5.5",
-    "@vitejs/plugin-vue": "^5.2.0",
+    "@vitejs/plugin-vue": "^6.1.1",
     "electron": "^35.0.0",
     "electron-builder": "^26.0.0",
     "eslint": "^9.0.0",
