@@ -25,7 +25,7 @@
     "@capacitor/status-bar": "^7.0.0",
     "@tubora/background-audio": "file:plugins/background-audio",
     "@tubora/native-player": "file:plugins/native-player",
-    "bgutils-js": "^3.2.0",
+    "bgutils-js": "^4.0.3",
     "pinia": "^3.0.0",
     "qrcode": "^1.5.4",
     "shaka-player": "^4.14.0",
