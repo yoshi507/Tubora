@@ -27,7 +27,7 @@ Electron on desktop and Capacitor on mobile.
 | Platform | How | Status |
 | --- | --- | --- |
 | Android | Capacitor, APK from CI | Primary mobile target; signed when release secrets are set |
-| Linux | Electron AppImage / .deb | Unsigned |
+| Linux | Electron AppImage / .deb / .tar.gz, x64 + arm64 (64-bit Raspberry Pi OS) | Unsigned; arm64 candidate, Pi test pending |
 | Windows | Electron NSIS installer + portable .exe | Unsigned (SmartScreen will warn) |
 | macOS | Electron .dmg / .zip | Unsigned, not notarised (Gatekeeper will warn) |
 | iOS | Capacitor | Unsigned simulator compile-check in CI only; no installable build |

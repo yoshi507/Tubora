@@ -4,6 +4,15 @@ All notable changes to Tubora are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.6] - 2026-12-25
+
+### Added
+- Linux arm64 desktop builds (AppImage, .deb and .tar.gz) alongside the
+  existing x64 builds, for 64-bit Raspberry Pi OS and other arm64 Linux.
+  Built on a native arm64 CI runner; package architecture is verified in
+  CI. Candidate until tested on a real Raspberry Pi. Electron stays on
+  the existing 35.x line — no Electron/TypeScript major upgrade.
+
 ## [0.2.5] - 2026-12-13
 
 ### Fixed

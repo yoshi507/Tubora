@@ -1,6 +1,6 @@
 {
   "name": "tubora",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Tubora \u2014 privacy-focused YouTube client with liquid-glass UI, music mode, encrypted LAN sync and downloads",
   "license": "MIT",
@@ -61,10 +61,30 @@
     },
     "linux": {
       "target": [
-        "AppImage",
-        "deb"
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
       ],
-      "category": "AudioVideo"
+      "category": "AudioVideo",
+      "artifactName": "Tubora-${version}-linux-${arch}.${ext}"
     },
     "win": {
       "target": [

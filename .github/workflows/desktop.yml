@@ -17,7 +17,10 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux
-            flag: --linux
+            flag: --linux --x64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            flag: --linux --arm64
           - os: windows-latest
             label: windows
             flag: --win
@@ -42,6 +45,13 @@ jobs:
       - name: Package with electron-builder
         run: pnpm exec electron-builder --publish never ${{ matrix.flag }}
 
+      - name: Verify Linux package architecture
+        if: startsWith(matrix.label, 'linux')
+        shell: bash
+        run: |
+          ls -lh release/
+          for f in release/*.deb; do echo "$f: $(dpkg-deb -f "$f" Architecture)"; done
+          file release/*.AppImage
       - name: Upload installers
         uses: actions/upload-artifact@v7
         with:
@@ -49,6 +59,7 @@ jobs:
           path: |
             release/*.AppImage
             release/*.deb
+            release/*.tar.gz
             release/*.exe
             release/*.dmg
             release/*.zip

@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version, without the v prefix (e.g. 0.1.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.6"
         type: string
 
 permissions:
@@ -165,7 +165,10 @@ jobs:
         include:
           - os: ubuntu-latest
             label: linux
-            flag: --linux
+            flag: --linux --x64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            flag: --linux --arm64
           - os: windows-latest
             label: windows
             flag: --win
@@ -193,12 +196,20 @@ jobs:
       - name: Package with electron-builder
         run: pnpm exec electron-builder --publish never ${{ matrix.flag }}
 
+      - name: Verify Linux package architecture
+        if: startsWith(matrix.label, 'linux')
+        shell: bash
+        run: |
+          ls -lh release/
+          for f in release/*.deb; do echo "$f: $(dpkg-deb -f "$f" Architecture)"; done
+          file release/*.AppImage
       - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-${{ matrix.label }}
           path: |
             release/*.AppImage
             release/*.deb
+            release/*.tar.gz
             release/*.exe
             release/*.dmg
             release/*.zip
@@ -233,7 +244,7 @@ jobs:
           tag="v${VERSION}"
           notes="Tubora ${tag}
 
-          Android APK plus desktop builds for Linux (AppImage/.deb), Windows (installer/portable) and macOS (.dmg/.zip). See CHANGELOG.md for what changed. Desktop builds are unsigned; Android is signed only if release signing secrets are configured (see docs/RELEASE.md)."
+          Android APK plus desktop builds for Linux x64 and arm64 (AppImage/.deb/.tar.gz; arm64 for 64-bit Raspberry Pi OS — candidate, Pi test pending), Windows (installer/portable) and macOS (.dmg/.zip). See CHANGELOG.md for what changed. Desktop builds are unsigned; Android is signed only if release signing secrets are configured (see docs/RELEASE.md)."
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag exists; uploading assets with --clobber"
             gh release upload "$tag" release-assets/* --clobber
